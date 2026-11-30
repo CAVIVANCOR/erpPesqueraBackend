@@ -943,9 +943,19 @@ async function generarAsientoParaMovimiento({
       return null;
     }
     
-    cuentaDebe = cuentaBNDetraccion.id;
+    // Autodetracción en una COMPRA: la empresa deposita la detracción desde su banco, así que cancela la deuda con el proveedor
+    // (DEBE 421201/421202) y sale del banco (HABER). La 107111 es exclusiva de las cuentas por cobrar de clientes.
+    const monedaFacturaAutodetraccion = movimientoCompleto.cuentaPorPagar?.monedaId || movimientoCompleto.monedaId;
+    cuentaDebe = Number(monedaFacturaAutodetraccion) === 1
+      ? cuentaCxPSoles.id
+      : cuentaCxPDolares.id;
     cuentaHaber = movimientoCompleto.cuentaCorrienteOrigen.cuentaContable.id;
     
+
+  } else if (esDetraccion && descripcionUpper.startsWith('AUTODETRACCIÓN (EGRESO BN)')) {
+    // Segundo movimiento de la autodetracción (ingreso a la cuenta de detracciones): su efecto contable ya está en el asiento del
+    // egreso (DEBE proveedor / HABER banco); generar otro duplicaría el cargo al proveedor o pasaría por la 107111.
+    return null;
 
   } else if (esDetraccion) {
     
@@ -959,8 +969,13 @@ async function generarAsientoParaMovimiento({
         return null;
       }
       
-      // ✅ DEBE: Banco de la Nación (aumenta activo)
-      cuentaDebe = cuentaBNDetraccion.id;
+      // Pago de la detracción de una COMPRA: la empresa deposita en la cuenta de detracciones del proveedor, así que cancela la deuda
+      // con el proveedor (DEBE 421201/421202) y sale dinero del banco (HABER). La cuenta 107111 (cuenta de detracciones DL 940) es
+      // exclusiva de las detracciones de las cuentas por cobrar de clientes: aquí no se usa.
+      const monedaFacturaDetraccion = movimientoCompleto.cuentaPorPagar?.monedaId || movimientoCompleto.monedaId;
+      cuentaDebe = Number(monedaFacturaDetraccion) === 1
+        ? cuentaCxPSoles.id
+        : cuentaCxPDolares.id;
       // ✅ HABER: Banco empresa (disminuye activo)
       cuentaHaber = movimientoCompleto.cuentaCorrienteOrigen.cuentaContable.id;
       
@@ -1082,7 +1097,7 @@ async function generarAsientoParaMovimiento({
     detalleConcepto = 'Compra Negra/Gerencial';
   } else if (esDetraccion) {
     if (movimientoCompleto.cuentaCorrienteOrigenId) {
-      tipoOperacion = 'AUTODETRACCIÓN';
+      tipoOperacion = 'PAGO DE DETRACCIÓN';
     } else {
       tipoOperacion = 'DETRACCIÓN CLIENTE';
     }
@@ -2290,7 +2305,8 @@ const procesarPagoEspecializado = async (data) => {
 
         // ✅ MOVIMIENTO 2: EGRESO a Banco Nación
         if (cuentaBN) {
-          movimientoAutodetraccionEgreso = await tx.movimientoCaja.create({
+          // Va en su propia variable: antes pisaba la del egreso y el asiento del egreso (el que cancela la deuda) nunca se generaba
+          movimientoAutodetraccionIngreso = await tx.movimientoCaja.create({
             data: {
               refOperacionEspecializadaMovCaja: correlativo,
               tipoMovimientoId: TIPOS_MOVIMIENTO.DETRACCION_EGRESO,
@@ -2326,7 +2342,7 @@ const procesarPagoEspecializado = async (data) => {
             egresos: 0,
             monedaMovimientoId: 1, // Autodetracción siempre en soles
             tipoCambio: Number(data.tipoCambio), // TC de la operación (el saldo convierte solo si la cuenta no está en soles)
-            movimientoCajaId: movimientoAutodetraccionEgreso.id
+            movimientoCajaId: movimientoAutodetraccionIngreso.id
           });
         }
       }

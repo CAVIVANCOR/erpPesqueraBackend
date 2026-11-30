@@ -5726,6 +5726,10 @@ const formatearFechaCorta = (fecha) =>
 async function evaluarDetraccionesRegistroCompras(ordenes, periodo) {
   const plazo = quintoDiaHabilMesSiguiente(periodo.anio, periodo.mes);
   const resultado = new Map();
+  // Si el IGV de la compra ya se usó en otro periodo (periodoCreditoFiscalId), no se vuelve a declarar aquí: duplicaría el crédito
+  const yaUsadas = ordenes.filter((oc) => oc.periodoCreditoFiscalId && Number(oc.periodoCreditoFiscalId) !== Number(periodo.id));
+  yaUsadas.forEach((oc) => resultado.set(Number(oc.id), { cumple: false, motivo: 'El IGV de esta compra ya se usó en otro periodo' }));
+  ordenes = ordenes.filter((oc) => !yaUsadas.includes(oc));
   const conDetraccion = ordenes.filter((oc) => oc.aplicaDetraccion);
   ordenes.filter((oc) => !oc.aplicaDetraccion).forEach((oc) => resultado.set(Number(oc.id), { cumple: true }));
   if (conDetraccion.length === 0) return { resultado, plazo };
@@ -5768,29 +5772,41 @@ async function evaluarDetraccionesRegistroCompras(ordenes, periodo) {
   return { resultado, plazo };
 }
 
+// Documentos oficiales que van al Registro de Compras SUNAT: factura, boleta, nota de crédito y nota de débito
+const CODIGOS_SUNAT_REGISTRO_COMPRAS = ['01', '03', '07', '08'];
+
+// Índice de mes (año * 12 + mes) para comparar periodos sin depender de los días
+const indiceMes = (fecha) => fecha.getFullYear() * 12 + fecha.getMonth() + 1;
+
 /**
- * Compras de periodos ANTERIORES cuya detracción terminó de pagarse en el mes del periodo consultado, después del plazo del periodo
- * de la compra y dentro de los 12 meses de la factura. Su IGV es crédito fiscal del mes del depósito (se reclasifica de 167301 a 40111
- * con esa fecha), así que deben figurar en el Registro de Compras de ESE mes, solo para usar el IGV; con la fecha de emisión original.
- * Las compras con detracción pagada dentro del plazo ya se declaran en su propio periodo y no entran aquí.
+ * Compras de periodos ANTERIORES cuyo IGV se puede usar en el periodo consultado.
+ *  - La detracción está pagada por completo y el último pago cae en este mes o antes (si no, el IGV aún no es crédito fiscal).
+ *  - El IGV todavía no se usó en ningún periodo (periodoCreditoFiscalId vacío), o ya se marcó en ESTE periodo (así el reporte da lo
+ *    mismo al regenerarlo después de declarar).
+ *  - La factura está dentro de los 12 meses: el periodo consultado no pasa del mes de emisión + 12 (en noviembre de 2026 se pueden
+ *    usar las emitidas desde noviembre de 2025). Pasado ese plazo el crédito se pierde.
+ * Incluye tanto las de detracción pagada fuera de plazo como las pagadas a tiempo cuyo IGV no se usó en su propio periodo.
+ * Devuelve también la fecha de anotación para el TXT: la del depósito si cae en el periodo; si no, el último día del periodo.
  */
 async function obtenerOrdenesCreditoFiscalPosterior(empresaId, periodo) {
   const inicioMes = new Date(periodo.anio, periodo.mes - 1, 1);
   const finMes = new Date(periodo.anio, periodo.mes, 0, 23, 59, 59, 999);
   const indicePeriodo = periodo.anio * 12 + periodo.mes;
-
-  // Detracciones con algún pago en el mes (sin contar reversiones)
-  const pagosDelMes = await prisma.movimientoCaja.groupBy({
-    by: ['detraccionId'],
-    where: { detraccionId: { not: null }, NOT: { esReversion: true }, fechaOperacionMovCaja: { gte: inicioMes, lte: finMes } },
-  });
-  if (pagosDelMes.length === 0) return [];
+  // Margen en base de datos (la regla exacta se aplica abajo): nada emitido antes de hace 13 meses puede estar vigente
+  const emitidasDesde = new Date(periodo.anio, periodo.mes - 1 - 13, 1);
 
   const detracciones = await prisma.detraccion.findMany({
     where: {
-      id: { in: pagosDelMes.map((m) => m.detraccionId) },
       saldoPendiente: { lte: 0 },
-      ordenCompra: { empresaId, esGerencial: false, comprobanteRecibido: true, aplicaDetraccion: true, periodoContableId: { not: periodo.id } },
+      ordenCompra: {
+        empresaId,
+        esGerencial: false,
+        comprobanteRecibido: true,
+        aplicaDetraccion: true,
+        periodoContableId: { not: periodo.id },
+        OR: [{ periodoCreditoFiscalId: null }, { periodoCreditoFiscalId: periodo.id }],
+        AND: [{ OR: [{ fechaFacturacion: { gte: emitidasDesde } }, { fechaDocumento: { gte: emitidasDesde } }] }],
+      },
     },
     select: {
       id: true,
@@ -5805,7 +5821,6 @@ async function obtenerOrdenesCreditoFiscalPosterior(empresaId, periodo) {
   });
   if (detracciones.length === 0) return [];
 
-  // El crédito es del mes en que se pagó el ÚLTIMO tramo de la detracción: ese pago debe caer dentro del mes consultado
   const ultimos = await prisma.movimientoCaja.groupBy({
     by: ['detraccionId'],
     where: { detraccionId: { in: detracciones.map((d) => d.id) }, NOT: { esReversion: true } },
@@ -5818,13 +5833,12 @@ async function obtenerOrdenesCreditoFiscalPosterior(empresaId, periodo) {
     const oc = d.ordenCompra;
     const fechaPago = ultimoPago.get(Number(d.id)) ? new Date(ultimoPago.get(Number(d.id))) : null;
     const periodoOC = oc.periodoContable;
-    if (!fechaPago || !periodoOC || fechaPago < inicioMes || fechaPago > finMes) continue;
-    if (periodoOC.anio * 12 + periodoOC.mes >= indicePeriodo) continue;
-    if (fechaPago <= quintoDiaHabilMesSiguiente(periodoOC.anio, periodoOC.mes)) continue; // pagada a tiempo: ya se declaró en su periodo
+    if (!fechaPago || !periodoOC) continue;
+    if (indiceMes(fechaPago) > indicePeriodo) continue; // el IGV todavía no es crédito fiscal en este periodo
+    if (periodoOC.anio * 12 + periodoOC.mes >= indicePeriodo) continue; // del propio periodo o posterior: no es "de un mes anterior"
     const fechaEmision = new Date(oc.fechaFacturacion || oc.fechaDocumento);
-    const limite12Meses = new Date(fechaEmision);
-    limite12Meses.setMonth(limite12Meses.getMonth() + 12);
-    if (fechaPago > limite12Meses) continue; // pasados 12 meses el crédito se pierde
+    if (indicePeriodo > indiceMes(fechaEmision) + 12) continue; // pasados 12 meses el crédito se pierde
+    const fechaAnotacion = indiceMes(fechaPago) === indicePeriodo ? fechaPago : finMes;
     resultado.push({
       id: oc.id,
       numeroDocumento: oc.numeroDocumentoFinal || oc.numeroDocumento,
@@ -5832,6 +5846,7 @@ async function obtenerOrdenesCreditoFiscalPosterior(empresaId, periodo) {
       total: oc.total,
       fechaEmision,
       fechaPagoDetraccion: fechaPago,
+      fechaAnotacion,
     });
   }
   return resultado;
@@ -5847,7 +5862,7 @@ const obtenerElegiblesRegistroCompras = async (empresaId, periodoContableId) => 
 
   const ordenes = await prisma.ordenCompra.findMany({
     where: { empresaId, periodoContableId, comprobanteRecibido: true, esGerencial: false },
-    select: { id: true, numeroDocumento: true, aplicaDetraccion: true, total: true, proveedor: { select: { razonSocial: true } } },
+    select: { id: true, numeroDocumento: true, aplicaDetraccion: true, periodoCreditoFiscalId: true, total: true, proveedor: { select: { razonSocial: true } } },
   });
   const { resultado, plazo } = await evaluarDetraccionesRegistroCompras(ordenes, periodo);
   const creditoPosterior = await obtenerOrdenesCreditoFiscalPosterior(empresaId, periodo);
@@ -5868,6 +5883,235 @@ const obtenerElegiblesRegistroCompras = async (empresaId, periodoContableId) => 
         motivo: resultado.get(Number(oc.id))?.motivo,
       })),
   };
+};
+
+/**
+ * "Declarar periodo": marca como usado en este periodo el IGV de todas las compras que salen en su Registro de Compras (las del propio
+ * periodo que cumplen la regla de la detracción y las de meses anteriores con IGV sin usar). Así no vuelven a salir en otro periodo.
+ * Solo se marcan los documentos oficiales (factura, boleta, NC, ND) y no los saldos iniciales, igual que el TXT.
+ */
+const declararPeriodoRegistroCompras = async (empresaId, periodoContableId) => {
+  try {
+    const periodo = await prisma.periodoContable.findFirst({ where: { id: periodoContableId, empresaId } });
+    if (!periodo) throw new NotFoundError('El periodo no existe para esa empresa');
+    const elegibles = await obtenerElegiblesRegistroCompras(empresaId, periodoContableId);
+    const ids = [...elegibles.idsElegibles, ...elegibles.idsCreditoPosterior].map(Number);
+    const resultado = await prisma.ordenCompra.updateMany({
+      where: {
+        id: { in: ids },
+        OR: [{ periodoCreditoFiscalId: null }, { periodoCreditoFiscalId: periodoContableId }],
+        tipoDocumentoFinal: { codigoSunat: { in: CODIGOS_SUNAT_REGISTRO_COMPRAS } },
+        tipoDocumento: { codigo: { not: { startsWith: 'SI' } } },
+      },
+      data: { periodoCreditoFiscalId: periodoContableId },
+    });
+    return { periodo: periodo.nombrePeriodo, comprasMarcadas: resultado.count, deMesesAnteriores: elegibles.idsCreditoPosterior.length };
+  } catch (err) {
+    if (err instanceof NotFoundError) throw err;
+    if (err.code && err.code.startsWith('P')) throw new DatabaseError('Error de base de datos', err.message);
+    throw err;
+  }
+};
+
+/** Deshace "Declarar periodo": las compras vuelven a quedar con el IGV sin usar para poder declararlas en este u otro periodo. */
+const reabrirPeriodoRegistroCompras = async (empresaId, periodoContableId) => {
+  try {
+    const periodo = await prisma.periodoContable.findFirst({ where: { id: periodoContableId, empresaId } });
+    if (!periodo) throw new NotFoundError('El periodo no existe para esa empresa');
+    const resultado = await prisma.ordenCompra.updateMany({
+      where: { empresaId, periodoCreditoFiscalId: periodoContableId },
+      data: { periodoCreditoFiscalId: null },
+    });
+    return { periodo: periodo.nombrePeriodo, comprasLiberadas: resultado.count };
+  } catch (err) {
+    if (err instanceof NotFoundError) throw err;
+    if (err.code && err.code.startsWith('P')) throw new DatabaseError('Error de base de datos', err.message);
+    throw err;
+  }
+};
+
+/**
+ * IGV por vencer: compras con detracción cuyo IGV todavía no se usó, con su fecha límite (mes de emisión + 12 meses, hasta el último día
+ * de ese mes) y qué falta para usarlo: pagar la detracción o incluirlo en el Registro de Compras. Ordenadas por el vencimiento más cercano.
+ * Por defecto no se listan las ya vencidas (crédito perdido); con incluirVencidas se muestran para revisarlas con el contador.
+ */
+const obtenerIgvPorVencer = async (empresaId, { incluirVencidas = false, diasAviso = 90 } = {}) => {
+  try {
+    const hoy = new Date();
+    const ordenes = await prisma.ordenCompra.findMany({
+      where: {
+        empresaId,
+        esGerencial: false,
+        comprobanteRecibido: true,
+        aplicaDetraccion: true,
+        periodoCreditoFiscalId: null,
+        estadoId: { notIn: [38, 40] },
+        tipoDocumentoFinal: { codigoSunat: { in: CODIGOS_SUNAT_REGISTRO_COMPRAS } },
+        tipoDocumento: { codigo: { not: { startsWith: 'SI' } } },
+      },
+      select: {
+        id: true, numeroDocumento: true, numeroDocumentoFinal: true, fechaDocumento: true, fechaFacturacion: true, totalIGV: true, total: true, tipoCambio: true,
+        proveedor: { select: { razonSocial: true } },
+        moneda: { select: { codigoSunat: true, simbolo: true } },
+        periodoContable: { select: { nombrePeriodo: true } },
+      },
+    });
+    if (ordenes.length === 0) return [];
+
+    const detracciones = await prisma.detraccion.findMany({
+      where: { ordenCompraId: { in: ordenes.map((o) => o.id) } },
+      select: { id: true, ordenCompraId: true, saldoPendiente: true },
+    });
+    const detraccionPorOrden = new Map(detracciones.map((d) => [Number(d.ordenCompraId), d]));
+    const ultimos = await prisma.movimientoCaja.groupBy({
+      by: ['detraccionId'],
+      where: { detraccionId: { in: detracciones.map((d) => d.id) }, NOT: { esReversion: true } },
+      _max: { fechaOperacionMovCaja: true },
+    });
+    const ultimoPago = new Map(ultimos.map((m) => [Number(m.detraccionId), m._max.fechaOperacionMovCaja]));
+
+    const filas = [];
+    for (const oc of ordenes) {
+      const fechaEmision = new Date(oc.fechaFacturacion || oc.fechaDocumento);
+      // Último día del mes de emisión + 12 meses
+      const fechaLimite = new Date(fechaEmision.getFullYear(), fechaEmision.getMonth() + 13, 0, 23, 59, 59, 999);
+      const diasRestantes = Math.ceil((fechaLimite.getTime() - hoy.getTime()) / 86400000);
+      const vencida = diasRestantes < 0;
+      if (vencida && !incluirVencidas) continue;
+      const detraccion = detraccionPorOrden.get(Number(oc.id));
+      const saldoDetraccion = detraccion ? Number(detraccion.saldoPendiente) : null;
+      const fechaPagoDetraccion = detraccion ? ultimoPago.get(Number(detraccion.id)) || null : null;
+      const igv = Number(oc.totalIGV || 0);
+      const esPEN = oc.moneda?.codigoSunat === 'PEN';
+      filas.push({
+        id: oc.id,
+        numeroDocumento: oc.numeroDocumentoFinal || oc.numeroDocumento,
+        proveedor: oc.proveedor?.razonSocial || '',
+        periodoCompra: oc.periodoContable?.nombrePeriodo || '',
+        fechaEmision,
+        igv,
+        igvPEN: Math.round(igv * (esPEN ? 1 : Number(oc.tipoCambio || 1)) * 100) / 100,
+        moneda: oc.moneda?.simbolo || '',
+        detraccionPendiente: saldoDetraccion !== null && saldoDetraccion > 0,
+        saldoDetraccion,
+        fechaPagoDetraccion,
+        fechaLimite,
+        diasRestantes,
+        estado: vencida ? 'VENCIDO' : diasRestantes <= diasAviso ? 'POR_VENCER' : 'VIGENTE',
+        accion: vencida
+          ? 'Crédito perdido: revisar con el contador'
+          : saldoDetraccion !== null && saldoDetraccion > 0
+            ? 'Pagar la detracción antes del límite'
+            : 'Incluir en el Registro de Compras',
+      });
+    }
+    return filas.sort((a, b) => a.fechaLimite - b.fechaLimite);
+  } catch (err) {
+    if (err.code && err.code.startsWith('P')) throw new DatabaseError('Error de base de datos', err.message);
+    throw err;
+  }
+};
+
+/**
+ * Marca o desmarca, documento por documento o en bloque, el IGV de compras como USADO en un periodo. El usuario es quien conoce qué se
+ * declaró (por ejemplo con el sistema anterior): el sistema solo lo registra para no duplicar el crédito fiscal.
+ *  - desmarcar: el IGV vuelve a quedar sin usar.
+ *  - usarPeriodoPropio: cada compra queda usada en su propio periodo (lo habitual para lo ya declarado).
+ *  - periodoContableId: todas quedan usadas en ese periodo (por ejemplo, una compra de enero usada en la declaración de noviembre).
+ * Solo compras fiscales de la empresa; las demás se informan como omitidas con su motivo.
+ */
+const establecerCreditoFiscalCompras = async (empresaId, ordenesIds, { periodoContableId = null, usarPeriodoPropio = false, desmarcar = false } = {}) => {
+  try {
+    const ids = [...new Set((Array.isArray(ordenesIds) ? ordenesIds : []).map(Number).filter(Boolean))];
+    if (ids.length === 0) throw new ValidationError('Seleccione al menos una compra.');
+    if (!desmarcar && !usarPeriodoPropio && !periodoContableId) {
+      throw new ValidationError('Indique en qué periodo se usó el IGV, o elija "su propio periodo".');
+    }
+    if (periodoContableId) {
+      const periodo = await prisma.periodoContable.findFirst({ where: { id: Number(periodoContableId), empresaId } });
+      if (!periodo) throw new NotFoundError('El periodo no existe para esa empresa');
+    }
+
+    const ordenes = await prisma.ordenCompra.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, empresaId: true, numeroDocumento: true, numeroDocumentoFinal: true, esGerencial: true, periodoContableId: true },
+    });
+    const omitidas = [];
+    const validas = [];
+    for (const oc of ordenes) {
+      const numero = oc.numeroDocumentoFinal || oc.numeroDocumento;
+      if (Number(oc.empresaId) !== Number(empresaId)) omitidas.push({ id: oc.id, numero, motivo: 'Pertenece a otra empresa' });
+      else if (oc.esGerencial) omitidas.push({ id: oc.id, numero, motivo: 'Es un documento gerencial: no entra en el Registro de Compras' });
+      else validas.push(oc);
+    }
+    ids.filter((id) => !ordenes.some((o) => Number(o.id) === id)).forEach((id) => omitidas.push({ id, numero: String(id), motivo: 'No existe' }));
+
+    let actualizadas = 0;
+    await prisma.$transaction(async (tx) => {
+      if (desmarcar || periodoContableId) {
+        const r = await tx.ordenCompra.updateMany({
+          where: { id: { in: validas.map((o) => o.id) } },
+          data: { periodoCreditoFiscalId: desmarcar ? null : Number(periodoContableId) },
+        });
+        actualizadas = r.count;
+        return;
+      }
+      // Cada compra queda usada en su propio periodo: se agrupa por periodo para actualizar en pocas consultas
+      const porPeriodo = new Map();
+      validas.forEach((o) => porPeriodo.set(Number(o.periodoContableId), [...(porPeriodo.get(Number(o.periodoContableId)) || []), o.id]));
+      for (const [periodoId, lista] of porPeriodo) {
+        const r = await tx.ordenCompra.updateMany({ where: { id: { in: lista } }, data: { periodoCreditoFiscalId: periodoId } });
+        actualizadas += r.count;
+      }
+    });
+    return { actualizadas, omitidas };
+  } catch (err) {
+    if (err instanceof NotFoundError || err instanceof ValidationError) throw err;
+    if (err.code && err.code.startsWith('P')) throw new DatabaseError('Error de base de datos', err.message);
+    throw err;
+  }
+};
+
+/**
+ * Marca como usado, en bloque, el IGV de todas las compras fiscales de periodos hasta el indicado (cada una en su propio periodo),
+ * excepto las de excluirIds: las compras cuyo IGV NO se usó y se quiere usar después. Es el arranque cuando lo anterior se declaró
+ * con otro sistema. Con simular solo informa cuántas marcaría. Mismas reglas del Registro de Compras: documentos 01/03/07/08, sin
+ * saldos iniciales, no anuladas, con comprobante recibido y sin marca previa.
+ */
+const marcarIgvUsadoHastaPeriodo = async (empresaId, hastaPeriodoContableId, { excluirIds = [], simular = false } = {}) => {
+  try {
+    const hasta = await prisma.periodoContable.findFirst({ where: { id: hastaPeriodoContableId, empresaId } });
+    if (!hasta) throw new NotFoundError('El periodo no existe para esa empresa');
+    const excluidas = (Array.isArray(excluirIds) ? excluirIds : []).map(Number).filter(Boolean);
+    const candidatas = await prisma.ordenCompra.findMany({
+      where: {
+        empresaId,
+        esGerencial: false,
+        comprobanteRecibido: true,
+        periodoCreditoFiscalId: null,
+        estadoId: { notIn: [38, 40] },
+        tipoDocumentoFinal: { codigoSunat: { in: CODIGOS_SUNAT_REGISTRO_COMPRAS } },
+        tipoDocumento: { codigo: { not: { startsWith: 'SI' } } },
+        periodoContable: { OR: [{ anio: { lt: hasta.anio } }, { anio: hasta.anio, mes: { lte: hasta.mes } }] },
+        ...(excluidas.length ? { id: { notIn: excluidas } } : {}),
+      },
+      select: { id: true, periodoContableId: true },
+    });
+    const porPeriodo = new Map();
+    candidatas.forEach((o) => porPeriodo.set(Number(o.periodoContableId), [...(porPeriodo.get(Number(o.periodoContableId)) || []), o.id]));
+    if (!simular) {
+      await prisma.$transaction(async (tx) => {
+        for (const [periodoId, lista] of porPeriodo) {
+          await tx.ordenCompra.updateMany({ where: { id: { in: lista } }, data: { periodoCreditoFiscalId: periodoId } });
+        }
+      });
+    }
+    return { simulacion: simular, hasta: hasta.nombrePeriodo, compras: candidatas.length, periodos: porPeriodo.size, excluidas: excluidas.length };
+  } catch (err) {
+    if (err instanceof NotFoundError) throw err;
+    if (err.code && err.code.startsWith('P')) throw new DatabaseError('Error de base de datos', err.message);
+    throw err;
+  }
 };
 
 async function exportarRegistroComprasSUNAT(empresaId, periodoContableId, incluirSaldosIniciales = false) {
@@ -5943,7 +6187,7 @@ async function exportarRegistroComprasSUNAT(empresaId, periodoContableId, inclui
     // (fecha de emisión original; periodo y fecha de anotación del mes del depósito; indicador 6 = emisión anterior al periodo)
     const creditoPosterior = await obtenerOrdenesCreditoFiscalPosterior(empresaId, periodo);
     if (creditoPosterior.length > 0) {
-      const fechaPagoPorOrden = new Map(creditoPosterior.map((c) => [Number(c.id), c.fechaPagoDetraccion]));
+      const fechaPagoPorOrden = new Map(creditoPosterior.map((c) => [Number(c.id), c.fechaAnotacion]));
       const anteriores = await prisma.ordenCompra.findMany({
         where: { id: { in: creditoPosterior.map((c) => c.id) }, ...filtroTipoDocumento },
         include: {
@@ -6325,5 +6569,10 @@ export default {
   actualizarTipoCambio,
   obtenerTodos,
   exportarRegistroComprasSUNAT,
-  obtenerElegiblesRegistroCompras
+  obtenerElegiblesRegistroCompras,
+  declararPeriodoRegistroCompras,
+  reabrirPeriodoRegistroCompras,
+  establecerCreditoFiscalCompras,
+  marcarIgvUsadoHastaPeriodo,
+  obtenerIgvPorVencer
 };

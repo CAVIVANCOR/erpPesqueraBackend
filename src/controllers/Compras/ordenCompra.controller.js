@@ -584,3 +584,79 @@ export async function obtenerElegiblesRegistroCompras(req, res, next) {
     next(err);
   }
 }
+
+/** "Declarar periodo": marca como usado el IGV de las compras del Registro de Compras. Body: empresaId, periodoContableId */
+export async function declararPeriodoRegistroCompras(req, res, next) {
+  try {
+    const { empresaId, periodoContableId } = req.body;
+    if (!empresaId || !periodoContableId) {
+      return res.status(400).json({ message: 'empresaId y periodoContableId son requeridos' });
+    }
+    res.json(toJSONBigInt(await ordenCompraService.declararPeriodoRegistroCompras(Number(empresaId), Number(periodoContableId))));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** Deshace "Declarar periodo". Body: empresaId, periodoContableId */
+export async function reabrirPeriodoRegistroCompras(req, res, next) {
+  try {
+    const { empresaId, periodoContableId } = req.body;
+    if (!empresaId || !periodoContableId) {
+      return res.status(400).json({ message: 'empresaId y periodoContableId son requeridos' });
+    }
+    res.json(toJSONBigInt(await ordenCompraService.reabrirPeriodoRegistroCompras(Number(empresaId), Number(periodoContableId))));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** Marca o desmarca el IGV usado de compras puntuales. Body: empresaId, ordenesIds, periodoContableId?, usarPeriodoPropio?, desmarcar? */
+export async function establecerCreditoFiscalCompras(req, res, next) {
+  try {
+    const { empresaId, ordenesIds, periodoContableId, usarPeriodoPropio, desmarcar } = req.body;
+    if (!empresaId) return res.status(400).json({ message: 'empresaId es requerido' });
+    const data = await ordenCompraService.establecerCreditoFiscalCompras(Number(empresaId), ordenesIds, {
+      periodoContableId: periodoContableId ? Number(periodoContableId) : null,
+      usarPeriodoPropio: Boolean(usarPeriodoPropio),
+      desmarcar: Boolean(desmarcar),
+    });
+    res.json(toJSONBigInt(data));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** Marca en bloque el IGV como usado hasta un periodo, salvo las excluidas. Body: empresaId, hastaPeriodoContableId, excluirIds, simular */
+export async function marcarIgvUsadoHastaPeriodo(req, res, next) {
+  try {
+    const { empresaId, hastaPeriodoContableId, excluirIds, simular } = req.body;
+    if (!empresaId || !hastaPeriodoContableId) {
+      return res.status(400).json({ message: 'empresaId y hastaPeriodoContableId son requeridos' });
+    }
+    const data = await ordenCompraService.marcarIgvUsadoHastaPeriodo(Number(empresaId), Number(hastaPeriodoContableId), {
+      excluirIds,
+      simular: Boolean(simular),
+    });
+    res.json(toJSONBigInt(data));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** Compras con detracción cuyo IGV aún no se usó, con su fecha límite. Query: empresaId, incluirVencidas, diasAviso */
+export async function obtenerIgvPorVencer(req, res, next) {
+  try {
+    const { empresaId, incluirVencidas, diasAviso } = req.query;
+    if (!empresaId) {
+      return res.status(400).json({ message: 'empresaId es requerido' });
+    }
+    const data = await ordenCompraService.obtenerIgvPorVencer(Number(empresaId), {
+      incluirVencidas: incluirVencidas === 'true',
+      ...(diasAviso ? { diasAviso: Number(diasAviso) } : {}),
+    });
+    res.json(toJSONBigInt(data));
+  } catch (err) {
+    next(err);
+  }
+}

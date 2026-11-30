@@ -56,6 +56,38 @@ router.get(
   ordenCompraController.obtenerElegiblesRegistroCompras
 );
 
+// Declarar / reabrir el periodo del Registro de Compras (marca el IGV usado) e IGV por vencer (ANTES DE /:id)
+router.post(
+  '/registro-compras/declarar',
+  autenticarJWT,
+  checkPermission('ordenCompra', 'editar'),
+  ordenCompraController.declararPeriodoRegistroCompras
+);
+router.post(
+  '/registro-compras/reabrir',
+  autenticarJWT,
+  checkPermission('ordenCompra', 'editar'),
+  ordenCompraController.reabrirPeriodoRegistroCompras
+);
+router.post(
+  '/igv-usado/establecer',
+  autenticarJWT,
+  checkPermission('ordenCompra', 'editar'),
+  ordenCompraController.establecerCreditoFiscalCompras
+);
+router.post(
+  '/igv-usado/hasta-periodo',
+  autenticarJWT,
+  checkPermission('ordenCompra', 'editar'),
+  ordenCompraController.marcarIgvUsadoHastaPeriodo
+);
+router.get(
+  '/igv-por-vencer',
+  autenticarJWT,
+  checkPermission('ordenCompra', 'ver'),
+  ordenCompraController.obtenerIgvPorVencer
+);
+
 
 // ========================================
 // RUTAS CRUD PARA ORDENCOMPRA
