@@ -5769,6 +5769,75 @@ async function evaluarDetraccionesRegistroCompras(ordenes, periodo) {
 }
 
 /**
+ * Compras de periodos ANTERIORES cuya detracción terminó de pagarse en el mes del periodo consultado, después del plazo del periodo
+ * de la compra y dentro de los 12 meses de la factura. Su IGV es crédito fiscal del mes del depósito (se reclasifica de 167301 a 40111
+ * con esa fecha), así que deben figurar en el Registro de Compras de ESE mes, solo para usar el IGV; con la fecha de emisión original.
+ * Las compras con detracción pagada dentro del plazo ya se declaran en su propio periodo y no entran aquí.
+ */
+async function obtenerOrdenesCreditoFiscalPosterior(empresaId, periodo) {
+  const inicioMes = new Date(periodo.anio, periodo.mes - 1, 1);
+  const finMes = new Date(periodo.anio, periodo.mes, 0, 23, 59, 59, 999);
+  const indicePeriodo = periodo.anio * 12 + periodo.mes;
+
+  // Detracciones con algún pago en el mes (sin contar reversiones)
+  const pagosDelMes = await prisma.movimientoCaja.groupBy({
+    by: ['detraccionId'],
+    where: { detraccionId: { not: null }, NOT: { esReversion: true }, fechaOperacionMovCaja: { gte: inicioMes, lte: finMes } },
+  });
+  if (pagosDelMes.length === 0) return [];
+
+  const detracciones = await prisma.detraccion.findMany({
+    where: {
+      id: { in: pagosDelMes.map((m) => m.detraccionId) },
+      saldoPendiente: { lte: 0 },
+      ordenCompra: { empresaId, esGerencial: false, comprobanteRecibido: true, aplicaDetraccion: true, periodoContableId: { not: periodo.id } },
+    },
+    select: {
+      id: true,
+      ordenCompra: {
+        select: {
+          id: true, numeroDocumento: true, numeroDocumentoFinal: true, total: true, fechaDocumento: true, fechaFacturacion: true,
+          periodoContable: { select: { anio: true, mes: true } },
+          proveedor: { select: { razonSocial: true } },
+        },
+      },
+    },
+  });
+  if (detracciones.length === 0) return [];
+
+  // El crédito es del mes en que se pagó el ÚLTIMO tramo de la detracción: ese pago debe caer dentro del mes consultado
+  const ultimos = await prisma.movimientoCaja.groupBy({
+    by: ['detraccionId'],
+    where: { detraccionId: { in: detracciones.map((d) => d.id) }, NOT: { esReversion: true } },
+    _max: { fechaOperacionMovCaja: true },
+  });
+  const ultimoPago = new Map(ultimos.map((m) => [Number(m.detraccionId), m._max.fechaOperacionMovCaja]));
+
+  const resultado = [];
+  for (const d of detracciones) {
+    const oc = d.ordenCompra;
+    const fechaPago = ultimoPago.get(Number(d.id)) ? new Date(ultimoPago.get(Number(d.id))) : null;
+    const periodoOC = oc.periodoContable;
+    if (!fechaPago || !periodoOC || fechaPago < inicioMes || fechaPago > finMes) continue;
+    if (periodoOC.anio * 12 + periodoOC.mes >= indicePeriodo) continue;
+    if (fechaPago <= quintoDiaHabilMesSiguiente(periodoOC.anio, periodoOC.mes)) continue; // pagada a tiempo: ya se declaró en su periodo
+    const fechaEmision = new Date(oc.fechaFacturacion || oc.fechaDocumento);
+    const limite12Meses = new Date(fechaEmision);
+    limite12Meses.setMonth(limite12Meses.getMonth() + 12);
+    if (fechaPago > limite12Meses) continue; // pasados 12 meses el crédito se pierde
+    resultado.push({
+      id: oc.id,
+      numeroDocumento: oc.numeroDocumentoFinal || oc.numeroDocumento,
+      proveedor: oc.proveedor?.razonSocial || '',
+      total: oc.total,
+      fechaEmision,
+      fechaPagoDetraccion: fechaPago,
+    });
+  }
+  return resultado;
+}
+
+/**
  * Compras fiscales con comprobante del período, separadas en las que se pueden declarar y las que quedan fuera por
  * la regla de la detracción. Lo usan el TXT SUNAT (internamente) y el Excel/PDF del Registro de Compras.
  */
@@ -5781,9 +5850,13 @@ const obtenerElegiblesRegistroCompras = async (empresaId, periodoContableId) => 
     select: { id: true, numeroDocumento: true, aplicaDetraccion: true, total: true, proveedor: { select: { razonSocial: true } } },
   });
   const { resultado, plazo } = await evaluarDetraccionesRegistroCompras(ordenes, periodo);
+  const creditoPosterior = await obtenerOrdenesCreditoFiscalPosterior(empresaId, periodo);
 
   return {
     plazoDetraccion: plazo,
+    // Compras de meses anteriores que entran en este registro solo por su IGV (detracción pagada en este mes, fuera de plazo)
+    creditoPosterior,
+    idsCreditoPosterior: creditoPosterior.map((oc) => oc.id),
     idsElegibles: ordenes.filter((oc) => resultado.get(Number(oc.id))?.cumple).map((oc) => oc.id),
     excluidas: ordenes
       .filter((oc) => !resultado.get(Number(oc.id))?.cumple)
@@ -5866,6 +5939,32 @@ async function exportarRegistroComprasSUNAT(empresaId, periodoContableId, inclui
         evaluacionDetraccion.get(Number(oc.id))?.cumple;
     });
 
+    // Compras de meses anteriores cuya detracción se terminó de pagar en este mes: se registran aquí, solo para usar su IGV
+    // (fecha de emisión original; periodo y fecha de anotación del mes del depósito; indicador 6 = emisión anterior al periodo)
+    const creditoPosterior = await obtenerOrdenesCreditoFiscalPosterior(empresaId, periodo);
+    if (creditoPosterior.length > 0) {
+      const fechaPagoPorOrden = new Map(creditoPosterior.map((c) => [Number(c.id), c.fechaPagoDetraccion]));
+      const anteriores = await prisma.ordenCompra.findMany({
+        where: { id: { in: creditoPosterior.map((c) => c.id) }, ...filtroTipoDocumento },
+        include: {
+          proveedor: { include: { tipoDocumento: true } },
+          tipoDocumento: true,
+          tipoDocumentoFinal: true,
+          moneda: true,
+          tipoOperacionSunat: true,
+          dcmtoAfectoNCND: { include: { tipoDocumentoFinal: true } },
+          detalles: { include: { tipoAfectacionIGV: true } },
+        },
+      });
+      for (const oc of anteriores) {
+        const codigo = oc.tipoDocumentoFinal?.codigoSunat;
+        if (codigo === "01" || codigo === "03" || codigo === "07" || codigo === "08") {
+          oc.creditoFiscalPosteriorFecha = fechaPagoPorOrden.get(Number(oc.id));
+          documentosOficialesSunat.push(oc);
+        }
+      }
+    }
+
     // Ordenar por fecha de emisión del comprobante del proveedor (fechaFacturacion) ASC.
     // SUNAT exige la fecha del comprobante, no la fecha de creación de la OC (fechaDocumento).
     documentosOficialesSunat = documentosOficialesSunat.sort((a, b) => {
@@ -5881,7 +5980,10 @@ async function exportarRegistroComprasSUNAT(empresaId, periodoContableId, inclui
       // Fecha de emisión = fechaFacturacion (fecha del comprobante del proveedor), NO fechaDocumento
       // (fecha interna de creación de la OC). Es lo que SUNAT exige en el campo 4 del formato 8.1.
       const fechaDoc = oc.fechaFacturacion ? new Date(oc.fechaFacturacion) : null;
-      const fechaCont = oc.fechaContable ? new Date(oc.fechaContable) : null;
+      // Compras de meses anteriores: el periodo y la fecha de anotación son los del depósito de la detracción
+      const fechaCont = oc.creditoFiscalPosteriorFecha
+        ? new Date(oc.creditoFiscalPosteriorFecha)
+        : oc.fechaContable ? new Date(oc.fechaContable) : null;
       
       if (!fechaDoc || !fechaCont) {
         continue;
@@ -5982,7 +6084,8 @@ async function exportarRegistroComprasSUNAT(empresaId, periodoContableId, inclui
 
       const indDetraccion = oc.aplicaDetraccion ? "1" : "";
       const estadoId = Number(oc.estadoId);
-      const estadoSunat = estadoId === 39 ? "1" : "2";
+      // 6 = comprobante con fecha de emisión anterior al periodo (crédito fiscal usado en un mes posterior, dentro de los 12 meses)
+      const estadoSunat = oc.creditoFiscalPosteriorFecha ? "6" : estadoId === 39 ? "1" : "2";
 
       // Formato SUNAT 8.1 - Campos de montos (posiciones 15-25):
       // 15: Base Gravada, 16: IGV, 17: Base No Gravada, 18: ISC

@@ -274,6 +274,33 @@ async function validarDatosPagoEspecializado(data, tx = null) {
   }
 
   // ========================================
+  // LA PARTE DE LA DETRACCIÓN NO SE PAGA COMO PAGO NORMAL
+  // ========================================
+  // Si la compra tiene una detracción pendiente, esa parte del saldo se cancela depositándola en la cuenta de detracciones (con su
+  // constancia), no pagándola al proveedor. Un pago normal que consume esa parte deja la detracción como pendiente para siempre,
+  // la compra queda fuera del Registro de Compras y el IGV por acreditar (167301) nunca se reclasifica a crédito fiscal.
+  // Los pagos que traen los datos de la detracción (aplicaDetraccion, esAutodetraccion o montoDetraccionIngresado) sí la cancelan.
+  if (cuentaPorPagar.ordenCompraId && !data.aplicaDetraccion && !data.esAutodetraccion && !(Number(data.montoDetraccionIngresado) > 0)) {
+    const detraccionPendiente = await db.detraccion.findUnique({ where: { ordenCompraId: cuentaPorPagar.ordenCompraId } });
+    if (detraccionPendiente && Number(detraccionPendiente.saldoPendiente) > 0) {
+      const detraccionEnMonedaDeuda =
+        cuentaPorPagar.moneda?.codigoSunat === 'PEN'
+          ? Number(detraccionPendiente.saldoPendiente)
+          : Number(detraccionPendiente.saldoPendiente) / Number(data.tipoCambio);
+      const maximoPagoNormal = Math.max(0, Number(cuentaPorPagar.saldoPendiente) - detraccionEnMonedaDeuda);
+      if (Number(data.montoAplicadoDeuda) > maximoPagoNormal + 0.05) {
+        const simbolo = cuentaPorPagar.moneda?.simbolo || '';
+        const numeroDoc = cuentaPorPagar.ordenCompra?.numeroDocumentoFinal || cuentaPorPagar.ordenCompra?.numeroDocumento || `#${cuentaPorPagar.id}`;
+        throw new ValidationError(
+          `${numeroDoc} tiene una detracción pendiente de S/ ${Number(detraccionPendiente.saldoPendiente).toFixed(2)}. Esa parte no se paga como pago normal: ` +
+            `pague la detracción con la opción de detracción (depósito en la cuenta de detracciones, con su constancia). ` +
+            `El pago normal puede ser de ${simbolo} ${maximoPagoNormal.toFixed(2)} como máximo.`,
+        );
+      }
+    }
+  }
+
+  // ========================================
   // LA CUENTA ES OBLIGATORIA
   // ========================================
   // Todo movimiento de caja debe pertenecer a una cuenta corriente o caja: de ella salen el saldo corrido, el asiento contable y el
@@ -1482,7 +1509,12 @@ async function reclasificarIgvPorDetraccion({ tx, cuentaPorPagar, detraccion, mo
     tx.planCuentasContable.findFirst({ where: { codigoCuenta: { startsWith: '40111' }, activo: true }, orderBy: { codigoCuenta: 'desc' } }),
     tx.estadoMultiFuncion.findFirst({ where: { id: Number(ESTADO_ASIENTO_CONTABLE.PENDIENTE) } }),
   ]);
-  if (!submoduloOC || !submoduloCaja || !cuentaPorAcreditar || !cuentaIGV || !estadoPendiente) return { asiento: null, avisos };
+  if (!submoduloOC || !submoduloCaja || !cuentaPorAcreditar || !cuentaIGV || !estadoPendiente) {
+    avisos.push(
+      'La detracción quedó pagada pero el IGV NO se reclasificó a crédito fiscal: falta configuración (submódulos de Orden de Compra o Movimiento de Caja, cuentas 167301 o 40111, o el estado de asiento pendiente). Revise el plan de cuentas y los submódulos.',
+    );
+    return { asiento: null, avisos };
+  }
 
   const orden = await tx.ordenCompra.findUnique({
     where: { id: cuentaPorPagar.ordenCompraId },
@@ -1496,7 +1528,14 @@ async function reclasificarIgvPorDetraccion({ tx, cuentaPorPagar, detraccion, mo
     select: { debe: true, haber: true },
   });
   const igvEnCuentaPorAcreditar = lineasCompra.reduce((s, l) => s + Number(l.debe || 0) - Number(l.haber || 0), 0);
-  if (igvEnCuentaPorAcreditar <= 0) return { asiento: null, avisos };
+  if (igvEnCuentaPorAcreditar <= 0) {
+    // Sin esto el usuario no sabría por qué no hubo reclasificación: la compra no dejó IGV en 167301 (p. ej. su asiento se generó antes
+    // de esta regla). Regenerando el asiento de la compra queda el IGV en 167301 y se puede reclasificar.
+    avisos.push(
+      `La detracción de ${orden.numeroDocumento} quedó pagada pero NO hay IGV en 167301 por reclasificar: el asiento de la compra no registró su IGV en esa cuenta. Regenere el asiento de la compra y luego reclasifique el IGV.`,
+    );
+    return { asiento: null, avisos };
+  }
   const lineasYaReclasificadas = await tx.detalleAsientoContable.findMany({
     where: {
       planCuentaId: cuentaPorAcreditar.id,
@@ -3062,6 +3101,24 @@ const ejecutarPagoSoloDetraccion = async (tx, data) => {
     // Igual que el flujo normal: un fallo del asiento no revierte la operación
   }
 
+  // ── Reclasificación del IGV por acreditar (167301 -> 40111) cuando este pago termina de depositar la detracción ──
+  // Es el caso principal: el neto se pagó antes y la detracción se paga después. Igual que en el flujo normal, no tumba el pago:
+  // si algo impide reclasificar, el usuario recibe un aviso específico.
+  let avisosIgvDetraccion = [];
+  try {
+    const reclasificacion = await reclasificarIgvPorDetraccion({
+      tx,
+      cuentaPorPagar,
+      detraccion: detraccionActualizada,
+      movimientoDetraccion: movimientoDetraccionEgreso,
+      empresaId: data.empresaId,
+      creadoPor: data.creadoPor
+    });
+    avisosIgvDetraccion = reclasificacion.avisos;
+  } catch (errorReclasificacion) {
+    avisosIgvDetraccion = [`No se pudo reclasificar el IGV por acreditar a crédito fiscal: ${errorReclasificacion.message}`];
+  }
+
   // ── Recalcular la cuenta por pagar ──
   const pagosRealizados = await tx.pagoCuentaPorPagar.findMany({
     where: { cuentaPorPagarId: Number(data.cuentaPorPagarId) }
@@ -3131,6 +3188,7 @@ const ejecutarPagoSoloDetraccion = async (tx, data) => {
       percepcion: null
     },
     asientosContables: asientosGenerados || [],
+    avisosIgvDetraccion,
     saldosCuentaCorriente,
     resumen: {
       montoBruto: 0,
