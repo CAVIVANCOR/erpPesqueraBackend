@@ -475,11 +475,28 @@ const buscarPersonaPorDNI = async (dni) => {
  * @param {BigInt} id - ID del acceso a instalación
  * @returns {Object} - Acceso actualizado con todas las relaciones
  */
-const procesarSalidaDefinitiva = async (id) => {
+const procesarSalidaDefinitiva = async (id, fechaHoraManual = null) => {
   try {
     // Verificar que el acceso existe
     const acceso = await prisma.accesoInstalacion.findUnique({ where: { id } });
     if (!acceso) throw new NotFoundError('AccesoInstalacion no encontrado');
+
+    // Salida con la hora real indicada por el usuario (jornada importada del reloj que quedó abierta); sin ella, la hora actual.
+    let fechaSalida = new Date();
+    if (fechaHoraManual) {
+      fechaSalida = new Date(fechaHoraManual);
+      if (Number.isNaN(fechaSalida.getTime())) throw new ValidationError('La fecha y hora de la salida no es válida.');
+      if (fechaSalida > new Date()) throw new ValidationError('La salida definitiva no puede estar en el futuro.');
+      const ultimoMovimiento = await prisma.accesoInstalacionDetalle.findFirst({
+        where: { accesoInstalacionId: id },
+        orderBy: { fechaHora: 'desc' },
+        select: { fechaHora: true },
+      });
+      const piso = ultimoMovimiento?.fechaHora || acceso.fechaHora;
+      if (fechaSalida < piso) {
+        throw new ValidationError(`La salida definitiva no puede ser anterior al último movimiento (${piso.toLocaleString('es-PE', { timeZone: 'America/Lima' })}).`);
+      }
+    }
     
     // Verificar que no esté ya sellado
     if (acceso.accesoSellado) {
@@ -497,7 +514,7 @@ const procesarSalidaDefinitiva = async (id) => {
       const accesoActualizado = await tx.accesoInstalacion.update({
         where: { id },
         data: {
-          fechaHoraSalidaDefinitiva: new Date(),
+          fechaHoraSalidaDefinitiva: fechaSalida,
           accesoSellado: true
         }
       });
@@ -506,7 +523,7 @@ const procesarSalidaDefinitiva = async (id) => {
       await tx.accesoInstalacionDetalle.create({
         data: {
           accesoInstalacionId: id,
-          fechaHora: new Date(),
+          fechaHora: fechaSalida,
           tipoMovimientoId: BigInt(4), // 4 = SALIDA DEFINITIVA (según catálogo TipoMovimientoAcceso)
           areaDestinoVisitaId: acceso.areaDestinoVisitaId || null,
           observaciones: 'Salida definitiva procesada automáticamente'

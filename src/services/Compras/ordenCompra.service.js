@@ -5724,7 +5724,9 @@ const formatearFechaCorta = (fecha) =>
  * Las compras sin detracción cumplen siempre (la retención y la percepción no condicionan el registro).
  */
 async function evaluarDetraccionesRegistroCompras(ordenes, periodo) {
-  const plazo = quintoDiaHabilMesSiguiente(periodo.anio, periodo.mes);
+  // Una compra con detracción sale en el Registro del MES EN QUE SE PAGÓ la detracción (si es posterior a su periodo, saldrá en el
+  // registro de ese mes por obtenerOrdenesCreditoFiscalPosterior). El plazo es, entonces, el último día del periodo consultado.
+  const plazo = new Date(periodo.anio, periodo.mes, 0, 23, 59, 59, 999);
   const resultado = new Map();
   // Si el IGV de la compra ya se usó en otro periodo (periodoCreditoFiscalId), no se vuelve a declarar aquí: duplicaría el crédito
   const yaUsadas = ordenes.filter((oc) => oc.periodoCreditoFiscalId && Number(oc.periodoCreditoFiscalId) !== Number(periodo.id));
@@ -5764,7 +5766,7 @@ async function evaluarDetraccionesRegistroCompras(ordenes, periodo) {
     if (new Date(fechaPago) > plazo) {
       return resultado.set(Number(oc.id), {
         cumple: false,
-        motivo: `Detracción pagada el ${formatearFechaCorta(new Date(fechaPago))}, después del plazo (${formatearFechaCorta(plazo)})`,
+        motivo: `Detracción pagada el ${formatearFechaCorta(new Date(fechaPago))}, después de este periodo: su IGV saldrá en el Registro del mes del pago`,
       });
     }
     return resultado.set(Number(oc.id), { cumple: true });

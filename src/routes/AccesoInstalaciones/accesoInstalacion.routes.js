@@ -40,6 +40,14 @@ router.get(
   accesoInstalacionController.buscarPersonaPorDNI,
 );
 
+// Importación de marcaciones de Relojcontrol como accesos del personal (simulación o importación)
+router.post(
+  "/importar-relojcontrol",
+  autenticarJWT,
+  checkPermission("accesoInstalacion", "crear"),
+  accesoInstalacionController.importarRelojcontrol,
+);
+
 router.get(
   "/:id",
   autenticarJWT,

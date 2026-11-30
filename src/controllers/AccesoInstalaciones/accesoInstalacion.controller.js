@@ -1,5 +1,19 @@
 import accesoInstalacionService from '../../services/AccesoInstalaciones/accesoInstalacion.service.js';
+import importacionRelojcontrolService from '../../services/AccesoInstalaciones/importacionRelojcontrol.service.js';
 import toJSONBigInt from '../../utils/toJSONBigInt.js';
+
+/**
+ * Importa (o simula) las marcaciones de Relojcontrol de un rango de fechas como accesos del personal.
+ * Body: { desde, hasta, simular }
+ */
+export async function importarRelojcontrol(req, res, next) {
+  try {
+    const { desde, hasta, simular } = req.body;
+    res.json(toJSONBigInt(await importacionRelojcontrolService.importar({ desde, hasta, simular: Boolean(simular) })));
+  } catch (err) {
+    next(err);
+  }
+}
 
 /**
  * Controlador para AccesoInstalacion
@@ -105,7 +119,8 @@ export async function buscarVehiculoPorPlaca(req, res, next) {
 export async function procesarSalidaDefinitiva(req, res, next) {
   try {
     const id = Number(req.params.id);
-    const accesoActualizado = await accesoInstalacionService.procesarSalidaDefinitiva(id);
+    // fechaHora es opcional: RRHH la indica al completar una jornada importada del reloj; sin ella se usa la hora actual (portería).
+    const accesoActualizado = await accesoInstalacionService.procesarSalidaDefinitiva(id, req.body?.fechaHora || null);
     res.json(toJSONBigInt(accesoActualizado));
   } catch (err) {
     next(err);

@@ -1587,24 +1587,10 @@ async function reclasificarIgvPorDetraccion({ tx, cuentaPorPagar, detraccion, mo
       include: { estado: true },
     });
 
-  const plazoDeposito = sumarDiasUtilesLaV(finMesFactura, 5);
-  let fechaAsiento;
-  let periodoAsiento;
-  if (fechaDeposito <= plazoDeposito) {
-    // El crédito es del mes de la factura: el asiento va al cierre de ese mes si el período sigue abierto
-    periodoAsiento = periodoFactura || (await buscarPeriodo(finMesFactura));
-    fechaAsiento = finMesFactura;
-    if (!periodoAbierto(periodoAsiento)) {
-      avisos.push(
-        `La detracción de ${etiquetaDoc} se depositó dentro del plazo, pero el período de la factura ya está cerrado: el IGV (S/ ${monto.toFixed(2)}) se reclasificó con la fecha del depósito. El IGV declarado y el saldo de 40111 de ese mes pueden diferir; revíselo con su contador.`,
-      );
-      periodoAsiento = await buscarPeriodo(fechaDeposito);
-      fechaAsiento = fechaDeposito;
-    }
-  } else {
-    periodoAsiento = await buscarPeriodo(fechaDeposito);
-    fechaAsiento = fechaDeposito;
-  }
+  // Regla del negocio: el IGV es crédito fiscal del MES EN QUE SE PAGA LA DETRACCIÓN (el gasto y el costo se quedan en el mes de la
+  // factura). El asiento lleva la fecha del pago, sin importar si fue dentro o fuera del plazo del quinto día hábil.
+  const periodoAsiento = await buscarPeriodo(fechaDeposito);
+  const fechaAsiento = fechaDeposito;
   if (!periodoAbierto(periodoAsiento)) {
     avisos.push(
       `El IGV de ${etiquetaDoc} (S/ ${monto.toFixed(2)}) NO se reclasificó: no hay un período contable abierto para la fecha ${fechaAsiento.toISOString().slice(0, 10)}. Abra el período y regenere la reclasificación.`,
