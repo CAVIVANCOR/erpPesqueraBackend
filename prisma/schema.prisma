@@ -6801,6 +6801,7 @@ model PeriodoContable {
   pagosLetraCambio       PagoLetraCambio[]                                // ⭐ NUEVO: pagos de letras de este período contable
   prestamosEntidad       PrestamoEntidad[]
   pagosPrestamoEntidad   PagoPrestamoEntidad[]
+  ordenesCompraCreditoFiscal OrdenCompra[] @relation("OrdenCompraPeriodoCreditoFiscal")   // Compras cuyo IGV se usó en este periodo
 
   @@unique([empresaId, anio, mes])
   @@index([empresaId])
@@ -8090,7 +8091,10 @@ model OrdenCompra {
 
   esAnticipo                  Boolean         @default(false)   // Factura de anticipo entregado al proveedor: carga a 422101, no genera stock ni kardex
   ordenCompraFinalAnticipoId  BigInt?                           // Factura final en la que se descontó este anticipo (null = disponible)
+  periodoCreditoFiscalId      BigInt?   // Periodo en que se usó el IGV de esta compra en el Registro de Compras (null = aún no usado)
 
+
+  periodoCreditoFiscal        PeriodoContable? @relation("OrdenCompraPeriodoCreditoFiscal", fields: [periodoCreditoFiscalId], references: [id])
   ordenCompraFinalAnticipo    OrdenCompra?    @relation("OrdenCompraAnticiposAplicados", fields: [ordenCompraFinalAnticipoId], references: [id])
   anticiposAplicados          OrdenCompra[]   @relation("OrdenCompraAnticiposAplicados")  // Anticipos descontados en esta factura final
 
@@ -8164,6 +8168,8 @@ model OrdenCompra {
   @@index([activoAfectoId])                                              // ⭐ NUEVO: Índice para activo afecto
   @@index([bancoFactoringId])
   @@index([ordenCompraFinalAnticipoId])                                  // Anticipos aplicados a una factura final
+  @@index([periodoCreditoFiscalId])
+
 }
 
 
