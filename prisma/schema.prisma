@@ -2644,6 +2644,7 @@ model Empresa {
   regimenLaboral      RegimenLaboral?     @relation(fields: [regimenLaboralId], references: [id])  // Régimen laboral de la empresa
   contratosPersonal   ContratoPersonal[]                                                            // Contratos de personal de la empresa
   planillas           Planilla[]                                                                        // ⭐ RRHH: Planillas de la empresa
+  cierresPlanilla CierrePlanilla[]
 
   @@index([monedaCalculosLiqId])
   @@index([regimenLaboralId])
@@ -2813,7 +2814,7 @@ model EntidadComercial {
   contratistasOT                  DetContratistasOT[] @relation("ContratistaOT")
   accesosInstalacion              AccesoInstalacion[]  @relation("AccesoEntidadComercial")
   tiposDeudaTributaria            TipoDeudaTributaria[]     // 🆕 AGREGAR
-
+  cronogramasVencimiento          CronogramaVencimiento[] @relation("CronogramaVencimientoEntidad")
   detracciones                    Detraccion[]        // ✅ AGREGAR - Todas las detracciones de esta entidad
   retenciones                     Retencion[]         // ✅ AGREGAR - Todas las retenciones de esta entidad
   percepciones                    Percepcion[]        // ✅ AGREGAR - Todas las percepciones de esta entidad
@@ -4657,6 +4658,46 @@ model ConceptoPlanilla {
   @@index([tipoDeudaId])
 }
 
+// Cierre mensual de planillas de una empresa
+model CierrePlanilla {
+  id                BigInt   @id @default(autoincrement())
+  empresaId         BigInt
+  anio              Int
+  mes               Int                                     // Mes del cierre (el de la fecha fin de las planillas)
+  periodoContableId BigInt
+  asientoContableId BigInt?                                 // Asiento consolidado generado
+  creadoEn          DateTime @default(now())
+  creadoPor         BigInt?
+  actualizadoEn     DateTime @updatedAt
+  actualizadoPor    BigInt?
+
+  empresa           Empresa           @relation(fields: [empresaId], references: [id])
+  periodoContable   PeriodoContable   @relation(fields: [periodoContableId], references: [id])
+  planillas         Planilla[]
+
+  @@unique([empresaId, anio, mes])                          // Un solo cierre por empresa y mes
+}
+
+// Cronograma de vencimientos tributarios (se carga cada año)
+model CronogramaVencimiento {
+  id                   BigInt   @id @default(autoincrement())
+  entidadRecaudadoraId BigInt                               // SUNAT, EsSalud, ONP, AFP... (EntidadComercial)
+  anio                 Int
+  mes                  Int                                  // Período tributario (el mes que se declara)
+  ultimoDigitoRuc      Int?                                 // 0 a 9; vacío = aplica a cualquier RUC (ej. AFP)
+  fechaVencimiento     DateTime @db.Date
+  creadoEn             DateTime @default(now())
+  creadoPor            BigInt?
+  actualizadoEn        DateTime @updatedAt
+  actualizadoPor       BigInt?
+
+  entidadRecaudadora   EntidadComercial @relation("CronogramaVencimientoEntidad", fields: [entidadRecaudadoraId], references: [id])
+
+  @@unique([entidadRecaudadoraId, anio, mes, ultimoDigitoRuc])
+  @@index([anio, mes])
+}
+
+
 // ════════════════════════════════════════════════════════════
 // RRHH — CUENTAS CONTABLES DEL CONCEPTO POR CATEGORÍA DEL TRABAJADOR
 // La categoría se deduce de Personal: pescador (cargo patrón, motorista, panguero o tripulante), obrero (esObrero) o empleado.
@@ -4732,6 +4773,8 @@ model Planilla {
   creadoPor                 BigInt?
   actualizadoEn             DateTime  @updatedAt
   actualizadoPor            BigInt?
+  cierrePlanillaId          BigInt?
+  cierrePlanilla            CierrePlanilla? @relation(fields: [cierrePlanillaId], references: [id])
 
   // Relaciones
   empresa                   Empresa             @relation(fields: [empresaId], references: [id])
@@ -6802,6 +6845,7 @@ model PeriodoContable {
   prestamosEntidad       PrestamoEntidad[]
   pagosPrestamoEntidad   PagoPrestamoEntidad[]
   ordenesCompraCreditoFiscal OrdenCompra[] @relation("OrdenCompraPeriodoCreditoFiscal")   // Compras cuyo IGV se usó en este periodo
+  cierresPlanilla CierrePlanilla[]
 
   @@unique([empresaId, anio, mes])
   @@index([empresaId])
