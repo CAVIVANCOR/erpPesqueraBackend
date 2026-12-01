@@ -38,6 +38,14 @@ router.put(
   cuentaCorrienteController.actualizar
 );
 
+// Corrección de la auditoría (solo superusuario; lo valida el controlador)
+router.put(
+  '/:id/auditoria',
+  autenticarJWT,
+  checkPermission('cuentaCorriente', 'editar'),
+  cuentaCorrienteController.corregirAuditoria
+);
+
 router.get(
   '/:id/referencias', 
   autenticarJWT, 

@@ -359,6 +359,43 @@ const actualizar = async (id, data) => {
   }
 };
 
+/**
+ * Corrección de los datos de auditoría (quién y cuándo creó o modificó la cuenta). Solo la usa el superusuario desde el diálogo de
+ * auditoría. Va aparte de `actualizar`, que siempre estampa la fecha de actualización con "ahora" y pisaría la fecha corregida.
+ */
+const corregirAuditoria = async (id, data) => {
+  try {
+    const existente = await prisma.cuentaCorriente.findUnique({ where: { id }, select: { id: true } });
+    if (!existente) throw new NotFoundError("ID de Cuenta Corriente No existe");
+
+    const fecha = (valor, etiqueta) => {
+      const f = new Date(valor);
+      if (Number.isNaN(f.getTime())) throw new ValidationError(`La ${etiqueta} indicada no es válida`);
+      return f;
+    };
+    const cambios = {};
+    if (data.creadoEn) cambios.creadoEn = fecha(data.creadoEn, "fecha de creación");
+    if (data.actualizadoEn) cambios.actualizadoEn = fecha(data.actualizadoEn, "fecha de actualización");
+    for (const campo of ["creadoPorId", "actualizadoPorId"]) {
+      if (data[campo] === undefined) continue;
+      if (data[campo] === null) {
+        cambios[campo] = null;
+        continue;
+      }
+      const personal = await prisma.personal.findUnique({ where: { id: Number(data[campo]) }, select: { id: true } });
+      if (!personal) throw new ValidationError(`El usuario indicado para ${campo === "creadoPorId" ? "la creación" : "la actualización"} no existe`);
+      cambios[campo] = personal.id;
+    }
+    if (Object.keys(cambios).length === 0) throw new ValidationError("No hay datos de auditoría para corregir");
+
+    return await prisma.cuentaCorriente.update({ where: { id }, data: cambios });
+  } catch (err) {
+    if (err instanceof NotFoundError || err instanceof ValidationError) throw err;
+    if (err.code && err.code.startsWith("P")) throw new DatabaseError("Error de base de datos", err.message);
+    throw err;
+  }
+};
+
 // Tablas que referencian una cuenta corriente: delegado de Prisma, campo y descripción para el usuario
 const REFERENCIAS_CUENTA = [
   { modelo: "movimientoCaja", campo: "cuentaCorrienteOrigenId", descripcion: "Movimientos de caja (como cuenta de origen)" },
@@ -375,6 +412,12 @@ const REFERENCIAS_CUENTA = [
   { modelo: "prestamoEntidad", campo: "cuentaCorrienteId", descripcion: "Préstamos con accionistas y terceros" },
 ];
 
+const LIMITE_IDS_REFERENCIA = 10;
+
+/** Texto "tabla: N (ids 1, 2, 3 y N más)" de una referencia, para los mensajes de error */
+const detalleReferencia = (r) =>
+  `${r.descripcion}: ${r.cantidad} (ids ${r.ids.join(", ")}${r.cantidad > r.ids.length ? ` y ${r.cantidad - r.ids.length} más` : ""})`;
+
 /** Registros de otras tablas que referencian la cuenta corriente (solo las que tienen registros). */
 const obtenerReferencias = async (id) => {
   const cuenta = await prisma.cuentaCorriente.findUnique({
@@ -382,13 +425,16 @@ const obtenerReferencias = async (id) => {
     select: { id: true, numeroCuenta: true, banco: { select: { nombre: true } } },
   });
   if (!cuenta) throw new NotFoundError("Cuenta corriente no encontrada");
+  // Además de cuántos registros usan la cuenta, se informan los primeros ids para que el usuario pueda ubicarlos y corregirlos
   const conteos = await Promise.all(
-    REFERENCIAS_CUENTA.map(async (r) => ({
-      tabla: r.modelo,
-      campo: r.campo,
-      descripcion: r.descripcion,
-      cantidad: await prisma[r.modelo].count({ where: { [r.campo]: id } }),
-    })),
+    REFERENCIAS_CUENTA.map(async (r) => {
+      const where = { [r.campo]: id };
+      const [cantidad, registros] = await Promise.all([
+        prisma[r.modelo].count({ where }),
+        prisma[r.modelo].findMany({ where, select: { id: true }, orderBy: { id: "asc" }, take: LIMITE_IDS_REFERENCIA }),
+      ]);
+      return { tabla: r.modelo, campo: r.campo, descripcion: r.descripcion, cantidad, ids: registros.map((x) => x.id) };
+    }),
   );
   const referencias = conteos.filter((c) => c.cantidad > 0);
   return {
@@ -402,7 +448,7 @@ const eliminar = async (id) => {
   try {
     const { cuenta, referencias } = await obtenerReferencias(id);
     if (referencias.length > 0) {
-      const detalle = referencias.map((r) => `${r.descripcion}: ${r.cantidad}`).join("; ");
+      const detalle = referencias.map(detalleReferencia).join("; ");
       throw new ConflictError(
         `No se puede eliminar la cuenta corriente ${cuenta.numeroCuenta}${cuenta.banco ? ` del banco ${cuenta.banco}` : ""} porque tiene registros asociados en: ${detalle}. Elimine o reasigne esos registros antes de eliminar la cuenta; si ya tiene movimientos, lo recomendable es desactivarla.`,
         referencias,
@@ -430,6 +476,7 @@ export default {
   obtenerPorId,
   crear,
   actualizar,
+  corregirAuditoria,
   eliminar,
   obtenerReferencias,
 };
