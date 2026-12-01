@@ -5,6 +5,7 @@ import { RUTINAS_PLANILLA } from './rutinasPlanilla.js';
 import parametroLegalService from '../parametroLegal.service.js';
 import tarifaEntidadPensionService from '../tarifaEntidadPension.service.js';
 import vacacionesService from '../vacaciones.service.js';
+import { validarMarcacionesDelPeriodo } from './planillaAsistencia.js';
 
 /**
  * Cálculo de una planilla: toma los contratos activos de la empresa para el periodo, aplica los conceptos
@@ -174,7 +175,7 @@ export async function calcularPlanilla(tx, planilla) {
       personal: {
         select: {
           id: true, nombres: true, apellidos: true, cargoId: true, esObrero: true, cesado: true, fechaCese: true, fechaIngreso: true,
-          entidadPensionId: true, tipoComisionPensionId: true, tieneAsignacionFamiliar: true, aplicaSctr: true,
+          entidadPensionId: true, tipoComisionPensionId: true, tieneAsignacionFamiliar: true, aplicaSctr: true, marcaAsistencia: true,
         },
       },
     },
@@ -185,6 +186,9 @@ export async function calcularPlanilla(tx, planilla) {
       'No hay contratos activos para este periodo. Verifique en Contratos de Personal que la empresa tenga contratos vigentes con la misma periodicidad de pago (o "Se paga por temporada").',
     );
   }
+
+  // Jornadas abiertas (marcas impares) o marcaciones sin importar bloquean la planilla hasta que RRHH las revise
+  await validarMarcacionesDelPeriodo(tx, planilla, contratos);
 
   const [parametros, tarifas, conceptos] = await Promise.all([
     parametroLegalService.obtenerVigentes(fechaFin, empresa?.regimenLaboralId),

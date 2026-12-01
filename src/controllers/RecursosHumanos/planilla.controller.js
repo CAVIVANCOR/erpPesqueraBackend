@@ -1,5 +1,34 @@
 import planillaService from '../../services/RecursosHumanos/planilla.service.js';
+import planillaMarcacionesService from '../../services/RecursosHumanos/planillaMarcaciones.service.js';
+import diasLaboradosService from '../../services/RecursosHumanos/diasLaborados.service.js';
+
+/** Trabajadores hábiles del periodo con sus días laborados. Query: empresaId, fechaInicio, fechaFin, periodicidadDias */
+export async function diasLaborados(req, res, next) {
+  try {
+    res.json(toJSONBigInt(await diasLaboradosService.listar(req.query)));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** Agrega o quita jornadas manuales de un trabajador. Body: personalId, fechaInicio, fechaFin, agregar, quitar, horaEntrada, horaSalida, usuarioId */
+export async function guardarDiasLaborados(req, res, next) {
+  try {
+    res.json(toJSONBigInt(await diasLaboradosService.guardar(req.body)));
+  } catch (err) {
+    next(err);
+  }
+}
 import toJSONBigInt from '../../utils/toJSONBigInt.js';
+
+/** Marcaciones de los trabajadores de la planilla dentro de su periodo (solo lectura) */
+export async function marcaciones(req, res, next) {
+  try {
+    res.json(toJSONBigInt(await planillaMarcacionesService.obtener(Number(req.params.id))));
+  } catch (err) {
+    next(err);
+  }
+}
 
 // El personal que ejecuta la acción llega en el cuerpo (usuarioId = Personal.id del usuario)
 const usuarioDe = (req) => (req.body?.usuarioId ? Number(req.body.usuarioId) : null);

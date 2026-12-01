@@ -30,8 +30,9 @@ const OFFSET_PERU = '-05:00';
 const DESFASE_PERU_MS = 5 * 60 * 60 * 1000;
 // Dos marcas del mismo trabajador a menos de este tiempo se consideran una doble pulsación del reloj.
 const VENTANA_DOBLE_MARCA_MS = 60 * 1000;
-// Número fijo del bloqueo de base de datos que serializa las importaciones (pg_advisory_xact_lock).
-const BLOQUEO_IMPORTACION = 7310262;
+// Número fijo del bloqueo de base de datos que serializa las importaciones y los registros manuales de asistencia (pg_advisory_xact_lock):
+// ambos crean jornadas y no deben cruzarse.
+export const BLOQUEO_IMPORTACION = 7310262;
 // Las observaciones del acceso empiezan con esta marca: identifica lo importado frente a lo registrado a mano en portería.
 export const MARCA_IMPORTACION = 'Importado de Relojcontrol';
 const AVISO_ABIERTO = ' | REVISAR: falta la marca de salida definitiva';

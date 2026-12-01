@@ -7,6 +7,10 @@ router.get('/', planillaController.listar);
 router.get('/afpnet', planillaController.obtenerDatosAfpnet);
 router.get('/plame', planillaController.obtenerDatosPlame);
 router.get('/boleta-mensual', planillaController.boletaMensual);
+// Días laborados por trabajador al armar la planilla (DEBE IR ANTES DE /:id)
+router.get('/dias-laborados', planillaController.diasLaborados);
+router.put('/dias-laborados', planillaController.guardarDiasLaborados);
+router.get('/:id/marcaciones', planillaController.marcaciones);
 router.get('/:id', planillaController.obtenerPorId);
 router.post('/', planillaController.generar);
 router.put('/conceptos/:conceptoId', planillaController.corregirConcepto);
