@@ -314,7 +314,17 @@ export async function calcularPlanilla(tx, planilla) {
 
     // Suspensiones del trabajador en el periodo: vacaciones se pagan aparte (remuneración vacacional), los subsidios los paga EsSalud y
     // las faltas o licencias sin goce no se pagan. Las licencias con goce se pagan dentro del básico.
-    const suspensiones = contrato.esLocacionServicios ? [] : suspensionesPorPersonal.get(Number(personal.id)) || [];
+    // Cuando el periodo cruza dos contratos del mismo trabajador (p. ej. cambio de sueldo a mitad de quincena), cada boleta solo toma las
+    // suspensiones que caen dentro de SU tramo: si no, unas vacaciones del primer tramo también se restarían en la boleta del segundo.
+    const suspensiones = contrato.esLocacionServicios || !rango
+      ? []
+      : (suspensionesPorPersonal.get(Number(personal.id)) || [])
+          .map((s) => {
+            const desde = Math.max(indiceDia(s.fechaInicio), rango.inicio);
+            const hasta = Math.min(indiceDia(s.fechaFin), rango.fin);
+            return hasta >= desde ? { ...s, fechaInicio: new Date(desde * MS_DIA), fechaFin: new Date(hasta * MS_DIA), dias: hasta - desde + 1 } : null;
+          })
+          .filter(Boolean);
     const sumaDias = (filtro) => suspensiones.filter(filtro).reduce((total, s) => total + s.dias, 0);
     const diasVacaciones = sumaDias((s) => s.tipo.esDescansoVacacional);
     const diasSubsidiados = sumaDias((s) => s.tipo.esSubsidio);
