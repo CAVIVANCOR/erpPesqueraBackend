@@ -167,7 +167,7 @@ const resolver = async (data, usuarioId) => {
     const previas = await prisma.asistenciaResolucion.findMany({ where: { personalId, fecha: { in: fechas.map(aFechaUtc) } } });
     const conVacacion = previas.find((p) => p.suspensionLaboralId);
     if (conVacacion) {
-      throw new ConflictError(`El ${formatoDia(conVacacion.fecha.toISOString().slice(0, 10))} ya está compensado con vacaciones. Quite esa resolución primero para cambiarla.`);
+      throw new ConflictError(`El ${formatoDia(conVacacion.fecha.toISOString().slice(0, 10))} ya está registrado como vacaciones. Quite esa resolución primero para cambiarla.`);
     }
 
     const vacacion = resolucion === 'COMPENSADA_VACACIONES' ? await prepararVacacion(personalId) : null;
