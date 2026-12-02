@@ -104,12 +104,16 @@ const eliminar = async (id) => {
   }
 };
 
-/** Horario vigente de cada trabajador de la empresa (con marca de asistencia), para la pantalla de asignación */
+// Solo tienen horario los trabajadores en planilla (contrato vigente que no es locación de servicios): quien no tiene contrato o presta
+// locación de servicios cobra por recibo por honorarios y no se le controla la jornada.
+const contratoDePlanilla = (empresaId) => ({ contratosPersonal: { some: { empresaId, activo: true, esLocacionServicios: false } } });
+
+/** Horario vigente de cada trabajador de planilla de la empresa (con marca de asistencia), para la pantalla de asignación */
 const listarAsignaciones = async ({ empresaId }) => {
   try {
     if (!empresaId) throw new ValidationError('Indique la empresa de las asignaciones.');
     const trabajadores = await prisma.personal.findMany({
-      where: { empresaId, cesado: false, marcaAsistencia: true },
+      where: { empresaId, cesado: false, marcaAsistencia: true, ...contratoDePlanilla(empresaId) },
       select: {
         id: true, nombres: true, apellidos: true, numeroDocumento: true,
         horariosAsignados: { where: { vigenteHasta: null }, include: { horario: { select: { id: true, nombre: true } } }, orderBy: { vigenteDesde: 'desc' }, take: 1 },
@@ -140,8 +144,12 @@ const asignar = async ({ horarioId, personalIds, vigenteDesde }, usuarioId) => {
     const fechaDesde = new Date(new Date(vigenteDesde).getTime() - 5 * 3600000);
     const inicio = new Date(Date.UTC(fechaDesde.getUTCFullYear(), fechaDesde.getUTCMonth(), fechaDesde.getUTCDate()));
 
-    const trabajadores = await prisma.personal.findMany({ where: { id: { in: personalIds.map(Number) }, empresaId: horario.empresaId }, select: { id: true, nombres: true, apellidos: true } });
+    const trabajadores = await prisma.personal.findMany({ where: { id: { in: personalIds.map(Number) }, empresaId: horario.empresaId }, select: { id: true, nombres: true, apellidos: true, contratosPersonal: { where: { empresaId: horario.empresaId, activo: true, esLocacionServicios: false }, select: { id: true }, take: 1 } } });
     if (trabajadores.length !== personalIds.length) throw new ValidationError('Algún trabajador elegido no pertenece a la empresa del horario.');
+    const sinContratoPlanilla = trabajadores.filter((t) => t.contratosPersonal.length === 0).map((t) => `${t.apellidos} ${t.nombres}`.trim());
+    if (sinContratoPlanilla.length > 0) {
+      throw new ValidationError(`No se asigna horario a quien no tiene contrato de planilla vigente (sin contrato o locación de servicios): ${sinContratoPlanilla.join(', ')}.`);
+    }
 
     await prisma.$transaction(async (tx) => {
       for (const t of trabajadores) {
