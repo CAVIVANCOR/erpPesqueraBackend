@@ -12,6 +12,9 @@ import { NotFoundError, DatabaseError, ValidationError, ConflictError } from '..
  * Si falta la fila, el cierre se detiene con un mensaje que indica exactamente qué cargar.
  */
 
+// RUC de la SUNAT: su cronograma rige para todos los tributos que se pagan por PLAME (renta de 5ta, EsSalud, ONP)
+const RUC_SUNAT = '20131312955';
+
 const manejarError = (err, contexto) => {
   if (err instanceof NotFoundError || err instanceof ValidationError || err instanceof ConflictError) throw err;
   throw new DatabaseError(`Error al ${contexto}: ${err.message}`);
@@ -128,9 +131,15 @@ const obtenerFecha = async ({ entidadRecaudadoraId, anio, mes, ultimoDigitoRuc =
   if (!entidadRecaudadoraId) {
     throw new ValidationError(`El tipo de deuda tributaria${descripcionTipo ? ` "${descripcionTipo}"` : ''} no tiene entidad recaudadora: configúrela en Tipos de Deuda Tributaria.`);
   }
-  const filas = await prisma.cronogramaVencimiento.findMany({
-    where: { entidadRecaudadoraId, anio, mes, OR: [{ ultimoDigitoRuc }, { ultimoDigitoRuc: null }] },
-  });
+  const buscar = (entidadId) =>
+    prisma.cronogramaVencimiento.findMany({ where: { entidadRecaudadoraId: entidadId, anio, mes, OR: [{ ultimoDigitoRuc }, { ultimoDigitoRuc: null }] } });
+  let filas = await buscar(entidadRecaudadoraId);
+  // Los tributos de SUNAT, EsSalud y ONP (PLAME) vencen el mismo día: si la entidad no tiene fechas propias se usa el cronograma de SUNAT,
+  // para no repetirlo por entidad. Las AFP tienen sus propias fechas.
+  if (filas.length === 0) {
+    const sunat = await prisma.entidadComercial.findFirst({ where: { numeroDocumento: RUC_SUNAT }, select: { id: true } });
+    if (sunat && Number(sunat.id) !== Number(entidadRecaudadoraId)) filas = await buscar(sunat.id);
+  }
   const fila = filas.find((f) => f.ultimoDigitoRuc !== null) || filas[0];
   if (!fila) {
     const entidad = await prisma.entidadComercial.findUnique({ where: { id: entidadRecaudadoraId }, select: { razonSocial: true } });
