@@ -146,12 +146,21 @@ const asignar = async ({ horarioId, personalIds, vigenteDesde }, usuarioId) => {
     await prisma.$transaction(async (tx) => {
       for (const t of trabajadores) {
         const vigentes = await tx.personalHorario.findMany({ where: { personalId: t.id, OR: [{ vigenteHasta: null }, { vigenteHasta: { gte: inicio } }] }, orderBy: { vigenteDesde: 'asc' } });
+        let corregido = false;
         for (const v of vigentes) {
+          // Mismo inicio y aún vigente: es una corrección del horario asignado (p. ej. se eligió mal al asignarlo), no un cambio posterior.
+          // Se reemplaza el horario de esa misma asignación para no dejar una vigencia de cero días.
+          if (v.vigenteDesde.getTime() === inicio.getTime() && !v.vigenteHasta) {
+            await tx.personalHorario.update({ where: { id: v.id }, data: { horarioId: horario.id, actualizadoPor: usuarioId } });
+            corregido = true;
+            continue;
+          }
           if (v.vigenteDesde >= inicio) {
-            throw new ConflictError(`${t.apellidos} ${t.nombres} ya tiene un horario que empieza el ${v.vigenteDesde.toISOString().slice(0, 10)}, igual o posterior a ${inicio.toISOString().slice(0, 10)}. Elija una fecha posterior.`);
+            throw new ConflictError(`${t.apellidos} ${t.nombres} ya tiene un horario que empieza el ${v.vigenteDesde.toISOString().slice(0, 10)} y otro posterior, igual o posterior a ${inicio.toISOString().slice(0, 10)}. Elija una fecha posterior a la del último horario.`);
           }
           await tx.personalHorario.update({ where: { id: v.id }, data: { vigenteHasta: new Date(inicio.getTime() - MS_DIA), actualizadoPor: usuarioId } });
         }
+        if (corregido) continue;
         await tx.personalHorario.create({ data: { personalId: t.id, horarioId: horario.id, vigenteDesde: inicio, creadoPor: usuarioId, actualizadoPor: usuarioId } });
       }
     });
