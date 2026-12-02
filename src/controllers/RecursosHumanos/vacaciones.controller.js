@@ -26,6 +26,7 @@ export const generarPeriodos = accion((req) =>
     : vacacionesService.generarPeriodosEmpresa(Number(req.body.empresaId), req.body.creadoPor, req.body.desde),
 );
 export const actualizarPeriodo = accion((req) => vacacionesService.actualizarPeriodo(id(req), req.body));
+export const eliminarPeriodo = accion((req) => vacacionesService.eliminarPeriodo(id(req)));
 
 export const listarSuspensiones = accion((req) => vacacionesService.listarSuspensiones(req.query));
 export const obtenerSuspension = accion((req) => vacacionesService.obtenerSuspension(id(req)));

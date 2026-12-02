@@ -12,6 +12,7 @@ router.delete('/tipos/:id', vacaciones.eliminarTipo);
 // Periodos vacacionales (derecho por año de servicios)
 router.post('/periodos/generar', vacaciones.generarPeriodos);
 router.put('/periodos/:id', vacaciones.actualizarPeriodo);
+router.delete('/periodos/:id', vacaciones.eliminarPeriodo);
 
 // Suspensiones: vacaciones, faltas, descansos...
 router.get('/suspensiones', vacaciones.listarSuspensiones);

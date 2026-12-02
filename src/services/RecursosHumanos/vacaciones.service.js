@@ -22,6 +22,16 @@ const diasEntre = (inicio, fin) => indiceDia(fin) - indiceDia(inicio) + 1;
 const redondear = (valor) => Math.round((valor + Number.EPSILON) * 100) / 100;
 const nombreCompleto = (p) => `${p.apellidos} ${p.nombres}`.trim();
 
+// Criterio de RRHH: el ingreso que cuenta para las vacaciones es el inicio del PRIMER CONTRATO de planilla del trabajador (los de locación de
+// servicios no son relación laboral). Solo si no tiene contratos de planilla se usa la fecha de ingreso de su ficha de Personal.
+const CONTRATO_PLANILLA = { esLocacionServicios: false, activo: true };
+const fechaIngresoVacacional = async (personal) => {
+  const primero = await prisma.contratoPersonal.findFirst({
+    where: { personalId: personal.id, ...CONTRATO_PLANILLA }, orderBy: { fechaInicio: 'asc' }, select: { fechaInicio: true },
+  });
+  return primero?.fechaInicio ?? personal.fechaIngreso ?? null;
+};
+
 const aFecha = (valor, etiqueta) => {
   const fecha = new Date(valor);
   if (valor === undefined || valor === null || valor === '' || Number.isNaN(fecha.getTime())) {
@@ -160,8 +170,9 @@ const generarPeriodos = async (personalId, usuarioId = null, desde = null) => {
       select: { id: true, nombres: true, apellidos: true, fechaIngreso: true, fechaCese: true, cesado: true, empresaId: true },
     });
     if (!personal) throw new NotFoundError('Trabajador no encontrado');
-    if (!personal.fechaIngreso) {
-      throw new ValidationError(`${nombreCompleto(personal)} no tiene fecha de ingreso: complétela en su ficha de Personal para generar sus periodos vacacionales.`);
+    const ingreso = await fechaIngresoVacacional(personal);
+    if (!ingreso) {
+      throw new ValidationError(`${nombreCompleto(personal)} no tiene contrato de planilla ni fecha de ingreso en su ficha: registre su contrato para generar sus periodos vacacionales.`);
     }
     const empresa = await prisma.empresa.findUnique({ where: { id: personal.empresaId }, select: { regimenLaboralId: true } });
     const diasDerecho = await diasDerechoVigente(empresa?.regimenLaboralId, new Date());
@@ -174,8 +185,8 @@ const generarPeriodos = async (personalId, usuarioId = null, desde = null) => {
 
     const nuevos = [];
     for (let n = 1; n <= 80; n++) {
-      const inicio = sumarAnios(personal.fechaIngreso, n - 1);
-      const fin = desdeIndice(indiceDia(sumarAnios(personal.fechaIngreso, n)) - 1);
+      const inicio = sumarAnios(ingreso, n - 1);
+      const fin = desdeIndice(indiceDia(sumarAnios(ingreso, n)) - 1);
       if (indiceDia(fin) > limite) break; // el año de servicios todavía no se completa: aún no nace el derecho
       if (existentes.has(n)) continue;
       if (inicioControl && indiceDia(fin) < indiceDia(inicioControl)) continue;
@@ -201,7 +212,7 @@ const generarPeriodos = async (personalId, usuarioId = null, desde = null) => {
 const generarPeriodosEmpresa = async (empresaId, usuarioId = null, desde = null) => {
   try {
     const trabajadores = await prisma.personal.findMany({
-      where: { empresaId, cesado: false, fechaIngreso: { not: null } },
+      where: { empresaId, cesado: false, OR: [{ fechaIngreso: { not: null } }, { contratosPersonal: { some: CONTRATO_PLANILLA } }] },
       select: { id: true, nombres: true, apellidos: true },
     });
     let creados = 0;
@@ -224,20 +235,39 @@ const actualizarPeriodo = async (id, data) => {
     const existente = await prisma.periodoVacacional.findUnique({ where: { id } });
     if (!existente) throw new NotFoundError('Periodo vacacional no encontrado');
     const campos = {};
-    if (data.diasVendidos !== undefined) {
-      const vendidos = Number(data.diasVendidos);
-      if (!Number.isInteger(vendidos) || vendidos < 0) throw new ValidationError('Los días vendidos deben ser un número entero mayor o igual a cero.');
+    const entero = (valor, nombre) => {
+      const n = Number(valor);
+      if (!Number.isInteger(n) || n < 0) throw new ValidationError(`${nombre} debe ser un número entero mayor o igual a cero.`);
+      return n;
+    };
+    // Las fechas llegan como medianoche local de Perú (toISOString): se guarda su día calendario a medianoche UTC, igual que al generar los periodos
+    const diaCalendario = (valor, nombre) => {
+      const f = new Date(valor);
+      if (Number.isNaN(f.getTime())) throw new ValidationError(`La fecha "${nombre}" no es válida.`);
+      return new Date(Date.UTC(f.getUTCFullYear(), f.getUTCMonth(), f.getUTCDate()));
+    };
+
+    if (data.diasVendidos !== undefined || data.diasDerecho !== undefined) {
+      const vendidos = data.diasVendidos !== undefined ? entero(data.diasVendidos, 'Los días vendidos') : existente.diasVendidos;
+      const derecho = data.diasDerecho !== undefined ? entero(data.diasDerecho, 'Los días de derecho') : existente.diasDerecho;
       const tomados = await prisma.suspensionLaboral.aggregate({
         _sum: { dias: true },
         where: { periodoVacacionalId: id, estado: { not: 'ANULADA' } },
       });
       const comprometidos = Number(tomados._sum.dias || 0);
-      if (vendidos + comprometidos > existente.diasDerecho) {
+      if (vendidos + comprometidos > derecho) {
         throw new ValidationError(
-          `No se pueden vender ${vendidos} días: el periodo tiene ${existente.diasDerecho} días de derecho y ${comprometidos} ya están gozados o programados.`,
+          `Los días no alcanzan: el periodo tendría ${derecho} días de derecho, ${vendidos} vendidos y ${comprometidos} ya gozados o programados.`,
         );
       }
       campos.diasVendidos = vendidos;
+      campos.diasDerecho = derecho;
+    }
+    if (data.fechaInicio !== undefined) campos.fechaInicio = diaCalendario(data.fechaInicio, 'Desde');
+    if (data.fechaFin !== undefined) campos.fechaFin = diaCalendario(data.fechaFin, 'Hasta');
+    if (data.fechaLimiteGoce !== undefined) campos.fechaLimiteGoce = diaCalendario(data.fechaLimiteGoce, 'Límite de goce');
+    if ((campos.fechaFin || existente.fechaFin) < (campos.fechaInicio || existente.fechaInicio)) {
+      throw new ValidationError('La fecha "Hasta" del periodo no puede ser anterior a la fecha "Desde".');
     }
     if (data.observaciones !== undefined) campos.observaciones = data.observaciones ? String(data.observaciones) : null;
     if (data.activo !== undefined) campos.activo = Boolean(data.activo);
@@ -281,8 +311,9 @@ const validarSuspension = async (campos, idActual = null) => {
     throw new ValidationError('La fecha de fin no puede ser anterior a la fecha de inicio.');
   }
   if (!ESTADOS.includes(campos.estado)) throw new ValidationError(`El estado debe ser uno de: ${ESTADOS.join(', ')}.`);
-  if (personal.fechaIngreso && indiceDia(campos.fechaInicio) < indiceDia(personal.fechaIngreso)) {
-    throw new ValidationError(`${nombreCompleto(personal)} ingresó el ${desdeIndice(indiceDia(personal.fechaIngreso)).toISOString().slice(0, 10)}: la suspensión no puede empezar antes.`);
+  const ingreso = await fechaIngresoVacacional(personal);
+  if (ingreso && indiceDia(campos.fechaInicio) < indiceDia(ingreso)) {
+    throw new ValidationError(`${nombreCompleto(personal)} ingresó el ${desdeIndice(indiceDia(ingreso)).toISOString().slice(0, 10)} (inicio de su primer contrato): la suspensión no puede empezar antes.`);
   }
 
   if (campos.estado !== 'ANULADA') {
@@ -435,6 +466,27 @@ const cambiarEstadoSuspension = async (id, estado, data = {}) => {
   }
 };
 
+/**
+ * Elimina un periodo vacacional solo si no tiene historia: ninguna vacación (programada, ejecutada ni anulada) lo usa.
+ * Sirve para quitar periodos generados con una fecha de ingreso equivocada; luego se regeneran con "Generar periodos".
+ */
+const eliminarPeriodo = async (id) => {
+  try {
+    const periodo = await prisma.periodoVacacional.findUnique({ where: { id }, include: { personal: { select: { nombres: true, apellidos: true } } } });
+    if (!periodo) throw new NotFoundError('Periodo vacacional no encontrado');
+    const usos = await prisma.suspensionLaboral.count({ where: { periodoVacacionalId: id } });
+    if (usos > 0) {
+      throw new ConflictError(
+        `El periodo ${periodo.numeroPeriodo} de ${nombreCompleto(periodo.personal)} tiene ${usos} vacación(es) registrada(s). Elimine o reasigne esas vacaciones primero; un periodo con historia no se elimina.`,
+      );
+    }
+    await prisma.periodoVacacional.delete({ where: { id } });
+    return { eliminado: true };
+  } catch (err) {
+    manejarError(err, 'eliminar el periodo vacacional');
+  }
+};
+
 const eliminarSuspension = async (id) => {
   try {
     const existente = await prisma.suspensionLaboral.findUnique({ where: { id } });
@@ -514,6 +566,11 @@ const calcularSaldos = async (filtros = {}) => {
     ]);
     const remuneraciones = await remuneracionesVigentes(ids, hoy, divisor);
     const cargoPorId = new Map(cargos.map((c) => [Number(c.id), c.descripcion]));
+    // Ingreso de cada trabajador = inicio de su primer contrato de planilla (la ficha solo si no tiene contratos)
+    const primerosContratos = ids.length
+      ? await prisma.contratoPersonal.groupBy({ by: ['personalId'], where: { personalId: { in: ids }, ...CONTRATO_PLANILLA }, _min: { fechaInicio: true } })
+      : [];
+    const ingresoPorId = new Map(primerosContratos.map((c) => [Number(c.personalId), c._min.fechaInicio]));
 
     return personales.map((p) => {
       const id = Number(p.id);
@@ -541,6 +598,8 @@ const calcularSaldos = async (filtros = {}) => {
             fechaLimiteGoce: x.fechaLimiteGoce,
             diasDerecho: x.diasDerecho,
             diasVendidos: x.diasVendidos,
+            observaciones: x.observaciones,
+            activo: x.activo,
             gozados,
             programados,
             pendientes: Math.max(0, porGozar),
@@ -561,7 +620,7 @@ const calcularSaldos = async (filtros = {}) => {
         trabajador: nombreCompleto(p),
         numeroDocumento: p.numeroDocumento,
         cargo: p.cargoId ? cargoPorId.get(Number(p.cargoId)) || null : null,
-        fechaIngreso: p.fechaIngreso,
+        fechaIngreso: ingresoPorId.get(id) ?? p.fechaIngreso,
         cesado: p.cesado,
         remuneracionMensual: rem.mensual,
         remuneracionDiaria: rem.diaria,
@@ -749,6 +808,7 @@ export default {
   crearSuspension,
   actualizarSuspension,
   cambiarEstadoSuspension,
+  eliminarPeriodo,
   eliminarSuspension,
   calcularSaldos,
   resumenEstadistico,
