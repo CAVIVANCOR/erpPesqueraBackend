@@ -278,6 +278,7 @@ import contratoPersonalRoutes from './RecursosHumanos/contratoPersonal.routes.js
 import vacacionesRoutes from './RecursosHumanos/vacaciones.routes.js';
 import conceptoPlanillaRoutes from './RecursosHumanos/conceptoPlanilla.routes.js';
 import planillaRoutes from './RecursosHumanos/planilla.routes.js';
+import cierrePlanillaRoutes from './RecursosHumanos/cierrePlanilla.routes.js';
 import plame4taRoutes from './RecursosHumanos/plame4ta.routes.js';
 import deudaConPersonalRoutes from './Tesoreria/deudaConPersonal.routes.js';
 import pagoDeudaPersonalRoutes from './Tesoreria/pagoDeudaPersonal.routes.js';
@@ -770,6 +771,7 @@ router.use('/recursos-humanos/contratos-personal', contratoPersonalRoutes);
 router.use('/recursos-humanos/vacaciones', vacacionesRoutes);
 router.use('/recursos-humanos/conceptos-planilla', conceptoPlanillaRoutes);
 router.use('/recursos-humanos/planillas', planillaRoutes);
+router.use('/recursos-humanos/cierre-planilla', cierrePlanillaRoutes);
 router.use('/recursos-humanos/plame-4ta', plame4taRoutes);
 router.use('/tesoreria/tipo-detraccion', tipoDetraccionRoutes);
 

@@ -8,6 +8,7 @@ router.get('/afpnet', planillaController.obtenerDatosAfpnet);
 router.get('/plame', planillaController.obtenerDatosPlame);
 router.get('/boleta-mensual', planillaController.boletaMensual);
 // Días laborados por trabajador al armar la planilla (DEBE IR ANTES DE /:id)
+router.get('/reporte-tardanzas', planillaController.reporteTardanzas);
 router.get('/dias-laborados', planillaController.diasLaborados);
 router.put('/dias-laborados', planillaController.guardarDiasLaborados);
 router.get('/:id/marcaciones', planillaController.marcaciones);

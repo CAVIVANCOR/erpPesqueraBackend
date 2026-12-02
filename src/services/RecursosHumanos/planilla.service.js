@@ -11,6 +11,12 @@ import {
 } from '../../utils/planilla.constants.js';
 import periodoContableService from '../Contabilidad/periodoContable.service.js';
 import { calcularPlanilla } from './planilla/planillaCalculo.js';
+import {
+  acumularLineas,
+  esConceptoMensual,
+  esRetencionAlTrabajador,
+  incluirTrabajadoresParaContabilidad,
+} from './planilla/planillaConceptosMensuales.js';
 
 /**
  * Servicio de Planillas.
@@ -313,11 +319,13 @@ const reabrir = async (id, usuarioId = null) => {
 };
 
 /**
- * Aprobación del gerente general: en una sola transacción crea las deudas con el personal (una por trabajador y tipo de
- * deuda), el asiento contable de la planilla y pasa la planilla a APROBADO_GERENCIA. Si algo falla, no queda nada a medias.
+ * Aprobación del gerente general de UNA PERIODICIDAD (quincena o mes pagado): en una sola transacción crea las deudas con el
+ * personal (una por trabajador y tipo de deuda, por el NETO a pagar), el asiento contable de la remuneración y pasa la planilla
+ * a APROBADO_GERENCIA. Si algo falla, no queda nada a medias.
  *
- * Asiento: por cada concepto, Debe = cuenta del Debe y Haber = cuenta del Haber del concepto para la categoría del
- * trabajador (empleado, obrero o pescador). En un descuento el Debe es la deuda con el trabajador y el Haber la entidad.
+ * Asiento: solo los conceptos propios del trabajador (Debe = gasto, Haber = remuneraciones por pagar). Las retenciones de
+ * AFP/ONP y 5ta, los aportes del empleador y las provisiones se contabilizan UNA SOLA VEZ en el cierre mensual
+ * (cierrePlanilla.service.js), con todas las planillas cuya fecha fin cae en el mes. Ver planillaConceptosMensuales.js.
  */
 const aprobarGerencia = async (id, usuarioId) => {
   try {
@@ -329,21 +337,7 @@ const aprobarGerencia = async (id, usuarioId) => {
 
     const trabajadores = await prisma.planillaTrabajador.findMany({
       where: { planillaId: id },
-      include: {
-        personal: {
-          select: {
-            id: true, nombres: true, apellidos: true,
-            entidadPension: { select: { descripcion: true, cuentaPasivoEmpleadoId: true, cuentaPasivoObreroId: true } },
-          },
-        },
-        conceptos: {
-          include: {
-            conceptoPlanilla: {
-              select: { id: true, codigo: true, claveMotor: true, tipoDeudaId: true, pasivoEsDelTrabajador: true, cuentas: true },
-            },
-          },
-        },
-      },
+      include: incluirTrabajadoresParaContabilidad,
     });
     if (trabajadores.length === 0) throw new ValidationError('La planilla no tiene boletas. Regenérela antes de aprobarla.');
 
@@ -353,36 +347,10 @@ const aprobarGerencia = async (id, usuarioId) => {
       throw new ValidationError(`El período contable ${periodo.nombrePeriodo} no está abierto: no se pueden crear los asientos de la planilla.`);
     }
 
-    // Cuentas del asiento: Debe y Haber por concepto y categoría; se acumula en céntimos (Debe positivo, Haber negativo)
-    const netoPorCuenta = new Map();
-    const sinCuentas = new Set();
-    for (const trabajador of trabajadores) {
-      const categoria = trabajador.esPescador ? 'pescador' : trabajador.esObrero ? 'obrero' : 'empleado';
-      for (const fila of trabajador.conceptos) {
-        const centimos = Math.round(Number(fila.monto) * 100);
-        if (centimos === 0) continue;
-        const cuentas = fila.conceptoPlanilla.cuentas.find(
-          (c) => Boolean(c.esPescador) === trabajador.esPescador && Boolean(c.esObrero) === (trabajador.esPescador ? false : trabajador.esObrero),
-        );
-        // Los conceptos de pensión (AFP/ONP) acreditan la cuenta de SU entidad (417101, 403201...), que depende del trabajador
-        const esPension = Boolean(fila.conceptoPlanilla.claveMotor?.startsWith('PENSION_'));
-        const entidad = trabajador.personal.entidadPension;
-        const cuentaEntidad = esPension ? (trabajador.esObrero || trabajador.esPescador ? entidad?.cuentaPasivoObreroId : entidad?.cuentaPasivoEmpleadoId) : null;
-        const cuentaHaber = cuentaEntidad || cuentas?.cuentaPasivoId;
-        if (!cuentas?.cuentaGastoId || !cuentaHaber) {
-          sinCuentas.add(
-            esPension && !cuentaEntidad && !cuentas?.cuentaPasivoId
-              ? `${fila.conceptoPlanilla.codigo} (${categoria}; la entidad ${entidad?.descripcion || 'de pensión'} no tiene cuenta para esta categoría)`
-              : `${fila.conceptoPlanilla.codigo} (${categoria})`,
-          );
-          continue;
-        }
-        const debe = Number(cuentas.cuentaGastoId);
-        const haber = Number(cuentaHaber);
-        netoPorCuenta.set(debe, (netoPorCuenta.get(debe) || 0) + centimos);
-        netoPorCuenta.set(haber, (netoPorCuenta.get(haber) || 0) - centimos);
-      }
-    }
+    // Cuentas del asiento POR PERIODICIDAD: solo los conceptos propios del trabajador. Las retenciones de AFP/ONP y 5ta, los aportes del
+    // empleador y las provisiones NO se contabilizan aquí: esperan al cierre mensual (cierrePlanilla.service.js), que consolida todas
+    // las planillas del mes. Se acumula en céntimos (Debe positivo, Haber negativo).
+    const { netoPorCuenta, sinCuentas } = acumularLineas(trabajadores, (fila) => !esConceptoMensual(fila.conceptoPlanilla));
     if (sinCuentas.size > 0) {
       throw new ValidationError(
         `Faltan las cuentas del Debe y del Haber para: ${[...sinCuentas].join(', ')}. Cree el concepto con sus cuentas en Conceptos de Planilla y regenere la planilla.`,
@@ -424,15 +392,35 @@ const aprobarGerencia = async (id, usuarioId) => {
         const deudasCreadas = [];
         for (const trabajador of trabajadores) {
           const porTipo = new Map();
+          let retencionesCentimos = 0;
+          const filasRetencion = [];
           for (const fila of trabajador.conceptos) {
             const { tipoDeudaId, pasivoEsDelTrabajador } = fila.conceptoPlanilla;
+            const centimos = Math.round(Number(fila.monto) * 100);
+            // Retenciones de AFP/ONP y 5ta: no tienen tipo de deuda propio (su deuda es con la AFP/SUNAT y nace en el cierre mensual),
+            // pero SÍ reducen lo que se le debe pagar al trabajador: la deuda con el personal es por el neto.
+            if (fila.naturaleza === 'DESCUENTO' && esRetencionAlTrabajador(fila.conceptoPlanilla)) {
+              retencionesCentimos += centimos;
+              filasRetencion.push(fila);
+              continue;
+            }
             if (!tipoDeudaId || !pasivoEsDelTrabajador) continue;
             const grupo = porTipo.get(Number(tipoDeudaId)) || { centimos: 0, filas: [] };
-            const centimos = Math.round(Number(fila.monto) * 100);
             if (fila.naturaleza === 'INGRESO') grupo.centimos += centimos;
             else if (fila.naturaleza === 'DESCUENTO') grupo.centimos -= centimos;
             grupo.filas.push(fila);
             porTipo.set(Number(tipoDeudaId), grupo);
+          }
+          // Las retenciones se descuentan de la deuda de mayor monto del trabajador (su remuneración principal: sueldo o salario)
+          if (retencionesCentimos > 0) {
+            const principal = [...porTipo.values()].sort((a, b) => b.centimos - a.centimos)[0];
+            if (!principal || principal.centimos <= 0) {
+              throw new ValidationError(
+                `${trabajador.personal.apellidos} ${trabajador.personal.nombres} tiene retenciones (AFP/ONP o 5ta) pero ningún ingreso con tipo de deuda al que descontarlas: revise los conceptos de su boleta.`,
+              );
+            }
+            principal.centimos -= retencionesCentimos;
+            principal.filas.push(...filasRetencion);
           }
           for (const [tipoDeudaId, grupo] of porTipo) {
             if (grupo.centimos < 0) {
@@ -554,6 +542,13 @@ const revertirAprobacionGerencia = async (id, usuarioId = null) => {
     const planilla = await obtenerOFallar(id);
     if (Number(planilla.estadoId) !== ESTADO_PLANILLA.APROBADO_GERENCIA) {
       throw new ConflictError('Solo se puede revertir una planilla APROBADA POR GERENCIA.');
+    }
+    // Una planilla cubierta por un cierre mensual no se puede deshacer sin antes revertir el cierre (sus retenciones y aportes ya se contabilizaron)
+    if (planilla.cierrePlanillaId) {
+      const cierre = await prisma.cierrePlanilla.findUnique({ where: { id: planilla.cierrePlanillaId }, select: { anio: true, mes: true } });
+      throw new ConflictError(
+        `No se puede revertir: la planilla pertenece al cierre mensual ${String(cierre?.mes).padStart(2, '0')}/${cierre?.anio}. Revierta primero ese cierre en Cierre mensual de planillas.`,
+      );
     }
 
     const filas = await prisma.planillaTrabajadorConcepto.findMany({

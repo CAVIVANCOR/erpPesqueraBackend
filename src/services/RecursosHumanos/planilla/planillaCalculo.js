@@ -6,6 +6,7 @@ import parametroLegalService from '../parametroLegal.service.js';
 import tarifaEntidadPensionService from '../tarifaEntidadPension.service.js';
 import vacacionesService from '../vacaciones.service.js';
 import { validarMarcacionesDelPeriodo } from './planillaAsistencia.js';
+import { cargarJornadasPorTrabajador, clasificarDias } from './planillaAsistenciaDias.js';
 
 /**
  * Cálculo de una planilla: toma los contratos activos de la empresa para el periodo, aplica los conceptos
@@ -67,8 +68,9 @@ function rangoEfectivo(planilla, contrato, personal) {
  * día de la semana: lunes a viernes las de un día hábil, sábado las del sábado y domingo cero. Los días del periodo fuera del contrato
  * (ingreso o cese a mitad de mes) también se descuentan.
  */
-function calcularHorasJornada(planilla, rango, suspensiones, horasMes, horasHabil, horasSabado) {
-  const noTrabajados = new Set();
+function calcularHorasJornada(planilla, rango, suspensiones, horasMes, horasHabil, horasSabado, diasFalta = new Set()) {
+  // Las faltas injustificadas (días laborables sin jornada) también restan las horas de ese día
+  const noTrabajados = new Set(diasFalta);
   const inicioPeriodo = indiceDia(planilla.fechaInicio);
   const finPeriodo = indiceDia(planilla.fechaFin);
   for (let d = inicioPeriodo; d <= finPeriodo; d++) {
@@ -175,7 +177,7 @@ export async function calcularPlanilla(tx, planilla) {
       personal: {
         select: {
           id: true, nombres: true, apellidos: true, cargoId: true, esObrero: true, cesado: true, fechaCese: true, fechaIngreso: true,
-          entidadPensionId: true, tipoComisionPensionId: true, tieneAsignacionFamiliar: true, aplicaSctr: true, marcaAsistencia: true,
+          entidadPensionId: true, tipoComisionPensionId: true, tieneAsignacionFamiliar: true, aplicaSctr: true, marcaAsistencia: true, esAdministrativo: true,
         },
       },
     },
@@ -283,6 +285,12 @@ export async function calcularPlanilla(tx, planilla) {
     fechaInicio,
     fechaFin,
   );
+  // Asistencia: jornadas completas (reloj o días laborados registrados a mano) de quienes marcan asistencia, para descontar faltas y pagar jornaleros
+  const jornadasPorPersonal = await cargarJornadasPorTrabajador(
+    tx,
+    planilla,
+    contratos.filter((c) => !c.esLocacionServicios && c.personal.marcaAsistencia).map((c) => Number(c.personalId)),
+  );
   const horasMes = variablesLegales.HORAS_JORNADA_MES || HORAS_JORNADA_MES_POR_DEFECTO;
   const horasHabil = variablesLegales.HORAS_DIA_HABIL || HORAS_DIA_HABIL_POR_DEFECTO;
   const horasSabado = variablesLegales.HORAS_SABADO ?? HORAS_SABADO_POR_DEFECTO;
@@ -304,9 +312,31 @@ export async function calcularPlanilla(tx, planilla) {
     const diasVacaciones = sumaDias((s) => s.tipo.esDescansoVacacional);
     const diasSubsidiados = sumaDias((s) => s.tipo.esSubsidio);
     const diasSinGoce = sumaDias((s) => !s.tipo.esDescansoVacacional && !s.tipo.esSubsidio && !s.tipo.conGoceRemuneracion);
-    const diasNoLaborados = sumaDias((s) => !s.tipo.esSubsidio);
-    const diasSinMovilidad = sumaDias((s) => !s.tipo.pagaMovilidad);
-    const dias = Math.max(0, diasCubiertos - diasSubsidiados - diasSinGoce); // días con remuneración (laborados, vacaciones y licencias con goce)
+    const diasConGoce = sumaDias((s) => !s.tipo.esDescansoVacacional && !s.tipo.esSubsidio && s.tipo.conGoceRemuneracion);
+
+    // ASISTENCIA (solo quien marca asistencia): faltas injustificadas y días laborados. Ver planillaAsistenciaDias.js
+    const controlaAsistencia = !contrato.esLocacionServicios && Boolean(personal.marcaAsistencia);
+    if (contrato.esJornal && !contrato.esLocacionServicios && !personal.marcaAsistencia) {
+      throw new ValidationError(
+        `${nombrePersonal(personal)} es jornalero (se paga por día laborado) pero no tiene "Marca asistencia" activo. Actívelo en su ficha de Personal y registre sus días laborados en "Días laborados por trabajador".`,
+      );
+    }
+    const asistencia = controlaAsistencia && rango ? clasificarDias(rango, suspensiones, jornadasPorPersonal.get(Number(personal.id))) : null;
+    if (asistencia && asistencia.laborados === 0 && asistencia.faltas > 0) {
+      throw new ValidationError(
+        `${nombrePersonal(personal)} no tiene ninguna jornada registrada en el periodo ni suspensión que lo cubra. Importe las marcaciones (Leer marcaciones), registre sus días en "Días laborados por trabajador" o registre su vacación o licencia, y genere la planilla de nuevo.`,
+      );
+    }
+    const diasFaltas = asistencia?.faltas || 0;
+    // Días no laborados: suspensiones (menos subsidios) más las faltas injustificadas detectadas por la asistencia
+    const diasNoLaborados = sumaDias((s) => !s.tipo.esSubsidio) + diasFaltas;
+    const diasSinMovilidad = sumaDias((s) => !s.tipo.pagaMovilidad) + diasFaltas;
+    // Jornalero: días laborados + domingos y feriados del periodo (si laboró) + vacaciones y licencias con goce.
+    // Los demás: días cubiertos menos subsidios, licencias sin goce y faltas injustificadas.
+    const dias =
+      asistencia && contrato.esJornal
+        ? asistencia.laborados + (asistencia.laborados > 0 ? asistencia.descansos : 0) + diasVacaciones + diasConGoce
+        : Math.max(0, diasCubiertos - diasSubsidiados - diasSinGoce - diasFaltas);
     if (dias <= 0) continue;
     const diasBasico = Math.max(0, dias - diasVacaciones);
 
@@ -319,7 +349,11 @@ export async function calcularPlanilla(tx, planilla) {
     const remuneracionVacacional = diasVacaciones > 0 ? redondear(redondear(totalRemuneracion) - basico) : 0;
     // La movilidad se paga completa durante las vacaciones y se descuenta solo por los días de los tipos que no la pagan (faltas...)
     const movilidadDevengada = redondear((Number(contrato.movilidadFija || 0) / baseDias) * Math.max(0, diasCubiertos - diasSinMovilidad));
-    const horasJornada = mesCalendario ? calcularHorasJornada(planilla, rango, suspensiones, horasMes, horasHabil, horasSabado) : null;
+    const horasJornada = mesCalendario ? calcularHorasJornada(planilla, rango, suspensiones, horasMes, horasHabil, horasSabado, asistencia?.diasFalta) : null;
+    // Tardanza: solo se muestra (no se descuenta); minutos del periodo de las marcas del reloj, para boleta y reportes
+    const minutosTardanza = controlaAsistencia && personal.esAdministrativo // el horario flexible no tiene hora de ingreso
+      ? [...(jornadasPorPersonal.get(Number(personal.id))?.tardanzas.values() || [])].reduce((total, t) => total + t.minutos, 0)
+      : 0;
 
     const esPescador = CARGOS_PESCADOR_IDS.includes(Number(personal.cargoId));
     // Gratificación: solo la planilla que contiene el 15 de julio o el 15 de diciembre la paga; las locaciones no la tienen
@@ -337,6 +371,8 @@ export async function calcularPlanilla(tx, planilla) {
       DIAS_SUBSIDIADOS: diasSubsidiados,
       DIAS_SIN_GOCE: diasSinGoce,
       DIAS_NO_LABORADOS: diasNoLaborados,
+      DIAS_FALTAS: diasFaltas,
+      MINUTOS_TARDANZA: minutosTardanza,
       DIAS_MES: diasCalendarioDelPeriodo(planilla),
       REMUNERACION_CONTRATO: Number(contrato.remuneracionBasica),
       // Movilidad fija mensual del contrato (no remunerativa): completa y proporcional a los días del periodo; el concepto elige cuál usar
@@ -443,7 +479,11 @@ export async function calcularPlanilla(tx, planilla) {
       contratoPersonalId: contrato.id,
       esObrero: Boolean(personal.esObrero) && !esPescador,
       esPescador,
-      diasTrabajados: Math.max(0, diasCubiertos - diasNoLaborados - diasSubsidiados),
+      // Jornalero: días laborados más domingos y feriados pagados; los demás: días cubiertos menos suspensiones y faltas
+      diasTrabajados:
+        asistencia && contrato.esJornal
+          ? asistencia.laborados + (asistencia.laborados > 0 ? asistencia.descansos : 0)
+          : Math.max(0, diasCubiertos - diasNoLaborados - diasSubsidiados),
       diasMes: mesCalendario ? baseDias : null,
       diasNoLaborados,
       diasSubsidiados,

@@ -1,5 +1,6 @@
 import prisma from '../../config/prismaClient.js';
 import { NotFoundError, DatabaseError } from '../../utils/errors.js';
+import { esJornadaManual, minutosTardanza } from './planilla/planillaAsistenciaDias.js';
 
 /**
  * Marcaciones (jornadas de control de acceso) de los trabajadores de una planilla, dentro del periodo de la planilla.
@@ -62,6 +63,10 @@ const obtener = async (planillaId) => {
         })
       : [];
 
+    // Solo el personal con horario rígido (esAdministrativo) tiene hora de ingreso: el de horario flexible no acumula tardanza
+    const rigidos = new Set(
+      (await prisma.personal.findMany({ where: { id: { in: personalIds }, esAdministrativo: true }, select: { id: true } })).map((p) => Number(p.id)),
+    );
     const porTrabajador = new Map(personalIds.map((id) => [Number(id), []]));
     accesos.forEach((a) => {
       const marcas = a.detalles.map((d) => ({ fechaHora: d.fechaHora, movimiento: String(d.tipoMovimiento?.nombre || '').toUpperCase() }));
@@ -72,6 +77,8 @@ const obtener = async (planillaId) => {
         horasTrabajadas: horasTrabajadas(marcas),
         estado: a.accesoSellado || a.fechaHoraSalidaDefinitiva ? 'COMPLETA' : 'ABIERTA',
         observaciones: a.observaciones || null,
+        // Tardanza (hora oficial 08:30, tolerancia 10 min): solo se muestra, no se descuenta. Las jornadas registradas a mano no tienen hora real.
+        tardanzaMin: esJornadaManual(a.observaciones) || !rigidos.has(Number(a.personalIngresoId)) ? 0 : minutosTardanza(a.fechaHora),
       });
     });
 
@@ -86,6 +93,8 @@ const obtener = async (planillaId) => {
           dias: new Set(jornadas.map((j) => j.dia)).size,
           horas: Math.round(jornadas.reduce((s, j) => s + j.horasTrabajadas, 0) * 100) / 100,
           abiertas: jornadas.filter((j) => j.estado === 'ABIERTA').length,
+          minutosTardanza: jornadas.reduce((s, j) => s + j.tardanzaMin, 0),
+          diasTarde: jornadas.filter((j) => j.tardanzaMin > 0).length,
         },
       })),
     };

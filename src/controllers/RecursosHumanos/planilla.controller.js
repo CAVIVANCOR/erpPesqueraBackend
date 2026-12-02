@@ -1,6 +1,7 @@
 import planillaService from '../../services/RecursosHumanos/planilla.service.js';
 import planillaMarcacionesService from '../../services/RecursosHumanos/planillaMarcaciones.service.js';
 import diasLaboradosService from '../../services/RecursosHumanos/diasLaborados.service.js';
+import tardanzasService from '../../services/RecursosHumanos/tardanzas.service.js';
 
 /** Trabajadores hábiles del periodo con sus días laborados. Query: empresaId, fechaInicio, fechaFin, periodicidadDias */
 export async function diasLaborados(req, res, next) {
@@ -21,6 +22,16 @@ export async function guardarDiasLaborados(req, res, next) {
 }
 import toJSONBigInt from '../../utils/toJSONBigInt.js';
 
+/** Reporte de tardanzas (historial de puntualidad). Query: empresaId, desde, hasta (yyyy-MM-dd), personalId (opcional) */
+export async function reporteTardanzas(req, res, next) {
+  try {
+    const { empresaId, desde, hasta, personalId } = req.query;
+    res.json(toJSONBigInt(await tardanzasService.reporte({ empresaId: Number(empresaId), desde, hasta, personalId: personalId ? Number(personalId) : undefined })));
+  } catch (err) {
+    next(err);
+  }
+}
+
 /** Marcaciones de los trabajadores de la planilla dentro de su periodo (solo lectura) */
 export async function marcaciones(req, res, next) {
   try {
@@ -30,8 +41,9 @@ export async function marcaciones(req, res, next) {
   }
 }
 
-// El personal que ejecuta la acción llega en el cuerpo (usuarioId = Personal.id del usuario)
-const usuarioDe = (req) => (req.body?.usuarioId ? Number(req.body.usuarioId) : null);
+// El personal que ejecuta la acción sale del usuario autenticado (token), para que la auditoría no dependa del formulario;
+// solo si el token no lo trae se acepta el usuarioId del cuerpo (Personal.id), como antes.
+const usuarioDe = (req) => (req.user?.personalId ? Number(req.user.personalId) : req.body?.usuarioId ? Number(req.body.usuarioId) : null);
 
 export async function listar(req, res, next) {
   try {
