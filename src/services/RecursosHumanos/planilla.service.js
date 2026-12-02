@@ -67,7 +67,8 @@ const incluirDetalle = {
       contratoPersonal: { select: { id: true, esLocacionServicios: true } },
       conceptos: {
         // codigoPlame: la boleta en formato R08 de PLAME muestra el código de cada concepto
-        include: { conceptoPlanilla: { select: { visibleEnBoleta: true, codigoPlame: true, orden: true } } },
+        // codigo: el Excel de la planilla agrupa los conceptos por su código (sueldo, asignación familiar, AFP/ONP, renta de 5ta...)
+        include: { conceptoPlanilla: { select: { codigo: true, visibleEnBoleta: true, codigoPlame: true, orden: true } } },
         orderBy: [{ conceptoPlanilla: { orden: 'asc' } }, { id: 'asc' }],
       },
       // Foto de las suspensiones que entraron en la boleta (motivo y días no laborados del R08)
