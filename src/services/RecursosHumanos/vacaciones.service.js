@@ -188,19 +188,23 @@ const generarPeriodos = async (personalId, usuarioId = null, desde = null) => {
     for (let n = 1; n <= 80; n++) {
       const inicio = sumarAnios(ingreso, n - 1);
       const fin = desdeIndice(indiceDia(sumarAnios(ingreso, n)) - 1);
-      if (indiceDia(fin) > limite) break; // el año de servicios todavía no se completa: aún no nace el derecho
-      if (existentes.has(n)) continue;
-      if (inicioControl && indiceDia(fin) < indiceDia(inicioControl)) continue;
-      nuevos.push({
-        personalId,
-        numeroPeriodo: n,
-        fechaInicio: inicio,
-        fechaFin: fin,
-        diasDerecho,
-        // El descanso debe gozarse a más tardar al terminar el año siguiente a aquel en que se adquirió el derecho
-        fechaLimiteGoce: sumarAnios(fin, 1),
-        creadoPor: usuarioId,
-      });
+      // Criterio de RRHH: todo trabajador tiene su periodo. El año de servicios que aún no se completa se crea igual y figura "EN CURSO"
+      // (los días se van devengando); solo cambia su estado. No se crea para quien ya cesó antes de completarlo.
+      const enCurso = indiceDia(fin) > limite;
+      if (enCurso && personal.cesado) break;
+      if (!existentes.has(n) && !(inicioControl && indiceDia(fin) < indiceDia(inicioControl))) {
+        nuevos.push({
+          personalId,
+          numeroPeriodo: n,
+          fechaInicio: inicio,
+          fechaFin: fin,
+          diasDerecho,
+          // El descanso debe gozarse a más tardar al terminar el año siguiente a aquel en que se adquirió el derecho
+          fechaLimiteGoce: sumarAnios(fin, 1),
+          creadoPor: usuarioId,
+        });
+      }
+      if (enCurso) break;
     }
     if (nuevos.length) await prisma.periodoVacacional.createMany({ data: nuevos });
     return { personalId, creados: nuevos.length };
@@ -596,7 +600,9 @@ const calcularSaldos = async (filtros = {}) => {
           const programados = tramos.filter((t) => t.estado === 'PROGRAMADA').reduce((a, t) => a + t.dias, 0);
           const porGozar = x.diasDerecho - x.diasVendidos - gozados; // incluye lo ya programado
           let estado = 'PENDIENTE';
-          if (porGozar <= 0) estado = 'COMPLETO';
+          // EN_CURSO: el año de servicios aún no termina; el derecho se devenga y no cuenta como pendiente ni como costo hasta completarse
+          if (indiceDia(hoy) <= indiceDia(x.fechaFin)) estado = 'EN_CURSO';
+          else if (porGozar <= 0) estado = 'COMPLETO';
           else if (indiceDia(hoy) > indiceDia(x.fechaLimiteGoce)) estado = 'VENCIDO';
           else if (gozados > 0 || programados > 0) estado = 'PARCIAL';
           return {
@@ -618,11 +624,14 @@ const calcularSaldos = async (filtros = {}) => {
             estado,
           };
         });
-      const sum = (campo) => periodosP.reduce((a, x) => a + x[campo], 0);
+      // Los totales y la situación solo cuentan los periodos ya devengados: el año en curso aún no genera días pendientes
+      const devengados = periodosP.filter((x) => x.estado !== 'EN_CURSO');
+      const sum = (campo) => devengados.reduce((a, x) => a + x[campo], 0);
       const pendientes = sum('pendientes');
       let situacion = 'SIN_PERIODOS';
       if (periodosP.length > 0) {
-        situacion = periodosP.some((x) => x.estado === 'VENCIDO') ? 'VENCIDA' : periodosP.some((x) => x.estado !== 'COMPLETO') ? 'PENDIENTE' : 'AL_DIA';
+        situacion = devengados.length === 0 ? 'EN_CURSO'
+          : devengados.some((x) => x.estado === 'VENCIDO') ? 'VENCIDA' : devengados.some((x) => x.estado !== 'COMPLETO') ? 'PENDIENTE' : 'AL_DIA';
       }
       return {
         personalId: id,
