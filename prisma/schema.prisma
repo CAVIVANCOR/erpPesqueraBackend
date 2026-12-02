@@ -2645,6 +2645,9 @@ model Empresa {
   contratosPersonal   ContratoPersonal[]                                                            // Contratos de personal de la empresa
   planillas           Planilla[]                                                                        // ⭐ RRHH: Planillas de la empresa
   cierresPlanilla CierrePlanilla[]
+  calendarioLaboralDias  CalendarioLaboralDia[]
+  horariosTrabajo        HorarioTrabajo[]
+  asistenciasResueltas   AsistenciaResolucion[]
 
   @@index([monedaCalculosLiqId])
   @@index([regimenLaboralId])
@@ -4287,7 +4290,9 @@ model Personal {
 
   periodosVacacionales   PeriodoVacacional[]
   suspensionesLaborales  SuspensionLaboral[]
-
+  horariosAsignados      PersonalHorario[]
+  asistenciasResueltas   AsistenciaResolucion[]
+  
   @@index([centroCostoId])         // ⭐ NUEVO
   @@index([entidadPensionId])
 
@@ -4786,6 +4791,108 @@ model Planilla {
   @@index([empresaId, fechaInicio])
   @@index([estadoId])
 }
+
+
+// ════════════════════════════════════════════════════════════
+// CALENDARIO LABORAL, HORARIOS Y RESOLUCIÓN DE ASISTENCIA (RRHH)
+// ════════════════════════════════════════════════════════════
+
+// Calendario laboral de la empresa: cómo se configuró cada día del mes (se edita antes de generar la planilla)
+model CalendarioLaboralDia {
+  id             BigInt   @id @default(autoincrement())
+  empresaId      BigInt
+  fecha          DateTime @db.Date
+  tipoDia        String   @db.VarChar(20)                   // LABORABLE | SABADO | DOMINGO | FERIADO | NO_LABORABLE (no laborable pagado)
+  descripcion    String?  @db.VarChar(100)                  // Ej: "Día del Trabajo", "Puente decretado"
+  creadoEn       DateTime @default(now())
+  creadoPor      BigInt?
+  actualizadoEn  DateTime @updatedAt
+  actualizadoPor BigInt?
+
+  empresa        Empresa  @relation(fields: [empresaId], references: [id])
+
+  @@unique([empresaId, fecha])
+  @@index([fecha])
+}
+
+// Catálogo de horarios de trabajo (ej.: ADMINISTRATIVO L-V 08:30 / SAB 4 H, PLANTA, FLEXIBLE)
+model HorarioTrabajo {
+  id               BigInt   @id @default(autoincrement())
+  empresaId        BigInt
+  nombre           String   @db.VarChar(80)
+  descripcion      String?  @db.VarChar(250)
+  laboraEnFeriados Boolean  @default(false)                  // true = este horario trabaja los feriados (son días laborables); false = el feriado se paga y trabajarlo son horas extra
+  activo           Boolean  @default(true)
+  creadoEn         DateTime @default(now())
+  creadoPor        BigInt?
+  actualizadoEn    DateTime @updatedAt
+  actualizadoPor   BigInt?
+
+  empresa          Empresa             @relation(fields: [empresaId], references: [id])
+  dias             HorarioTrabajoDia[]
+  asignaciones     PersonalHorario[]
+
+  @@unique([empresaId, nombre])
+}
+
+// Un registro por día de la semana de cada horario
+model HorarioTrabajoDia {
+  id                 BigInt   @id @default(autoincrement())
+  horarioId          BigInt
+  diaSemana          Int                                     // 0 = domingo ... 6 = sábado
+  laborable          Boolean  @default(true)                 // false = día de descanso del horario
+  horaEntrada        String?  @db.VarChar(5)                 // "08:30"; vacío = sin hora de ingreso (horario flexible, no hay tardanza)
+  horasJornada       Decimal  @db.Decimal(4, 2) @default(0)  // Horas de jornada ese día: 8, 4 o 0
+  toleranciaMinutos  Int      @default(10)                   // Minutos de tolerancia antes de contar tardanza
+
+  horario            HorarioTrabajo @relation(fields: [horarioId], references: [id], onDelete: Cascade)
+
+  @@unique([horarioId, diaSemana])
+}
+
+// Horario asignado a cada trabajador, con vigencia (historial)
+model PersonalHorario {
+  id             BigInt    @id @default(autoincrement())
+  personalId     BigInt
+  horarioId      BigInt
+  vigenteDesde   DateTime  @db.Date
+  vigenteHasta   DateTime? @db.Date                          // Vacío = vigente
+  creadoEn       DateTime  @default(now())
+  creadoPor      BigInt?
+  actualizadoEn  DateTime  @updatedAt
+  actualizadoPor BigInt?
+
+  personal       Personal       @relation(fields: [personalId], references: [id])
+  horario        HorarioTrabajo @relation(fields: [horarioId], references: [id])
+
+  @@index([personalId, vigenteDesde])
+}
+
+// Resolución de la asistencia de un día por la jefa de personal: falta, permiso por horas o viaje de comisión
+model AsistenciaResolucion {
+  id                      BigInt    @id @default(autoincrement())
+  empresaId               BigInt
+  personalId              BigInt
+  fecha                   DateTime  @db.Date                          // Día resuelto
+  resolucion              String    @db.VarChar(25)                   // INJUSTIFICADA | COMPENSADA_HORAS | COMPENSADA_VACACIONES | VIAJE_COMISION
+  horasPorCompensar       Decimal?  @db.Decimal(6, 2)                 // Solo COMPENSADA_HORAS: horas a recuperar (el día entero o unas horas de permiso)
+  fechaLimiteCompensacion DateTime? @db.Date                          // Solo COMPENSADA_HORAS: fin del mes de la falta; al extender pasa al fin del mes siguiente
+  perdonada               Boolean   @default(false)                   // Solo COMPENSADA_HORAS: la jefa perdonó las horas pendientes
+  observacionCierre       String?   @db.VarChar(250)                  // Motivo del perdón o de la extensión, hecho al cierre del mes
+  suspensionLaboralId     BigInt?                                     // Solo COMPENSADA_VACACIONES: la vacación registrada para ese día
+  observaciones           String?   @db.VarChar(250)                  // Ej: destino y motivo del viaje de comisión
+  creadoEn                DateTime  @default(now())
+  creadoPor               BigInt?
+  actualizadoEn           DateTime  @updatedAt
+  actualizadoPor          BigInt?
+
+  empresa                 Empresa   @relation(fields: [empresaId], references: [id])
+  personal                Personal  @relation(fields: [personalId], references: [id])
+
+  @@unique([personalId, fecha])
+  @@index([empresaId, fecha])
+}
+
 
 // ════════════════════════════════════════════════════════════
 // RRHH — PLANILLA POR TRABAJADOR Y CONTRATO (la boleta)
