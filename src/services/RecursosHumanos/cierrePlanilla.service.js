@@ -6,7 +6,7 @@ import {
   ESTADO_PLANILLA,
   ESTADO_DEUDA_TRIBUTARIA_PENDIENTE,
   MODULO_RECURSOS_HUMANOS_ID,
-  MODELO_ORIGEN_CIERRE_PLANILLA,
+  MODELO_ORIGEN_PLANILLA,
 } from '../../utils/planilla.constants.js';
 import periodoContableService from '../Contabilidad/periodoContable.service.js';
 import cronogramaVencimientoService from './cronogramaVencimiento.service.js';
@@ -189,13 +189,14 @@ const contabilizar = async ({ empresaId, anio, mes }, usuarioId) => {
 
     const [moneda, submodulo, estadoAsiento] = await Promise.all([
       prisma.moneda.findFirst({ where: { codigoSunat: 'PEN' } }),
-      prisma.submoduloSistema.findFirst({ where: { nombreModeloOrigen: MODELO_ORIGEN_CIERRE_PLANILLA, activo: true } }),
+      // El asiento del cierre se origina en el submódulo Planillas: no hay submódulo propio. Se reconoce por CierrePlanilla.asientoContableId
+      prisma.submoduloSistema.findFirst({ where: { nombreModeloOrigen: MODELO_ORIGEN_PLANILLA, activo: true } }),
       prisma.estadoMultiFuncion.findUnique({ where: { id: ESTADO_ASIENTO_CONTABLE.PENDIENTE } }),
     ]);
     if (!moneda) throw new ValidationError('No se encontró la moneda PEN (soles).');
     if (!submodulo) {
       throw new ValidationError(
-        `No existe el submódulo del cierre mensual con modelo origen "${MODELO_ORIGEN_CIERRE_PLANILLA}". Ejecute el script datos_rrhh_9_submodulo_cierre_planilla.sql antes de cerrar el mes.`,
+        `No existe el submódulo "Planillas" con modelo origen "${MODELO_ORIGEN_PLANILLA}". Ejecute el script datos_rrhh_9_submodulo_cierre_planilla.sql antes de cerrar el mes.`,
       );
     }
     if (!estadoAsiento) throw new ValidationError('No se encontró el estado PENDIENTE para asientos contables.');
@@ -228,8 +229,10 @@ const contabilizar = async ({ empresaId, anio, mes }, usuarioId) => {
             esGerencial: false,
             esSaldoInicial: false,
             origenAsiento: 'AUTOMATICO',
+            // Origen "Planillas" sin id de proceso: el id del cierre chocaría con el de una planilla (ambos son números) y la reversión de
+            // una planilla encontraría este asiento. El vínculo real es CierrePlanilla.asientoContableId.
             submoduloOrigenId: submodulo.id,
-            procesoOrigenId: nuevo.id,
+            procesoOrigenId: null,
             estadoId: estadoAsiento.id,
             totalDebe: resumen.totalDebe,
             totalHaber: resumen.totalHaber,
@@ -250,7 +253,7 @@ const contabilizar = async ({ empresaId, anio, mes }, usuarioId) => {
                 debeMonedaExtranjera: null,
                 haberMonedaExtranjera: null,
                 submoduloOrigenLineaId: submodulo.id,
-                procesoOrigenLineaId: nuevo.id,
+                procesoOrigenLineaId: null,
                 creadoPor: usuarioId,
               })),
             },

@@ -1,6 +1,7 @@
 import prisma from '../../config/prismaClient.js';
 import { NotFoundError, DatabaseError } from '../../utils/errors.js';
-import { esJornadaManual, minutosTardanza } from './planilla/planillaAsistenciaDias.js';
+import { esJornadaManual, minutosTardanzaHorario, horasTrabajadas } from './planilla/planillaAsistenciaDias.js';
+import { cargarHorariosPeriodo, horarioDelDia } from './horarioTrabajo.service.js';
 
 /**
  * Marcaciones (jornadas de control de acceso) de los trabajadores de una planilla, dentro del periodo de la planilla.
@@ -14,23 +15,6 @@ const DESFASE_PERU_MS = 5 * 60 * 60 * 1000;
 // Día (yyyy-MM-dd) en hora de Perú de un instante
 const diaPeru = (instante) => new Date(instante.getTime() - DESFASE_PERU_MS).toISOString().slice(0, 10);
 
-const ES_INGRESO = new Set(['INGRESO INICIAL', 'INGRESO TEMPORAL']);
-const ES_SALIDA = new Set(['SALIDA TEMPORAL', 'SALIDA DEFINITIVA']);
-
-/**
- * Horas trabajadas de una jornada: suma de los tramos ingreso -> salida consecutivos. Un ingreso sin su salida
- * (jornada abierta) no suma: no se inventa ninguna hora.
- */
-const horasTrabajadas = (marcas) => {
-  let minutos = 0;
-  for (let i = 0; i < marcas.length - 1; i++) {
-    if (ES_INGRESO.has(marcas[i].movimiento) && ES_SALIDA.has(marcas[i + 1].movimiento)) {
-      minutos += (new Date(marcas[i + 1].fechaHora) - new Date(marcas[i].fechaHora)) / 60000;
-      i++;
-    }
-  }
-  return Math.round((minutos / 60) * 100) / 100;
-};
 
 const obtener = async (planillaId) => {
   try {
@@ -63,10 +47,14 @@ const obtener = async (planillaId) => {
         })
       : [];
 
-    // Solo el personal con horario rígido (esAdministrativo) tiene hora de ingreso: el de horario flexible no acumula tardanza
-    const rigidos = new Set(
-      (await prisma.personal.findMany({ where: { id: { in: personalIds }, esAdministrativo: true }, select: { id: true } })).map((p) => Number(p.id)),
-    );
+    // La tardanza se evalúa con la hora de ingreso y la tolerancia del horario que tenía el trabajador ese día (sin horario o sin hora: no hay tardanza)
+    const horarios = await cargarHorariosPeriodo(prisma, personalIds, desde, hasta);
+    const tardanzaDe = (a) => {
+      if (esJornadaManual(a.observaciones)) return 0;
+      const dia = diaPeru(a.fechaHora);
+      const horario = horarioDelDia(horarios.get(Number(a.personalIngresoId)), dia, new Date(`${dia}T00:00:00Z`).getUTCDay());
+      return horario ? minutosTardanzaHorario(a.fechaHora, horario.dia.horaEntrada, horario.dia.toleranciaMinutos) : 0;
+    };
     const porTrabajador = new Map(personalIds.map((id) => [Number(id), []]));
     accesos.forEach((a) => {
       const marcas = a.detalles.map((d) => ({ fechaHora: d.fechaHora, movimiento: String(d.tipoMovimiento?.nombre || '').toUpperCase() }));
@@ -77,8 +65,8 @@ const obtener = async (planillaId) => {
         horasTrabajadas: horasTrabajadas(marcas),
         estado: a.accesoSellado || a.fechaHoraSalidaDefinitiva ? 'COMPLETA' : 'ABIERTA',
         observaciones: a.observaciones || null,
-        // Tardanza (hora oficial 08:30, tolerancia 10 min): solo se muestra, no se descuenta. Las jornadas registradas a mano no tienen hora real.
-        tardanzaMin: esJornadaManual(a.observaciones) || !rigidos.has(Number(a.personalIngresoId)) ? 0 : minutosTardanza(a.fechaHora),
+        // Tardanza según el horario del trabajador: solo se muestra, no se descuenta. Las jornadas registradas a mano no tienen hora real.
+        tardanzaMin: tardanzaDe(a),
       });
     });
 

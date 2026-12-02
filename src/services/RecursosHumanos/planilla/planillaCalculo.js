@@ -6,7 +6,8 @@ import parametroLegalService from '../parametroLegal.service.js';
 import tarifaEntidadPensionService from '../tarifaEntidadPension.service.js';
 import vacacionesService from '../vacaciones.service.js';
 import { validarMarcacionesDelPeriodo } from './planillaAsistencia.js';
-import { cargarJornadasPorTrabajador, clasificarDias } from './planillaAsistenciaDias.js';
+import { prepararAsistencia, clasificarDiasConHorario, textoDeIndice } from './planillaAsistenciaDias.js';
+import { validarCompensacionesAlCierre, horasPendientesDeCompensar } from '../asistenciaResolucion.service.js';
 
 /**
  * Cálculo de una planilla: toma los contratos activos de la empresa para el periodo, aplica los conceptos
@@ -285,12 +286,16 @@ export async function calcularPlanilla(tx, planilla) {
     fechaInicio,
     fechaFin,
   );
-  // Asistencia: jornadas completas (reloj o días laborados registrados a mano) de quienes marcan asistencia, para descontar faltas y pagar jornaleros
-  const jornadasPorPersonal = await cargarJornadasPorTrabajador(
-    tx,
-    planilla,
-    contratos.filter((c) => !c.esLocacionServicios && c.personal.marcaAsistencia).map((c) => Number(c.personalId)),
-  );
+  // Asistencia de quienes marcan asistencia: calendario laboral de la empresa (falla si falta configurar un mes), horario de cada uno,
+  // resoluciones de la jefa de personal y jornadas (reloj o días laborados manuales). Ver planillaAsistenciaDias.js
+  const controladosIds = [...new Set(contratos.filter((c) => !c.esLocacionServicios && c.personal.marcaAsistencia).map((c) => Number(c.personalId)))];
+  const datosAsistencia = await prepararAsistencia(tx, planilla, controladosIds);
+  // Las horas por compensar vencidas al cierre del mes obligan a decidir (extender o perdonar) antes de liquidar
+  await validarCompensacionesAlCierre(tx, planilla, controladosIds);
+  const pendientesCompensacion = await horasPendientesDeCompensar(tx, planilla.empresaId, controladosIds, fechaFin);
+  const problemasAsistencia = { sinHorario: [], sinResolver: [] };
+  const diaCorto = (indice) => textoDeIndice(indice).split('-').reverse().slice(0, 2).join('/');
+  const parametroPagaHorasExtras = Number(variablesLegales.PAGA_HORAS_EXTRAS || 0);
   const horasMes = variablesLegales.HORAS_JORNADA_MES || HORAS_JORNADA_MES_POR_DEFECTO;
   const horasHabil = variablesLegales.HORAS_DIA_HABIL || HORAS_DIA_HABIL_POR_DEFECTO;
   const horasSabado = variablesLegales.HORAS_SABADO ?? HORAS_SABADO_POR_DEFECTO;
@@ -321,11 +326,15 @@ export async function calcularPlanilla(tx, planilla) {
         `${nombrePersonal(personal)} es jornalero (se paga por día laborado) pero no tiene "Marca asistencia" activo. Actívelo en su ficha de Personal y registre sus días laborados en "Días laborados por trabajador".`,
       );
     }
-    const asistencia = controlaAsistencia && rango ? clasificarDias(rango, suspensiones, jornadasPorPersonal.get(Number(personal.id))) : null;
-    if (asistencia && asistencia.laborados === 0 && asistencia.faltas > 0) {
-      throw new ValidationError(
-        `${nombrePersonal(personal)} no tiene ninguna jornada registrada en el periodo ni suspensión que lo cubra. Importe las marcaciones (Leer marcaciones), registre sus días en "Días laborados por trabajador" o registre su vacación o licencia, y genere la planilla de nuevo.`,
-      );
+    const asistencia = controlaAsistencia && rango ? clasificarDiasConHorario(rango, suspensiones, personal.id, datosAsistencia) : null;
+    if (asistencia?.sinHorario.length > 0) {
+      problemasAsistencia.sinHorario.push(`${nombrePersonal(personal)} (desde el ${diaCorto(asistencia.sinHorario[0])})`);
+      continue;
+    }
+    if (asistencia?.sinResolver.length > 0) {
+      const dias = asistencia.sinResolver.slice(0, 6).map(diaCorto).join(', ');
+      problemasAsistencia.sinResolver.push(`${nombrePersonal(personal)} (${dias}${asistencia.sinResolver.length > 6 ? ', ...' : ''})`);
+      continue;
     }
     const diasFaltas = asistencia?.faltas || 0;
     // Días no laborados: suspensiones (menos subsidios) más las faltas injustificadas detectadas por la asistencia
@@ -351,9 +360,15 @@ export async function calcularPlanilla(tx, planilla) {
     const movilidadDevengada = redondear((Number(contrato.movilidadFija || 0) / baseDias) * Math.max(0, diasCubiertos - diasSinMovilidad));
     const horasJornada = mesCalendario ? calcularHorasJornada(planilla, rango, suspensiones, horasMes, horasHabil, horasSabado, asistencia?.diasFalta) : null;
     // Tardanza: solo se muestra (no se descuenta); minutos del periodo de las marcas del reloj, para boleta y reportes
-    const minutosTardanza = controlaAsistencia && personal.esAdministrativo // el horario flexible no tiene hora de ingreso
-      ? [...(jornadasPorPersonal.get(Number(personal.id))?.tardanzas.values() || [])].reduce((total, t) => total + t.minutos, 0)
-      : 0;
+    // Con la hora de ingreso y tolerancia de su horario; el horario flexible (sin hora de ingreso) no acumula tardanza
+    const minutosTardanza = asistencia?.minutosTardanza || 0;
+    // Horas extra (solo reloj): se compensan; se pagan solo si el parámetro PAGA_HORAS_EXTRAS = 1. Las horas por compensar pendientes
+    // se descuentan primero de las extra: solo lo que sobra puede pagarse.
+    const horasExtraPeriodo = asistencia?.horasExtra || 0;
+    const pendienteCompensar = pendientesCompensacion.get(Number(personal.id)) || 0;
+    const horasExtraPagables = parametroPagaHorasExtras ? Math.max(0, horasExtraPeriodo - pendienteCompensar) : 0;
+    const horasExtra25 = Math.min(asistencia?.horasExtra25 || 0, horasExtraPagables);
+    const horasExtra35 = Math.min(asistencia?.horasExtra35 || 0, Math.max(0, horasExtraPagables - horasExtra25));
 
     const esPescador = CARGOS_PESCADOR_IDS.includes(Number(personal.cargoId));
     // Gratificación: solo la planilla que contiene el 15 de julio o el 15 de diciembre la paga; las locaciones no la tienen
@@ -373,6 +388,12 @@ export async function calcularPlanilla(tx, planilla) {
       DIAS_NO_LABORADOS: diasNoLaborados,
       DIAS_FALTAS: diasFaltas,
       MINUTOS_TARDANZA: minutosTardanza,
+      // Horas extra: HORAS_EXTRA_25 y HORAS_EXTRA_35 ya son las PAGABLES (0 si PAGA_HORAS_EXTRAS = 0); HORAS_EXTRA_PERIODO es el total generado
+      HORAS_EXTRA_PERIODO: horasExtraPeriodo,
+      HORAS_EXTRA_25: horasExtra25,
+      HORAS_EXTRA_35: horasExtra35,
+      HORAS_POR_COMPENSAR: pendienteCompensar,
+      PAGA_HORAS_EXTRAS: parametroPagaHorasExtras,
       DIAS_MES: diasCalendarioDelPeriodo(planilla),
       REMUNERACION_CONTRATO: Number(contrato.remuneracionBasica),
       // Movilidad fija mensual del contrato (no remunerativa): completa y proporcional a los días del periodo; el concepto elige cuál usar
@@ -504,6 +525,17 @@ export async function calcularPlanilla(tx, planilla) {
     });
   }
 
+  // Un solo mensaje con todo lo que la jefa de personal debe completar antes de liquidar
+  if (problemasAsistencia.sinHorario.length > 0) {
+    throw new ValidationError(
+      `Sin horario de trabajo asignado: ${problemasAsistencia.sinHorario.slice(0, 8).join('; ')}${problemasAsistencia.sinHorario.length > 8 ? '; ...' : ''}. Asígneles un horario en Planillas → Asistencia → Horarios de trabajo y genere la planilla de nuevo.`,
+    );
+  }
+  if (problemasAsistencia.sinResolver.length > 0) {
+    throw new ValidationError(
+      `Hay días laborables sin asistencia que la jefa de personal debe resolver (injustificada, compensada con horas o vacaciones, o viaje de comisión): ${problemasAsistencia.sinResolver.slice(0, 8).join('; ')}${problemasAsistencia.sinResolver.length > 8 ? '; ...' : ''}. Resuélvalos en "Días laborados por trabajador" → Faltas por resolver y genere la planilla de nuevo.`,
+    );
+  }
   if (boletas.length === 0) {
     throw new ValidationError('Ningún contrato tiene días trabajados dentro del periodo indicado.');
   }

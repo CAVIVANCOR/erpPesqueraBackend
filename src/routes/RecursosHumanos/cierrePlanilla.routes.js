@@ -9,7 +9,7 @@ const router = Router();
  * Decisión del propietario: usan el MISMO permiso del módulo de Planillas, que se otorga a mano en los accesos del usuario:
  *  - ver (consultar): quien puede ver Planillas.
  *  - editar (contabilizar el mes, revertir el cierre, cargar o borrar vencimientos): quien puede editar Planillas.
- * El submódulo "Cierre Mensual de Planillas" existe solo como origen del asiento del cierre (nombreModeloOrigen = CierrePlanilla).
+ * No tienen submódulo propio: el asiento del cierre se origina en el submódulo Planillas y se reconoce por CierrePlanilla.asientoContableId.
  */
 const RUTA = 'planilla';
 
