@@ -2648,6 +2648,7 @@ model Empresa {
   calendarioLaboralDias  CalendarioLaboralDia[]
   horariosTrabajo        HorarioTrabajo[]
   asistenciasResueltas   AsistenciaResolucion[]
+  cronogramasVencimiento CronogramaVencimiento[]
 
   @@index([monedaCalculosLiqId])
   @@index([regimenLaboralId])
@@ -2817,7 +2818,6 @@ model EntidadComercial {
   contratistasOT                  DetContratistasOT[] @relation("ContratistaOT")
   accesosInstalacion              AccesoInstalacion[]  @relation("AccesoEntidadComercial")
   tiposDeudaTributaria            TipoDeudaTributaria[]     // 🆕 AGREGAR
-  cronogramasVencimiento          CronogramaVencimiento[] @relation("CronogramaVencimientoEntidad")
   detracciones                    Detraccion[]        // ✅ AGREGAR - Todas las detracciones de esta entidad
   retenciones                     Retencion[]         // ✅ AGREGAR - Todas las retenciones de esta entidad
   percepciones                    Percepcion[]        // ✅ AGREGAR - Todas las percepciones de esta entidad
@@ -4683,24 +4683,25 @@ model CierrePlanilla {
   @@unique([empresaId, anio, mes])                          // Un solo cierre por empresa y mes
 }
 
-// Cronograma de vencimientos tributarios (se carga cada año)
+// Vencimiento mensual de los tributos de una empresa: el que SUNAT publica para su RUC.
+// Rige para IGV, renta, ONP, renta de 4ta y 5ta, EsSalud y retenciones de IGV. Las AFP no se cargan (quinto día hábil, calculado).
 model CronogramaVencimiento {
-  id                   BigInt   @id @default(autoincrement())
-  entidadRecaudadoraId BigInt                               // SUNAT, EsSalud, ONP, AFP... (EntidadComercial)
-  anio                 Int
-  mes                  Int                                  // Período tributario (el mes que se declara)
-  ultimoDigitoRuc      Int?                                 // 0 a 9; vacío = aplica a cualquier RUC (ej. AFP)
-  fechaVencimiento     DateTime @db.Date
-  creadoEn             DateTime @default(now())
-  creadoPor            BigInt?
-  actualizadoEn        DateTime @updatedAt
-  actualizadoPor       BigInt?
+  id               BigInt   @id @default(autoincrement())
+  empresaId        BigInt
+  anio             Int
+  mes              Int                                  // Período tributario (el mes que se declara)
+  fechaVencimiento DateTime @db.Date
+  creadoEn         DateTime @default(now())
+  creadoPor        BigInt?
+  actualizadoEn    DateTime @updatedAt
+  actualizadoPor   BigInt?
 
-  entidadRecaudadora   EntidadComercial @relation("CronogramaVencimientoEntidad", fields: [entidadRecaudadoraId], references: [id])
+  empresa          Empresa  @relation(fields: [empresaId], references: [id])
 
-  @@unique([entidadRecaudadoraId, anio, mes, ultimoDigitoRuc])
+  @@unique([empresaId, anio, mes])
   @@index([anio, mes])
 }
+
 
 
 // ════════════════════════════════════════════════════════════
