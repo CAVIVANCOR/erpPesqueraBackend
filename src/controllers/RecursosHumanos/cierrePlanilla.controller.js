@@ -4,7 +4,7 @@ import toJSONBigInt from '../../utils/toJSONBigInt.js';
 import { ValidationError } from '../../utils/errors.js';
 
 /**
- * Controlador del cierre mensual de planillas y del cronograma de vencimientos.
+ * Controlador del cierre mensual de planillas y de los vencimientos tributarios de la empresa.
  *
  * QUIÉN realiza la acción (auditoría) sale SIEMPRE del usuario autenticado (token), nunca del cuerpo de la petición:
  * así creadoPor/actualizadoPor no dependen del formulario. Si el usuario no está asociado a un personal no se hace nada,
@@ -58,37 +58,34 @@ export async function listar(req, res, next) {
   }
 }
 
-// ---- Cronograma de vencimientos ----
+// ---- Vencimientos tributarios de la empresa ----
 
-/** Query: anio, entidadRecaudadoraId */
-export async function listarCronograma(req, res, next) {
+/** Query: empresaId, anio. Devuelve los 12 meses del año con su fecha (o null si falta) */
+export async function obtenerVencimientos(req, res, next) {
   try {
-    res.json(toJSONBigInt(await cronogramaVencimientoService.listar(req.query)));
+    res.json(toJSONBigInt(await cronogramaVencimientoService.obtenerAnio({ empresaId: Number(req.query.empresaId), anio: Number(req.query.anio) })));
   } catch (err) {
     next(err);
   }
 }
 
-export async function guardarVencimiento(req, res, next) {
+/** Body: empresaId, anio, meses[{ mes, fechaVencimiento (toISOString) | null }] */
+export async function guardarVencimientos(req, res, next) {
   try {
-    res.json(toJSONBigInt(await cronogramaVencimientoService.guardar(req.body, personalDelUsuario(req))));
+    const { empresaId, anio, meses } = req.body;
+    res.json(toJSONBigInt(await cronogramaVencimientoService.guardarAnio({ empresaId: Number(empresaId), anio: Number(anio), meses }, personalDelUsuario(req))));
   } catch (err) {
     next(err);
   }
 }
 
-/** Body: anio, filas[{ entidadRecaudadoraId, mes, ultimoDigitoRuc, fechaVencimiento }] */
-export async function importarCronograma(req, res, next) {
+/** Body: desdeEmpresaId, haciaEmpresaId, anio */
+export async function copiarVencimientos(req, res, next) {
   try {
-    res.json(toJSONBigInt(await cronogramaVencimientoService.importar(req.body, personalDelUsuario(req))));
-  } catch (err) {
-    next(err);
-  }
-}
-
-export async function eliminarVencimiento(req, res, next) {
-  try {
-    res.json(toJSONBigInt(await cronogramaVencimientoService.eliminar(Number(req.params.id))));
+    const { desdeEmpresaId, haciaEmpresaId, anio } = req.body;
+    res.json(toJSONBigInt(await cronogramaVencimientoService.copiarAnio(
+      { desdeEmpresaId: Number(desdeEmpresaId), haciaEmpresaId: Number(haciaEmpresaId), anio: Number(anio) }, personalDelUsuario(req)
+    )));
   } catch (err) {
     next(err);
   }

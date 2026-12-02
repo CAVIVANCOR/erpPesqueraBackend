@@ -111,7 +111,6 @@ const armarResumen = async (datos, { anio, mes, empresa }) => {
 
   // Deudas tributarias: una por cuenta acreditada por retenciones y aportes
   const tipos = await tiposTributariosPorCuenta([...haberTributario.keys()]);
-  const digitoRuc = Number(String(empresa.ruc || '').trim().slice(-1));
   const deudas = [];
   for (const [cuentaId, centimos] of haberTributario) {
     if (centimos <= 0) continue;
@@ -121,11 +120,12 @@ const armarResumen = async (datos, { anio, mes, empresa }) => {
       bloqueos.push(`No existe un tipo de deuda tributaria activo con la cuenta ${cuenta?.codigoCuenta}. Créelo en Tipos de Deuda Tributaria para poder pagarlo desde Tesorería.`);
       continue;
     }
+    // Las cuentas 417xxx son los aportes a las AFP, que vencen el quinto día hábil del mes siguiente (se calcula); el resto de tributos
+    // (ONP, EsSalud, renta de 5ta) vence en la fecha que SUNAT publica para el RUC de la empresa, cargada en su ficha.
+    const esAfp = String(cuenta?.codigoCuenta || '').startsWith('417');
     let fechaVencimiento = null;
     try {
-      fechaVencimiento = await cronogramaVencimientoService.obtenerFecha({
-        entidadRecaudadoraId: tipo.entidadRecaudadoraId, anio, mes, ultimoDigitoRuc: Number.isInteger(digitoRuc) ? digitoRuc : null, descripcionTipo: tipo.nombre,
-      });
+      fechaVencimiento = await cronogramaVencimientoService.obtenerFecha({ empresaId: Number(empresa.id), anio, mes, esAfp });
     } catch (err) {
       if (!(err instanceof ValidationError)) throw err;
       if (!bloqueos.includes(err.message)) bloqueos.push(err.message);
