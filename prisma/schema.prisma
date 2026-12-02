@@ -5930,7 +5930,8 @@ model TipoContrato {
   createdAt DateTime   @default(now())
   updatedAt DateTime
   esGerencial Boolean    @default(false)   // true = personal sin contrato formal (gerencial); lo usa el filtro de la lista de Personal
-
+  liquidaBeneficiosEnCadaPago Boolean @default(false)   // true = cancelatorio: vacaciones, CTS y gratificación se pagan en cada boleta y no se provisionan (intermitentes)
+  
   personal Personal[]
 }
 
