@@ -179,6 +179,8 @@ export async function calcularPlanilla(tx, planilla) {
         select: {
           id: true, nombres: true, apellidos: true, cargoId: true, esObrero: true, cesado: true, fechaCese: true, fechaIngreso: true,
           entidadPensionId: true, tipoComisionPensionId: true, tieneAsignacionFamiliar: true, aplicaSctr: true, marcaAsistencia: true, esAdministrativo: true,
+          // Tipo de contrato cancelatorio (intermitentes): se le liquidan vacaciones, CTS y gratificación en cada boleta
+          tipoContrato: { select: { liquidaBeneficiosEnCadaPago: true } },
         },
       },
     },
@@ -401,6 +403,8 @@ export async function calcularPlanilla(tx, planilla) {
       MOVILIDAD_PROPORCIONAL: movilidadDevengada,
       MOVILIDAD_DEVENGADA: movilidadDevengada,
       ES_LOCACION: contrato.esLocacionServicios ? 1 : 0,
+      // 1 = trabajador cancelatorio: sus beneficios se liquidan en cada boleta (conceptos *_CANCELATORIA) y no se provisionan ni generan vacaciones
+      ES_CANCELATORIO: !contrato.esLocacionServicios && personal.tipoContrato?.liquidaBeneficiosEnCadaPago ? 1 : 0,
       ES_OBRERO: personal.esObrero ? 1 : 0,
       ES_PESCADOR: esPescador ? 1 : 0,
       TIENE_ASIGNACION_FAMILIAR: personal.tieneAsignacionFamiliar ? 1 : 0,

@@ -167,9 +167,10 @@ const generarPeriodos = async (personalId, usuarioId = null, desde = null) => {
     const inicioControl = desde ? aFecha(desde, 'La fecha de inicio del control vacacional') : null;
     const personal = await prisma.personal.findUnique({
       where: { id: personalId },
-      select: { id: true, nombres: true, apellidos: true, fechaIngreso: true, fechaCese: true, cesado: true, empresaId: true },
+      select: { id: true, nombres: true, apellidos: true, fechaIngreso: true, fechaCese: true, cesado: true, empresaId: true, tipoContrato: { select: { liquidaBeneficiosEnCadaPago: true } } },
     });
     if (!personal) throw new NotFoundError('Trabajador no encontrado');
+    if (personal.tipoContrato?.liquidaBeneficiosEnCadaPago) return { personalId, creados: 0 };
     const ingreso = await fechaIngresoVacacional(personal);
     if (!ingreso) {
       throw new ValidationError(`${nombreCompleto(personal)} no tiene contrato de planilla ni fecha de ingreso en su ficha: registre su contrato para generar sus periodos vacacionales.`);
@@ -212,7 +213,10 @@ const generarPeriodos = async (personalId, usuarioId = null, desde = null) => {
 const generarPeriodosEmpresa = async (empresaId, usuarioId = null, desde = null) => {
   try {
     const trabajadores = await prisma.personal.findMany({
-      where: { empresaId, cesado: false, OR: [{ fechaIngreso: { not: null } }, { contratosPersonal: { some: CONTRATO_PLANILLA } }] },
+      where: {
+        empresaId, cesado: false, NOT: { tipoContrato: { liquidaBeneficiosEnCadaPago: true } },
+        OR: [{ fechaIngreso: { not: null } }, { contratosPersonal: { some: CONTRATO_PLANILLA } }],
+      },
       select: { id: true, nombres: true, apellidos: true },
     });
     let creados = 0;
@@ -301,11 +305,14 @@ const saldoLibrePeriodo = async (periodoId, excluirSuspensionId = null) => {
 const validarSuspension = async (campos, idActual = null) => {
   const personal = await prisma.personal.findUnique({
     where: { id: campos.personalId },
-    select: { id: true, nombres: true, apellidos: true, fechaIngreso: true },
+    select: { id: true, nombres: true, apellidos: true, fechaIngreso: true, tipoContrato: { select: { liquidaBeneficiosEnCadaPago: true } } },
   });
   if (!personal) throw new ValidationError('El trabajador indicado no existe.');
   const tipo = await prisma.tipoSuspensionLaboral.findUnique({ where: { id: campos.tipoSuspensionLaboralId } });
   if (!tipo) throw new ValidationError('El tipo de suspensión indicado no existe.');
+  if (tipo.esDescansoVacacional && personal.tipoContrato?.liquidaBeneficiosEnCadaPago) {
+    throw new ValidationError(`${nombreCompleto(personal)} es un trabajador cancelatorio (contrato intermitente): sus vacaciones se le pagan en cada boleta y no tiene periodos vacacionales ni descansos que registrar.`);
+  }
   if (!tipo.activo && !idActual) throw new ValidationError(`El tipo de suspensión "${tipo.descripcion}" está desactivado.`);
   if (indiceDia(campos.fechaFin) < indiceDia(campos.fechaInicio)) {
     throw new ValidationError('La fecha de fin no puede ser anterior a la fecha de inicio.');
@@ -545,6 +552,8 @@ const calcularSaldos = async (filtros = {}) => {
     if (filtros.empresaId) wherePersonal.empresaId = Number(filtros.empresaId);
     if (filtros.personalId) wherePersonal.id = Number(filtros.personalId);
     if (!(filtros.incluirCesados === true || filtros.incluirCesados === 'true')) wherePersonal.cesado = false;
+    // Los cancelatorios (intermitentes) cobran sus vacaciones en cada boleta: no tienen periodos ni saldo que controlar
+    wherePersonal.NOT = { tipoContrato: { liquidaBeneficiosEnCadaPago: true } };
 
     const personales = await prisma.personal.findMany({
       where: wherePersonal,
