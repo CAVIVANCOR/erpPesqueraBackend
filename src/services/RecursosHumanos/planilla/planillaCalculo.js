@@ -39,7 +39,8 @@ function calcularDias(planilla, contrato, personal) {
   const efectivos = Math.max(0, fin - inicio + 1);
   const periodoCompleto = efectivos === finPeriodo - inicioPeriodo + 1;
   const periodicidad = planilla.periodicidadDias;
-  if (!periodicidad) return efectivos;
+  // Liquidación: el periodo es el tramo entre la última planilla y el cese, de menos de un mes; se pagan exactamente esos días y no la periodicidad
+  if (!periodicidad || planilla.tipoPlanilla === 'LIQUIDACION') return efectivos;
   return periodoCompleto ? periodicidad : Math.min(efectivos, periodicidad);
 }
 
@@ -198,7 +199,7 @@ export async function calcularPlanilla(tx, planilla) {
   }
 
   // Jornadas abiertas (marcas impares) o marcaciones sin importar bloquean la planilla hasta que RRHH las revise
-  await validarMarcacionesDelPeriodo(tx, planilla, contratos);
+  if (planilla.tipoPlanilla !== 'LIQUIDACION') await validarMarcacionesDelPeriodo(tx, planilla, contratos);
 
   const [parametros, tarifas, conceptos] = await Promise.all([
     parametroLegalService.obtenerVigentes(fechaFin, empresa?.regimenLaboralId),
@@ -222,6 +223,36 @@ export async function calcularPlanilla(tx, planilla) {
   // Liquidación: lo ya provisionado de cada beneficio (saldo inicial y provisiones mensuales aún no aplicadas) forma parte de lo que se paga
   const esLiquidacion = planilla.tipoPlanilla === 'LIQUIDACION';
   const provisionAcumulada = new Map();
+  // Remuneraciones computables que el trabajador ya percibió en las planillas ordinarias del MISMO mes del cese: el mes en curso no está
+  // provisionado (su provisión se omite para quien se liquida), así que sus beneficios truncos se calculan sobre todo lo ganado en el mes
+  // (lo ya pagado más lo de la liquidación), no solo sobre los últimos días.
+  const basesPrevias = new Map();
+  if (esLiquidacion) {
+    const fin = new Date(planilla.fechaFin);
+    const inicioMes = new Date(Date.UTC(fin.getUTCFullYear(), fin.getUTCMonth(), 1));
+    const inicioMesSiguiente = new Date(Date.UTC(fin.getUTCFullYear(), fin.getUTCMonth() + 1, 1));
+    const previos = await tx.planillaTrabajadorConcepto.findMany({
+      where: {
+        naturaleza: 'INGRESO',
+        planillaTrabajador: {
+          personalId: { in: [...new Set(contratos.map((c) => Number(c.personalId)))] },
+          planilla: { tipoPlanilla: 'ORDINARIA', fechaFin: { gte: inicioMes, lt: inicioMesSiguiente } },
+        },
+      },
+      select: {
+        monto: true,
+        planillaTrabajador: { select: { personalId: true } },
+        conceptoPlanilla: { select: { cuentaParaGratificacion: true, cuentaParaCts: true, cuentaParaVacaciones: true } },
+      },
+    });
+    for (const f of previos) {
+      const acumulado = basesPrevias.get(Number(f.planillaTrabajador.personalId)) || { gratificacion: 0, cts: 0, vacaciones: 0 };
+      if (f.conceptoPlanilla.cuentaParaGratificacion) acumulado.gratificacion += Number(f.monto);
+      if (f.conceptoPlanilla.cuentaParaCts) acumulado.cts += Number(f.monto);
+      if (f.conceptoPlanilla.cuentaParaVacaciones) acumulado.vacaciones += Number(f.monto);
+      basesPrevias.set(Number(f.planillaTrabajador.personalId), acumulado);
+    }
+  }
   if (esLiquidacion) {
     const filas = await tx.provisionBeneficio.findMany({
       where: { personalId: { in: [...new Set(contratos.map((c) => Number(c.personalId)))] }, planillaLiquidacionId: null },
@@ -330,14 +361,16 @@ export async function calcularPlanilla(tx, planilla) {
     const mesCalendario = !contrato.esLocacionServicios && esMesCalendarioCompleto(planilla);
     const baseDias = mesCalendario ? diasCalendarioDelPeriodo(planilla) : diasBaseMes;
     const rango = rangoEfectivo(planilla, contrato, personal);
-    const diasCubiertos = mesCalendario ? (rango ? rango.fin - rango.inicio + 1 : 0) : calcularDias(planilla, contrato, personal);
+    // Liquidación: solo paga beneficios truncos. El sueldo hasta el cese ya lo paga la planilla ordinaria (que limita los días a la fecha de cese),
+    // así que aquí no hay días de sueldo, asistencia ni suspensiones: se cuenta un día solo para que la boleta exista.
+    const diasCubiertos = esLiquidacion ? 1 : mesCalendario ? (rango ? rango.fin - rango.inicio + 1 : 0) : calcularDias(planilla, contrato, personal);
     if (diasCubiertos <= 0) continue;
 
     // Suspensiones del trabajador en el periodo: vacaciones se pagan aparte (remuneración vacacional), los subsidios los paga EsSalud y
     // las faltas o licencias sin goce no se pagan. Las licencias con goce se pagan dentro del básico.
     // Cuando el periodo cruza dos contratos del mismo trabajador (p. ej. cambio de sueldo a mitad de quincena), cada boleta solo toma las
     // suspensiones que caen dentro de SU tramo: si no, unas vacaciones del primer tramo también se restarían en la boleta del segundo.
-    const suspensiones = contrato.esLocacionServicios || !rango
+    const suspensiones = contrato.esLocacionServicios || !rango || esLiquidacion
       ? []
       : (suspensionesPorPersonal.get(Number(personal.id)) || [])
           .map((s) => {
@@ -353,7 +386,7 @@ export async function calcularPlanilla(tx, planilla) {
     const diasConGoce = sumaDias((s) => !s.tipo.esDescansoVacacional && !s.tipo.esSubsidio && s.tipo.conGoceRemuneracion);
 
     // ASISTENCIA (solo quien marca asistencia): faltas injustificadas y días laborados. Ver planillaAsistenciaDias.js
-    const controlaAsistencia = !contrato.esLocacionServicios && Boolean(personal.marcaAsistencia);
+    const controlaAsistencia = !contrato.esLocacionServicios && !esLiquidacion && Boolean(personal.marcaAsistencia);
     if (contrato.esJornal && !contrato.esLocacionServicios && !personal.marcaAsistencia) {
       throw new ValidationError(
         `${nombrePersonal(personal)} es jornalero (se paga por día laborado) pero no tiene "Marca asistencia" activo. Actívelo en su ficha de Personal y registre sus días laborados en "Días laborados por trabajador".`,
@@ -448,7 +481,9 @@ export async function calcularPlanilla(tx, planilla) {
       APLICA_SCTR: personal.aplicaSctr ? 1 : 0,
       TIENE_PENSION: 0, ES_ONP: 0, PENSION_APORTE: 0, PENSION_SEGURO: 0, PENSION_COMISION: 0, REM_MAX_ASEGURABLE: 0,
       BASE_AFP: 0, BASE_ESSALUD: 0, BASE_QUINTA: 0, BASE_QUINTA_ORDINARIA: 0, BASE_SCTR: 0,
-      BASE_GRATIFICACION: 0, BASE_CTS: 0, BASE_VACACIONES: 0,
+      BASE_GRATIFICACION: basesPrevias.get(Number(personal.id))?.gratificacion || 0,
+      BASE_CTS: basesPrevias.get(Number(personal.id))?.cts || 0,
+      BASE_VACACIONES: basesPrevias.get(Number(personal.id))?.vacaciones || 0,
       // Equivalente MENSUAL de cada base (base del periodo / días × días del mes): la gratificación, la CTS y las vacaciones se calculan
       // sobre la remuneración mensual aunque la planilla sea semanal o la persona haya ingresado a mitad de mes
       BASE_GRATIFICACION_MENSUAL: 0, BASE_CTS_MENSUAL: 0, BASE_VACACIONES_MENSUAL: 0,
@@ -484,6 +519,8 @@ export async function calcularPlanilla(tx, planilla) {
     for (const concepto of conceptos) {
       const contexto = `Concepto ${concepto.codigo} (${nombrePersonal(personal)})`;
       try {
+        // Liquidación: de los ingresos solo rigen los beneficios truncos; los descuentos y aportes (AFP/ONP, 5.ª, EsSalud) se calculan sobre ellos
+        if (esLiquidacion && !concepto.esDescuento && !concepto.esAporteEmpleador && !/ES_LIQUIDACION/i.test(concepto.condicionAplica || '')) continue;
         if (concepto.condicionAplica && !evaluarFormula(concepto.condicionAplica, variables)) continue;
 
         let monto;

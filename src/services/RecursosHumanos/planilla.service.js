@@ -245,16 +245,9 @@ const generarLiquidacion = async (data) => {
     const cese = new Date(personal.fechaCese);
     const fechaFin = new Date(Date.UTC(cese.getUTCFullYear(), cese.getUTCMonth(), cese.getUTCDate()));
     const inicioMes = new Date(Date.UTC(cese.getUTCFullYear(), cese.getUTCMonth(), 1));
-    // El sueldo del mes ya pagado en planillas ordinarias no se vuelve a pagar: la liquidación arranca el día siguiente a la última
-    const ultima = await prisma.planillaTrabajador.findFirst({
-      where: { personalId, planilla: { tipoPlanilla: 'ORDINARIA', fechaFin: { gte: inicioMes, lte: fechaFin } } },
-      orderBy: { planilla: { fechaFin: 'desc' } },
-      select: { planilla: { select: { fechaFin: true, descripcion: true } } },
-    });
-    const fechaInicio = ultima ? new Date(new Date(ultima.planilla.fechaFin).getTime() + MS_DIA) : inicioMes;
-    if (fechaInicio > fechaFin) {
-      throw new ValidationError(`La planilla "${ultima.planilla.descripcion}" ya paga a ${nombre} hasta su fecha de cese: no quedan días de sueldo que liquidar. Revise la fecha de cese en su ficha.`);
-    }
+    // La liquidación solo paga beneficios truncos: el sueldo hasta el cese lo paga la planilla ordinaria del periodo (limita los días a la fecha de
+    // cese). Por eso no importa si el cese cae en el último día ya pagado. El periodo es del primer día del mes del cese hasta el cese.
+    const fechaInicio = inicioMes;
 
     const usuarioId = data.creadoPor ? Number(data.creadoPor) : null;
     const descripcion = `LIQUIDACION ${nombre}`.slice(0, 150);
