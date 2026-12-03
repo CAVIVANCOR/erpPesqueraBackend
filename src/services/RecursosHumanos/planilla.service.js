@@ -52,10 +52,10 @@ const incluirListado = {
 
 const incluirDetalle = {
   // logo, dirección y teléfono: los usa el encabezado de la boleta de pago en PDF
-  empresa: { select: { id: true, razonSocial: true, ruc: true, logo: true, direccion: true, telefono: true } },
+  empresa: { select: { id: true, razonSocial: true, ruc: true, logo: true, direccion: true, telefono: true, representantelegalId: true } },
   estado: { select: { id: true, descripcion: true, severityColor: true } },
   aprobadorJefePersonal: { select: { id: true, nombres: true, apellidos: true } },
-  aprobadorGerente: { select: { id: true, nombres: true, apellidos: true } },
+  aprobadorGerente: { select: { id: true, nombres: true, apellidos: true, urlFirma: true, cargo: { select: { descripcion: true } } } },
   trabajadores: {
     include: {
       personal: {
@@ -140,9 +140,19 @@ const listar = async (filtros = {}) => {
   }
 };
 
+/** Representante legal de la empresa (gerente general): quien firma la boleta como empleador. Su firma está en su ficha de Personal. */
+const representanteDeEmpresa = async (personalId) =>
+  personalId
+    ? prisma.personal.findUnique({
+        where: { id: Number(personalId) },
+        select: { id: true, nombres: true, apellidos: true, urlFirma: true, cargo: { select: { descripcion: true } } },
+      })
+    : null;
+
 const obtenerPorId = async (id) => {
   try {
-    return await obtenerOFallar(id, incluirDetalle);
+    const planilla = await obtenerOFallar(id, incluirDetalle);
+    return { ...planilla, representante: await representanteDeEmpresa(planilla.empresa?.representantelegalId) };
   } catch (err) {
     manejarError(err, 'obtener la planilla');
   }
@@ -847,7 +857,7 @@ const boletaMensual = async ({ empresaId, personalId, anio, mes }) => {
         planilla: { empresaId: empresa, fechaFin: { gte: new Date(Date.UTC(a, m - 1, 1)), lt: new Date(Date.UTC(a, m, 1)) } },
       },
       include: {
-        planilla: { include: { empresa: { select: { id: true, razonSocial: true, ruc: true, logo: true, direccion: true, telefono: true } } } },
+        planilla: { include: { empresa: { select: { id: true, razonSocial: true, ruc: true, logo: true, direccion: true, telefono: true, representantelegalId: true } } } },
         personal: {
           select: {
             id: true, nombres: true, apellidos: true, numeroDocumento: true, fechaIngreso: true, cuspp: true,
@@ -879,6 +889,7 @@ const boletaMensual = async ({ empresaId, personalId, anio, mes }) => {
     return {
       planilla: {
         empresa: boletas[0].planilla.empresa,
+        representante: await representanteDeEmpresa(boletas[0].planilla.empresa?.representantelegalId),
         descripcion: `Boleta mensual ${String(m).padStart(2, '0')}/${a}${boletas.length > 1 ? ` (${boletas.length} planillas)` : ''}`,
         fechaInicio: new Date(Math.min(...fechas.map((p) => new Date(p.fechaInicio).getTime()))),
         fechaFin: new Date(Math.max(...fechas.map((p) => new Date(p.fechaFin).getTime()))),
