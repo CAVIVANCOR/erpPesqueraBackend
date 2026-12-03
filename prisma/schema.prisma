@@ -4155,7 +4155,8 @@ model Personal {
   esAdministrativo          Boolean                 @default(true)   // ⭐ NUEVO - true: horario rígido, false: horario flexible
   urlFirma                  String?
   centroCostoId             BigInt?                // ⭐ NUEVO - Centro de costo del trabajador
-
+  motivoCese                String?   @db.VarChar(150)   // Motivo del cese del trabajador (p. ej. Renuncia voluntaria, Despido, Término de contrato)
+  
   // ⭐ RRHH FASE 1 — Campo nuevo
   esObrero                  Boolean                 @default(false)   // true = obrero, false = empleado. Define la categoría de planilla (junto con paraTemporadaPesca) y las cuentas contables que se usan. NO define el horario (eso lo indica esAdministrativo).
   // ========================================
