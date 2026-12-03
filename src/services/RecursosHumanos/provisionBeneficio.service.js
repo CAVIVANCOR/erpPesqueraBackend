@@ -139,25 +139,20 @@ export const cargarSaldosIniciales = async ({ empresaId, anio, saldos }, usuario
 };
 
 const ESTADO_DEUDA_PERSONAL = { PENDIENTE: 114, PARCIAL: 115, ANULADO: 118, CANJEADO: 119 };
-const MARCA_CANJE = (planillaId) => `[CANJEADA POR LIQUIDACION planilla ${planillaId}]`;
 
-// Beneficio al que corresponde un tipo de deuda con personal, por su nombre (CTS EMPLEADOS, CTS POR PAGAR, VACACIONES, VACACIONES POR PAGAR...)
-const beneficioDeTipoDeuda = (nombre) => {
-  const n = String(nombre || '').toUpperCase();
-  return n.includes('CTS') ? 'CTS' : n.includes('VACACIONES') ? 'VACACIONES' : null;
-};
-
+// El beneficio de una deuda lo define el tipo de deuda (TipoDeudaPersonal.tipoBeneficioProvision), no su nombre: así dos tipos distintos
+// (CTS EMPLEADOS y CTS POR PAGAR) se reconocen como el mismo beneficio y un tipo nuevo no depende de cómo se escriba.
 const deudasInicialesDeBeneficios = async (db, filtro) => {
   const deudas = await db.deudaConPersonal.findMany({
-    where: { esSaldoInicial: true, ...filtro },
-    include: { tipoDeuda: { select: { nombre: true } } },
+    where: { esSaldoInicial: true, tipoDeuda: { tipoBeneficioProvision: { in: TIPOS_BENEFICIO } }, ...filtro },
+    include: { tipoDeuda: { select: { tipoBeneficioProvision: true } } },
   });
-  return deudas.map((d) => ({ ...d, tipoBeneficio: beneficioDeTipoDeuda(d.tipoDeuda?.nombre) })).filter((d) => d.tipoBeneficio);
+  return deudas.map((d) => ({ ...d, tipoBeneficio: d.tipoDeuda.tipoBeneficioProvision }));
 };
 
 /**
  * Carga como saldo inicial de provisión (mes 0) lo que ya está registrado como deuda inicial de CTS y vacaciones de cada trabajador.
- * Los tipos "CTS EMPLEADOS" y "CTS POR PAGAR" (y los de vacaciones) son el mismo beneficio: se suman por trabajador. Se puede repetir.
+ * Los tipos de deuda que comparten beneficio (p. ej. "CTS EMPLEADOS" y "CTS POR PAGAR") se suman por trabajador. Se puede repetir.
  */
 export const cargarSaldosInicialesDesdeDeudas = async ({ empresaId, anio }, usuarioId) => {
   if (!empresaId || !anio) throw new ValidationError('Indique la empresa y el año de los saldos iniciales.');
@@ -173,7 +168,9 @@ export const cargarSaldosInicialesDesdeDeudas = async ({ empresaId, anio }, usua
     const [personalId, tipoBeneficio] = clave.split('|');
     return { personalId: Number(personalId), tipoBeneficio, monto: redondear(monto) };
   });
-  if (saldos.length === 0) throw new ValidationError('No hay deudas iniciales de CTS ni de vacaciones con saldo pendiente para cargar.');
+  if (saldos.length === 0) {
+    throw new ValidationError('No hay deudas iniciales con saldo pendiente cuyo tipo de deuda tenga asignado un beneficio (CTS, vacaciones...). Asígnelo en Tipos de deuda con personal.');
+  }
   return { ...(await cargarSaldosIniciales({ empresaId, anio, saldos }, usuarioId)), trabajadores: new Set(saldos.map((s) => s.personalId)).size };
 };
 
@@ -188,10 +185,7 @@ export const canjearDeudasInicialesPorLiquidacion = async (tx, { personalId, pla
   for (const d of deudas) {
     await tx.deudaConPersonal.update({
       where: { id: d.id },
-      data: {
-        saldoPendiente: 0, estadoId: ESTADO_DEUDA_PERSONAL.CANJEADO, actualizadoPor: usuarioId,
-        observaciones: `${d.observaciones ? `${d.observaciones} ` : ''}${MARCA_CANJE(planillaId)}`,
-      },
+      data: { saldoPendiente: 0, estadoId: ESTADO_DEUDA_PERSONAL.CANJEADO, canjeadaPorPlanillaId: planillaId, actualizadoPor: usuarioId },
     });
   }
   return deudas.length;
@@ -199,15 +193,14 @@ export const canjearDeudasInicialesPorLiquidacion = async (tx, { personalId, pla
 
 /** Reversión de la aprobación de la liquidación: las deudas iniciales canjeadas por ella recuperan su saldo y su estado */
 export const restaurarDeudasInicialesDeLiquidacion = async (tx, planillaId, usuarioId) => {
-  const marca = MARCA_CANJE(planillaId);
-  const deudas = await tx.deudaConPersonal.findMany({ where: { esSaldoInicial: true, estadoId: ESTADO_DEUDA_PERSONAL.CANJEADO, observaciones: { contains: marca } } });
+  const deudas = await tx.deudaConPersonal.findMany({ where: { canjeadaPorPlanillaId: planillaId, estadoId: ESTADO_DEUDA_PERSONAL.CANJEADO } });
   for (const d of deudas) {
     const saldo = Math.max(0, redondear(Number(d.montoOriginal) - Number(d.montoPagado) - Number(d.montoPagadoAnterior)));
     await tx.deudaConPersonal.update({
       where: { id: d.id },
       data: {
         saldoPendiente: saldo, estadoId: saldo < Number(d.montoOriginal) ? ESTADO_DEUDA_PERSONAL.PARCIAL : ESTADO_DEUDA_PERSONAL.PENDIENTE,
-        observaciones: String(d.observaciones).replace(` ${marca}`, '').replace(marca, '').trim() || null, actualizadoPor: usuarioId,
+        canjeadaPorPlanillaId: null, actualizadoPor: usuarioId,
       },
     });
   }

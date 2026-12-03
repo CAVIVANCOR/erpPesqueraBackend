@@ -94,6 +94,14 @@ const obtenerPorId = async (id) => {
   }
 };
 
+// Beneficio social que respalda el tipo de deuda (lo usan los saldos iniciales de provisión y las liquidaciones de planilla)
+const BENEFICIOS_PROVISION = ['CTS', 'VACACIONES', 'GRATIFICACION', 'BONIFICACION'];
+const validarTipoBeneficioProvision = (valor) => {
+  if (valor && !BENEFICIOS_PROVISION.includes(valor)) {
+    throw new ValidationError(`El beneficio de provisión "${valor}" no es válido. Use uno de: ${BENEFICIOS_PROVISION.join(', ')}, o déjelo vacío.`);
+  }
+};
+
 const crear = async (data) => {
   try {
     if (!data.nombre) {
@@ -120,9 +128,11 @@ const crear = async (data) => {
       cuentaContableId: cuentaContableId,
       cuentaProvisionId: cuentaProvisionId,
       periodicidad: data.periodicidad || null,
+      tipoBeneficioProvision: data.tipoBeneficioProvision || null,
       activo: data.activo !== undefined ? data.activo : true,
       creadoPor: data.creadoPor || null
     };
+    validarTipoBeneficioProvision(tipoData.tipoBeneficioProvision);
     
     await validarTipoDeudaPersonal(tipoData);
     
@@ -148,6 +158,10 @@ const actualizar = async (id, data) => {
     }
     if (tipoData.cuentaProvisionId === 0) {
       tipoData.cuentaProvisionId = null;
+    }
+    if ('tipoBeneficioProvision' in tipoData) {
+      tipoData.tipoBeneficioProvision = tipoData.tipoBeneficioProvision || null;
+      validarTipoBeneficioProvision(tipoData.tipoBeneficioProvision);
     }
     
     tipoData.actualizadoPor = data.actualizadoPor || null;
