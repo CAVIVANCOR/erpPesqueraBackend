@@ -60,7 +60,7 @@ const incluirDetalle = {
     include: {
       personal: {
         select: {
-          id: true, nombres: true, apellidos: true, numeroDocumento: true, fechaIngreso: true, cuspp: true,
+          id: true, nombres: true, apellidos: true, numeroDocumento: true, fechaIngreso: true, cuspp: true, fechaCese: true, motivoCese: true,
           cargo: { select: { descripcion: true } },
           entidadPension: { select: { descripcion: true } },
         },
