@@ -10,7 +10,34 @@ import {
 } from '../../utils/planilla.constants.js';
 import periodoContableService from '../Contabilidad/periodoContable.service.js';
 import cronogramaVencimientoService from './cronogramaVencimiento.service.js';
-import { acumularLineas, esConceptoMensual, incluirTrabajadoresParaContabilidad } from './planilla/planillaConceptosMensuales.js';
+import { acumularLineas, incluirTrabajadoresParaContabilidad } from './planilla/planillaConceptosMensuales.js';
+import { calcularProvisionesDelMes, armarAsientosDeProvision, cuentasDeBeneficio, ASIENTO_DE_BENEFICIO } from './provisionBeneficio.service.js';
+
+// Conceptos de la planilla de liquidación y el beneficio que cada uno paga (lo ya provisionado se netea contra su cuenta por pagar)
+const BENEFICIO_DE_CONCEPTO_TRUNCO = { VACACIONES_TRUNCAS: 'VACACIONES', GRATIFICACION_TRUNCA: 'GRATIFICACION', BONIF_TRUNCA: 'BONIFICACION', CTS_TRUNCA: 'CTS' };
+
+/** Crea un asiento automático del origen Planillas con sus detalles (se usa para cada asiento independiente de provisión) */
+const crearAsientoDePlanillas = async (tx, { empresaId, periodo, fechaContable, glosa, asiento, moneda, submodulo, estadoAsiento, usuarioId }) => {
+  const ultimo = await tx.asientoContable.findFirst({ where: { empresaId, periodoContableId: periodo.id }, orderBy: { correlativo: 'desc' } });
+  const correlativo = ultimo ? Number(ultimo.correlativo) + 1 : 1;
+  return tx.asientoContable.create({
+    data: {
+      empresaId, periodoContableId: periodo.id,
+      numeroAsiento: `ASI-${fechaContable.getUTCFullYear()}-${String(correlativo).padStart(6, '0')}`,
+      correlativo, fechaAsiento: fechaContable, glosa,
+      tipoLibro: 'FISCAL', tipoLibroId: TIPO_LIBRO.PLANILLAS, esGerencial: false, esSaldoInicial: false,
+      origenAsiento: 'AUTOMATICO', submoduloOrigenId: submodulo.id, procesoOrigenId: null, estadoId: estadoAsiento.id,
+      totalDebe: asiento.totalDebe, totalHaber: asiento.totalHaber, diferencia: 0, estaCuadrado: asiento.totalDebe === asiento.totalHaber,
+      monedaId: moneda.id, tipoCambio: 1, creadoPor: usuarioId,
+      detalles: {
+        create: asiento.lineas.map((l, indice) => ({
+          numeroLinea: indice + 1, planCuentaId: l.cuentaId, glosa, debe: l.debe, haber: l.haber, monedaId: moneda.id, tipoCambio: 1,
+          debeMonedaExtranjera: null, haberMonedaExtranjera: null, submoduloOrigenLineaId: submodulo.id, procesoOrigenLineaId: null, creadoPor: usuarioId,
+        })),
+      },
+    },
+  });
+};
 
 /**
  * Servicio del CIERRE MENSUAL DE PLANILLAS.
@@ -55,7 +82,7 @@ const cargarMes = async ({ empresaId, anio, mes }) => {
   const { desde, hasta } = rangoMes(anio, mes);
   const planillas = await prisma.planilla.findMany({
     where: { empresaId, fechaFin: { gte: desde, lt: hasta } },
-    select: { id: true, descripcion: true, estadoId: true, fechaFin: true, cierrePlanillaId: true },
+    select: { id: true, descripcion: true, estadoId: true, fechaFin: true, cierrePlanillaId: true, tipoPlanilla: true },
     orderBy: { fechaFin: 'asc' },
   });
   const aprobadas = planillas.filter((p) => Number(p.estadoId) === ESTADO_PLANILLA.APROBADO_GERENCIA);
@@ -65,8 +92,52 @@ const cargarMes = async ({ empresaId, anio, mes }) => {
         include: incluirTrabajadoresParaContabilidad,
       })
     : [];
-  const acumulado = acumularLineas(trabajadores, (fila) => esConceptoMensual(fila.conceptoPlanilla));
-  return { planillas, aprobadas, trabajadores, ...acumulado };
+  // El asiento del cierre es el ÚNICO de la planilla del mes (criterio de la contadora): incluye sueldos, retenciones, aportes y liquidaciones
+  const acumulado = acumularLineas(trabajadores, () => true);
+  // Planillas aprobadas con el criterio anterior (un asiento por planilla): contabilizarlas de nuevo duplicaría el gasto
+  const submoduloPlanilla = await prisma.submoduloSistema.findFirst({ where: { nombreModeloOrigen: MODELO_ORIGEN_PLANILLA, activo: true }, select: { id: true } });
+  const conAsientoPropio = submoduloPlanilla && aprobadas.length
+    ? await prisma.asientoContable.findMany({ where: { submoduloOrigenId: submoduloPlanilla.id, procesoOrigenId: { in: aprobadas.map((p) => p.id) } }, select: { procesoOrigenId: true } })
+    : [];
+
+  // Provisiones del mes (asientos independientes): solo con las planillas ORDINARIAS; quien se liquida en el mes no se provisiona (va en su liquidación)
+  const esLiquidacion = new Set(aprobadas.filter((p) => p.tipoPlanilla === 'LIQUIDACION').map((p) => Number(p.id)));
+  const liquidados = new Set(trabajadores.filter((t) => esLiquidacion.has(Number(t.planillaId))).map((t) => Number(t.personalId)));
+  // Liquidaciones: lo ya provisionado se netea. El gasto de cada beneficio trunco es solo la parte NO provisionada; el resto cancela la provisión
+  // (Debe a la cuenta por pagar del beneficio), porque ya se gastó en los meses anteriores.
+  const aplicacionesLiquidacion = [];
+  if (liquidados.size > 0) {
+    const acumuladas = await prisma.provisionBeneficio.findMany({
+      where: { personalId: { in: [...liquidados] }, planillaLiquidacionId: null },
+      select: { personalId: true, tipoBeneficio: true, monto: true },
+    });
+    const provisionado = new Map();
+    for (const f of acumuladas) provisionado.set(`${f.personalId}|${f.tipoBeneficio}`, (provisionado.get(`${f.personalId}|${f.tipoBeneficio}`) || 0) + Number(f.monto));
+    const cacheCuentas = new Map();
+    for (const boleta of trabajadores.filter((t) => esLiquidacion.has(Number(t.planillaId)))) {
+      const categoria = boleta.esPescador ? 'pescador' : boleta.esObrero ? 'obrero' : 'empleado';
+      for (const fila of boleta.conceptos) {
+        const tipoBeneficio = BENEFICIO_DE_CONCEPTO_TRUNCO[String(fila.conceptoPlanilla?.codigo || '').toUpperCase()];
+        if (!tipoBeneficio) continue;
+        const clave = `${boleta.personalId}|${tipoBeneficio}`;
+        const aplicado = Math.min(Number(fila.monto), provisionado.get(clave) || 0);
+        provisionado.set(clave, (provisionado.get(clave) || 0) - aplicado);
+        const cuentas = await cuentasDeBeneficio(prisma, tipoBeneficio, categoria, cacheCuentas);
+        if (!cuentas || aplicado <= 0) continue;
+        const centimos = Math.round(aplicado * 100);
+        acumulado.netoPorCuenta.set(cuentas.gastoId, (acumulado.netoPorCuenta.get(cuentas.gastoId) || 0) - centimos);
+        acumulado.netoPorCuenta.set(cuentas.pasivoId, (acumulado.netoPorCuenta.get(cuentas.pasivoId) || 0) + centimos);
+      }
+      aplicacionesLiquidacion.push({ personalId: Number(boleta.personalId), planillaId: Number(boleta.planillaId) });
+    }
+  }
+
+  const empresa = await prisma.empresa.findUnique({ where: { id: empresaId }, select: { regimenLaboralId: true } });
+  const filasProvision = await calcularProvisionesDelMes(trabajadores.filter((t) => !esLiquidacion.has(Number(t.planillaId))), {
+    regimenLaboralId: empresa?.regimenLaboralId, fechaFinMes: new Date(hasta.getTime() - 86400000), excluirPersonalIds: liquidados,
+  });
+  const provisiones = { filas: filasProvision, ...(await armarAsientosDeProvision(prisma, filasProvision, `${nombreMes(mes)}/${anio}`)) };
+  return { planillas, aprobadas, trabajadores, provisiones, aplicacionesLiquidacion, planillasConAsientoPropio: new Set(conAsientoPropio.map((a) => Number(a.procesoOrigenId))), ...acumulado };
 };
 
 /** Tipos de deuda tributaria activos por cuenta contable que acreditan (un tipo por cuenta). */
@@ -80,8 +151,15 @@ const tiposTributariosPorCuenta = async (cuentaIds) => {
 
 /** Arma el resumen del mes: líneas del asiento, deudas tributarias a crear y avisos que impiden contabilizar. */
 const armarResumen = async (datos, { anio, mes, empresa }) => {
-  const { planillas, aprobadas, netoPorCuenta, haberTributario, sinCuentas } = datos;
+  const { planillas, aprobadas, netoPorCuenta, haberTributario, sinCuentas, planillasConAsientoPropio, provisiones } = datos;
   const bloqueos = [];
+  if (provisiones?.faltantes?.length) {
+    bloqueos.push(`Faltan las cuentas contables de las provisiones de: ${provisiones.faltantes.join(', ')}. Configúrelas en Conceptos de Planilla (GRATIFICACION, BONIFICACION_EXTRAORDINARIA, CTS_CANCELATORIA y VACACIONES).`);
+  }
+  const conAsientoPropio = planillas.filter((p) => planillasConAsientoPropio?.has(Number(p.id)));
+  if (conAsientoPropio.length > 0) {
+    bloqueos.push(`Hay planilla(s) del mes con su propio asiento del criterio anterior: ${conAsientoPropio.map((p) => p.descripcion).join('; ')}. Revierta su aprobación y vuelva a aprobarlas: ahora el asiento se genera solo al cerrar el mes.`);
+  }
 
   const sinAprobar = planillas.filter((p) => Number(p.estadoId) !== ESTADO_PLANILLA.APROBADO_GERENCIA);
   if (planillas.length === 0) bloqueos.push(`No hay planillas con fecha fin en ${nombreMes(mes)}/${anio}.`);
@@ -141,7 +219,11 @@ const armarResumen = async (datos, { anio, mes, empresa }) => {
   return {
     empresaId: Number(empresa.id), anio, mes,
     planillas: planillas.map((p) => ({ id: Number(p.id), descripcion: p.descripcion, estadoId: Number(p.estadoId), cierrePlanillaId: p.cierrePlanillaId ? Number(p.cierrePlanillaId) : null })),
-    lineas, deudas, totalDebe, totalHaber, bloqueos, puedeContabilizar: bloqueos.length === 0,
+    lineas, deudas, totalDebe, totalHaber,
+    // Asientos independientes de provisión (gratificaciones, CTS y vacaciones) con su detalle por trabajador
+    provisiones: { asientos: provisiones?.asientos || [], detalle: provisiones?.filas || [] },
+    aplicacionesLiquidacion: datos.aplicacionesLiquidacion || [],
+    bloqueos, puedeContabilizar: bloqueos.length === 0,
   };
 };
 
@@ -288,6 +370,38 @@ const contabilizar = async ({ empresaId, anio, mes }, usuarioId) => {
           });
         }
 
+        // Provisiones del mes: un asiento INDEPENDIENTE por grupo (gratificaciones con su bonificación, CTS y vacaciones) y su detalle por trabajador
+        const asientoDeProvision = new Map();
+        for (const grupo of resumen.provisiones.asientos) {
+          const creado = await crearAsientoDePlanillas(tx, { empresaId, periodo, fechaContable, glosa: grupo.glosa, asiento: grupo, moneda, submodulo, estadoAsiento, usuarioId });
+          asientoDeProvision.set(grupo.clave, creado.id);
+        }
+        for (const f of resumen.provisiones.detalle) {
+          const datos = {
+            empresaId, personalId: f.personalId, anio, mes, tipoBeneficio: f.tipoBeneficio, base: f.base, monto: f.monto,
+            esSaldoInicial: false, cierrePlanillaId: nuevo.id, asientoContableId: asientoDeProvision.get(ASIENTO_DE_BENEFICIO[f.tipoBeneficio]) ?? null,
+          };
+          await tx.provisionBeneficio.upsert({
+            where: { personalId_anio_mes_tipoBeneficio: { personalId: f.personalId, anio, mes, tipoBeneficio: f.tipoBeneficio } },
+            create: { ...datos, creadoPor: usuarioId, actualizadoPor: usuarioId },
+            update: { ...datos, actualizadoPor: usuarioId },
+          });
+        }
+
+        // Liquidaciones del mes: las provisiones del trabajador quedan aplicadas (neteadas) por su planilla de liquidación
+        for (const a of resumen.aplicacionesLiquidacion) {
+          await tx.provisionBeneficio.updateMany({ where: { personalId: a.personalId, planillaLiquidacionId: null }, data: { planillaLiquidacionId: a.planillaId, actualizadoPor: usuarioId } });
+        }
+
+        // Las deudas con el personal de las planillas del mes quedan ligadas al asiento consolidado (origen contable de lo que Caja paga)
+        const conceptosConDeuda = await tx.planillaTrabajadorConcepto.findMany({
+          where: { planillaTrabajador: { planillaId: { in: planillaIds } }, deudaConPersonalId: { not: null } },
+          select: { deudaConPersonalId: true },
+        });
+        for (const deudaId of new Set(conceptosConDeuda.map((c) => Number(c.deudaConPersonalId)))) {
+          await tx.deudaConPersonal.update({ where: { id: deudaId }, data: { asientosContables: { connect: { id: asiento.id } } } });
+        }
+
         await tx.planilla.updateMany({ where: { id: { in: planillaIds } }, data: { cierrePlanillaId: nuevo.id, actualizadoPor: usuarioId } });
         return tx.cierrePlanilla.update({ where: { id: nuevo.id }, data: { asientoContableId: asiento.id, actualizadoPor: usuarioId } });
       },
@@ -327,8 +441,28 @@ const revertir = async (id, usuarioId = null) => {
       throw new ConflictError(`No se puede revertir el cierre ${etiqueta}: el período contable ${asiento.periodoContable.nombrePeriodo} no está abierto.`);
     }
 
+    // Provisiones del cierre: si una liquidación ya las aplicó no se puede deshacer el cierre; sus asientos deben seguir PENDIENTES
+    const provisiones = await prisma.provisionBeneficio.findMany({ where: { cierrePlanillaId: id }, select: { id: true, asientoContableId: true, planillaLiquidacionId: true } });
+    if (provisiones.some((p) => p.planillaLiquidacionId)) {
+      throw new ConflictError(`No se puede revertir el cierre ${etiqueta}: una planilla de liquidación ya aplicó provisiones de este mes. Revierta primero esa liquidación.`);
+    }
+    const asientosProvision = await prisma.asientoContable.findMany({
+      where: { id: { in: [...new Set(provisiones.map((p) => p.asientoContableId).filter(Boolean))] } },
+      select: { id: true, numeroAsiento: true, estadoId: true },
+    });
+    const provisionAprobada = asientosProvision.find((a) => Number(a.estadoId) !== ESTADO_ASIENTO_CONTABLE.PENDIENTE);
+    if (provisionAprobada) {
+      throw new ConflictError(`No se puede revertir el cierre ${etiqueta}: el asiento de provisión ${provisionAprobada.numeroAsiento} ya no está PENDIENTE. Anúlelo primero en Contabilidad.`);
+    }
+
     await prisma.$transaction(
       async (tx) => {
+        // Las provisiones que las liquidaciones de este cierre habían aplicado vuelven a quedar disponibles
+        await tx.provisionBeneficio.updateMany({ where: { planillaLiquidacion: { cierrePlanillaId: id } }, data: { planillaLiquidacionId: null, actualizadoPor: usuarioId } });
+        await tx.provisionBeneficio.deleteMany({ where: { cierrePlanillaId: id } });
+        const idsProvision = asientosProvision.map((a) => a.id);
+        await tx.detalleAsientoContable.deleteMany({ where: { asientoContableId: { in: idsProvision } } });
+        await tx.asientoContable.deleteMany({ where: { id: { in: idsProvision } } });
         await tx.planilla.updateMany({ where: { cierrePlanillaId: id }, data: { cierrePlanillaId: null, actualizadoPor: usuarioId } });
         await tx.deudaTributaria.deleteMany({ where: { id: { in: deudas.map((d) => d.id) } } });
         if (asiento) {

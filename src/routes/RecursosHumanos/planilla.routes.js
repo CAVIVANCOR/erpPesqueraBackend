@@ -14,6 +14,7 @@ router.put('/dias-laborados', planillaController.guardarDiasLaborados);
 router.get('/:id/marcaciones', planillaController.marcaciones);
 router.get('/:id', planillaController.obtenerPorId);
 router.post('/', planillaController.generar);
+router.post('/liquidacion', planillaController.generarLiquidacion);
 router.put('/conceptos/:conceptoId', planillaController.corregirConcepto);
 router.post('/:id/regenerar', planillaController.regenerar);
 router.post('/:id/aprobar-jefe-personal', planillaController.aprobarJefePersonal);

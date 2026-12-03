@@ -77,6 +77,15 @@ export async function generar(req, res, next) {
   }
 }
 
+/** Planilla de liquidación de un trabajador cesado. Body: empresaId, personalId, fechaPago (opcional) */
+export async function generarLiquidacion(req, res, next) {
+  try {
+    res.status(201).json(toJSONBigInt(await planillaService.generarLiquidacion({ ...req.body, creadoPor: usuarioDe(req) })));
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function regenerar(req, res, next) {
   try {
     res.json(toJSONBigInt(await planillaService.regenerar(Number(req.params.id), usuarioDe(req))));

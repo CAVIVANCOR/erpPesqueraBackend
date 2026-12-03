@@ -101,14 +101,18 @@ export const incluirTrabajadoresParaContabilidad = {
     select: {
       id: true, nombres: true, apellidos: true,
       entidadPension: { select: { descripcion: true, cuentaPasivoEmpleadoId: true, cuentaPasivoObreroId: true } },
+      // Las provisiones de beneficios no alcanzan a quien se liquida en cada boleta
+      tipoContrato: { select: { liquidaBeneficiosEnCadaPago: true } },
     },
   },
+  contratoPersonal: { select: { esLocacionServicios: true, liquidaBeneficiosEnBoleta: true } },
   conceptos: {
     include: {
       conceptoPlanilla: {
         select: {
           id: true, codigo: true, claveMotor: true, tipoDeudaId: true, pasivoEsDelTrabajador: true,
           esDescuento: true, esAporteEmpleador: true, esProvision: true, cuentas: true,
+          cuentaParaGratificacion: true, cuentaParaCts: true, cuentaParaVacaciones: true,
         },
       },
     },

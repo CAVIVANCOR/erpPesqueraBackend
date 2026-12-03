@@ -18,6 +18,10 @@ router.get('/vista-previa', checkPermission(RUTA, 'ver'), controller.vistaPrevia
 router.post('/', checkPermission(RUTA, 'editar'), controller.contabilizar);
 router.delete('/:id', checkPermission(RUTA, 'editar'), controller.revertir);
 
+// Provisiones de beneficios por trabajador y sus saldos iniciales (provisión acumulada de años anteriores)
+router.get('/provisiones', checkPermission(RUTA, 'ver'), controller.listarProvisiones);
+router.post('/provisiones/saldos-iniciales', checkPermission(RUTA, 'editar'), controller.cargarSaldosIniciales);
+
 // Los vencimientos tributarios son datos de la empresa y se cargan en su ficha: usan el permiso del módulo Empresas
 const RUTA_EMPRESA = 'empresas';
 router.get('/vencimientos', checkPermission(RUTA_EMPRESA, 'ver'), controller.obtenerVencimientos);

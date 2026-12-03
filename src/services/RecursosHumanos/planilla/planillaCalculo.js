@@ -171,9 +171,12 @@ export async function calcularPlanilla(tx, planilla) {
       esLocacionServicios: false,
       fechaInicio: { lte: fechaFin },
       OR: [{ fechaFin: null }, { fechaFin: { gte: fechaInicio } }],
-      ...(planilla.periodicidadDias
-        ? { periodicidadDias: planilla.periodicidadDias, pagaPorTemporada: false }
-        : { pagaPorTemporada: true }),
+      // Planilla de liquidación: un solo trabajador, con el contrato que tenga vigente, sin importar su periodicidad de pago
+      ...(planilla.soloPersonalId
+        ? { personalId: Number(planilla.soloPersonalId) }
+        : planilla.periodicidadDias
+          ? { periodicidadDias: planilla.periodicidadDias, pagaPorTemporada: false }
+          : { pagaPorTemporada: true }),
     },
     include: {
       lineasPago: { orderBy: { orden: 'asc' } },
@@ -215,6 +218,21 @@ export async function calcularPlanilla(tx, planilla) {
   }
 
   const variablesLegales = Object.fromEntries(parametros.map((p) => [p.clave, Number(p.valor)]));
+
+  // Liquidación: lo ya provisionado de cada beneficio (saldo inicial y provisiones mensuales aún no aplicadas) forma parte de lo que se paga
+  const esLiquidacion = planilla.tipoPlanilla === 'LIQUIDACION';
+  const provisionAcumulada = new Map();
+  if (esLiquidacion) {
+    const filas = await tx.provisionBeneficio.findMany({
+      where: { personalId: { in: [...new Set(contratos.map((c) => Number(c.personalId)))] }, planillaLiquidacionId: null },
+      select: { personalId: true, tipoBeneficio: true, monto: true },
+    });
+    for (const f of filas) {
+      const acumulado = provisionAcumulada.get(Number(f.personalId)) || {};
+      acumulado[f.tipoBeneficio] = (acumulado[f.tipoBeneficio] || 0) + Number(f.monto);
+      provisionAcumulada.set(Number(f.personalId), acumulado);
+    }
+  }
   const diasBaseMes = variablesLegales.DIAS_BASE_MES || DIAS_BASE_MES_POR_DEFECTO;
   const tarifaPorEntidad = new Map(tarifas.map((t) => [Number(t.entidadPensionId), t]));
   const entidades = await tx.entidadPension.findMany({ select: { id: true, descripcion: true, esOnp: true } });
@@ -415,6 +433,12 @@ export async function calcularPlanilla(tx, planilla) {
       MOVILIDAD_PROPORCIONAL: movilidadDevengada,
       MOVILIDAD_DEVENGADA: movilidadDevengada,
       ES_LOCACION: contrato.esLocacionServicios ? 1 : 0,
+      // Planilla de liquidación (cese): los conceptos *_TRUNCA suman lo ya provisionado (PROV_ACUM_*) y la parte del mes que no se provisionó
+      ES_LIQUIDACION: esLiquidacion ? 1 : 0,
+      PROV_ACUM_GRATIFICACION: provisionAcumulada.get(Number(personal.id))?.GRATIFICACION || 0,
+      PROV_ACUM_BONIFICACION: provisionAcumulada.get(Number(personal.id))?.BONIFICACION || 0,
+      PROV_ACUM_CTS: provisionAcumulada.get(Number(personal.id))?.CTS || 0,
+      PROV_ACUM_VACACIONES: provisionAcumulada.get(Number(personal.id))?.VACACIONES || 0,
       // 1 = trabajador cancelatorio: sus beneficios se liquidan en cada boleta (conceptos *_CANCELATORIA) y no se provisionan ni generan vacaciones
       ES_CANCELATORIO: !contrato.esLocacionServicios && personal.tipoContrato?.liquidaBeneficiosEnCadaPago ? 1 : 0,
       ES_OBRERO: personal.esObrero ? 1 : 0,

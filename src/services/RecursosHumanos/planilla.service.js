@@ -1,7 +1,6 @@
 import prisma from '../../config/prismaClient.js';
 import { NotFoundError, DatabaseError, ValidationError, ConflictError } from '../../utils/errors.js';
 import { normalizarTexto } from '../../utils/texto.util.js';
-import { TIPO_LIBRO } from '../../utils/tiposLibroContable.js';
 import { ESTADO_PERIODO_CONTABLE, ESTADO_ASIENTO_CONTABLE } from '../../utils/estados.constants.js';
 import {
   ESTADO_PLANILLA,
@@ -13,7 +12,6 @@ import periodoContableService from '../Contabilidad/periodoContable.service.js';
 import { calcularPlanilla } from './planilla/planillaCalculo.js';
 import {
   acumularLineas,
-  esConceptoMensual,
   esRetencionAlTrabajador,
   incluirTrabajadoresParaContabilidad,
 } from './planilla/planillaConceptosMensuales.js';
@@ -24,7 +22,8 @@ import {
  * Flujo (decisión del propietario, sin simulación):
  *  1. GENERAR: crea la planilla en PENDIENTE y calcula las boletas. Si está mal, REGENERAR borra y recalcula.
  *  2. La jefa de personal aprueba (APROBADO_JEFE_PERSONAL) y luego el gerente general (APROBADO_GERENCIA).
- *  3. Solo con la aprobación de gerencia se crean las deudas con el personal y el asiento contable, en una sola transacción.
+ *  3. Con la aprobación de gerencia se crean las deudas con el personal (Caja ya puede pagar). NO se crea asiento: toda la planilla del
+ *     mes se asienta en UN solo asiento consolidado al cerrar el mes (cierrePlanilla.service.js).
  */
 
 const PERIODICIDADES_VALIDAS = [7, 15, 30];
@@ -214,12 +213,83 @@ const generar = async (data) => {
   }
 };
 
+const MS_DIA = 24 * 60 * 60 * 1000;
+
+/**
+ * Planilla de LIQUIDACIÓN de un trabajador cesado: su sueldo desde la última planilla hasta la fecha de cese más los beneficios truncos
+ * (vacaciones, gratificación con su bonificación y CTS). Cada beneficio trunco = lo ya provisionado + la parte del mes que no se provisionó
+ * (conceptos *_TRUNCA). Se aprueba como cualquier planilla y entra en el asiento consolidado del mes del cese, donde el gasto se netea contra
+ * las provisiones (ver cierrePlanilla.service.js). Requiere el cese registrado en la ficha de Personal.
+ */
+const generarLiquidacion = async (data) => {
+  try {
+    const empresaId = Number(data.empresaId);
+    const personalId = Number(data.personalId);
+    if (!empresaId || !personalId) throw new ValidationError('Seleccione la empresa y el trabajador que se va a liquidar.');
+    const personal = await prisma.personal.findFirst({
+      where: { id: personalId, empresaId },
+      select: { id: true, nombres: true, apellidos: true, cesado: true, fechaCese: true },
+    });
+    if (!personal) throw new ValidationError('El trabajador indicado no pertenece a la empresa.');
+    const nombre = `${personal.apellidos} ${personal.nombres}`.trim();
+    if (!personal.cesado || !personal.fechaCese) {
+      throw new ValidationError(`${nombre} no tiene registrado su cese: marque "Cesado" y la fecha de cese en su ficha de Personal antes de liquidarlo.`);
+    }
+    const yaLiquidado = await prisma.planilla.findFirst({
+      where: { empresaId, tipoPlanilla: 'LIQUIDACION', trabajadores: { some: { personalId } } },
+      select: { descripcion: true },
+    });
+    if (yaLiquidado) throw new ConflictError(`${nombre} ya tiene la planilla de liquidación "${yaLiquidado.descripcion}". Regenérela en lugar de crear otra.`);
+
+    const cese = new Date(personal.fechaCese);
+    const fechaFin = new Date(Date.UTC(cese.getUTCFullYear(), cese.getUTCMonth(), cese.getUTCDate()));
+    const inicioMes = new Date(Date.UTC(cese.getUTCFullYear(), cese.getUTCMonth(), 1));
+    // El sueldo del mes ya pagado en planillas ordinarias no se vuelve a pagar: la liquidación arranca el día siguiente a la última
+    const ultima = await prisma.planillaTrabajador.findFirst({
+      where: { personalId, planilla: { tipoPlanilla: 'ORDINARIA', fechaFin: { gte: inicioMes, lte: fechaFin } } },
+      orderBy: { planilla: { fechaFin: 'desc' } },
+      select: { planilla: { select: { fechaFin: true, descripcion: true } } },
+    });
+    const fechaInicio = ultima ? new Date(new Date(ultima.planilla.fechaFin).getTime() + MS_DIA) : inicioMes;
+    if (fechaInicio > fechaFin) {
+      throw new ValidationError(`La planilla "${ultima.planilla.descripcion}" ya paga a ${nombre} hasta su fecha de cese: no quedan días de sueldo que liquidar. Revise la fecha de cese en su ficha.`);
+    }
+
+    const usuarioId = data.creadoPor ? Number(data.creadoPor) : null;
+    const descripcion = `LIQUIDACION ${nombre}`.slice(0, 150);
+    const id = await prisma.$transaction(
+      async (tx) => {
+        const boletas = await calcularPlanilla(tx, { empresaId, fechaInicio, fechaFin, periodicidadDias: 30, tipoPlanilla: 'LIQUIDACION', soloPersonalId: personalId });
+        if (boletas.length === 0) throw new ValidationError(`${nombre} no tiene un contrato de planilla vigente en el periodo de su liquidación (${fechaInicio.toISOString().slice(0, 10)} al ${fechaFin.toISOString().slice(0, 10)}).`);
+        const planilla = await tx.planilla.create({
+          data: {
+            empresaId, descripcion, periodicidadDias: 30, fechaInicio, fechaFin, tipoPlanilla: 'LIQUIDACION',
+            fechaPago: data.fechaPago ? aFecha(data.fechaPago, 'La fecha de pago') : null,
+            estadoId: ESTADO_PLANILLA.PENDIENTE, generadaEn: new Date(), generadaPor: usuarioId, creadoPor: usuarioId,
+          },
+        });
+        await guardarBoletas(tx, planilla.id, boletas, usuarioId);
+        return planilla.id;
+      },
+      { timeout: 120000 },
+    );
+    return await obtenerOFallar(id, incluirDetalle);
+  } catch (err) {
+    manejarError(err, 'generar la planilla de liquidación');
+  }
+};
+
 /** Borra y recalcula las boletas. Permitido en PENDIENTE y en APROBADO_JEFE_PERSONAL (que vuelve a PENDIENTE). */
 const regenerar = async (id, usuarioId = null) => {
   try {
-    const planilla = await obtenerOFallar(id);
+    let planilla = await obtenerOFallar(id);
     if (Number(planilla.estadoId) === ESTADO_PLANILLA.APROBADO_GERENCIA) {
       throw new ConflictError('La planilla ya fue aprobada por gerencia y tiene deudas y asiento contable: no se puede regenerar.');
+    }
+    // Una liquidación se recalcula solo para su trabajador
+    if (planilla.tipoPlanilla === 'LIQUIDACION') {
+      const boleta = await prisma.planillaTrabajador.findFirst({ where: { planillaId: id }, select: { personalId: true } });
+      planilla = { ...planilla, soloPersonalId: boleta?.personalId };
     }
     await prisma.$transaction(
       async (tx) => {
@@ -356,46 +426,21 @@ const aprobarGerencia = async (id, usuarioId) => {
     const fechaContable = new Date(planilla.fechaFin);
     const periodo = await periodoContableService.obtenerPeriodoPorFecha(planilla.empresaId, fechaContable);
     if (Number(periodo.estadoId) !== ESTADO_PERIODO_CONTABLE.ABIERTO) {
-      throw new ValidationError(`El período contable ${periodo.nombrePeriodo} no está abierto: no se pueden crear los asientos de la planilla.`);
+      throw new ValidationError(`El período contable ${periodo.nombrePeriodo} no está abierto: no se pueden crear las deudas con el personal de la planilla.`);
     }
 
-    // Cuentas del asiento POR PERIODICIDAD: solo los conceptos propios del trabajador. Las retenciones de AFP/ONP y 5ta, los aportes del
-    // empleador y las provisiones NO se contabilizan aquí: esperan al cierre mensual (cierrePlanilla.service.js), que consolida todas
-    // las planillas del mes. Se acumula en céntimos (Debe positivo, Haber negativo).
-    const { netoPorCuenta, sinCuentas } = acumularLineas(trabajadores, (fila) => !esConceptoMensual(fila.conceptoPlanilla));
+    // Criterio de la contadora: la planilla NO genera asiento al aprobarse. Todo (sueldos, liquidaciones, retenciones, aportes) se asienta
+    // en UN SOLO asiento consolidado al cerrar el mes (cierrePlanilla.service.js). Aquí solo se valida que todos los conceptos tengan sus
+    // cuentas, para que el error aparezca ahora y no recién al cerrar el mes, y se crean las deudas con el personal para que Caja pueda pagar.
+    const { sinCuentas } = acumularLineas(trabajadores, () => true);
     if (sinCuentas.size > 0) {
       throw new ValidationError(
         `Faltan las cuentas del Debe y del Haber para: ${[...sinCuentas].join(', ')}. Cree el concepto con sus cuentas en Conceptos de Planilla y regenere la planilla.`,
       );
     }
 
-    const [moneda, submodulo, estadoAsiento] = await Promise.all([
-      prisma.moneda.findFirst({ where: { codigoSunat: 'PEN' } }),
-      prisma.submoduloSistema.findFirst({ where: { nombreModeloOrigen: MODELO_ORIGEN_PLANILLA, activo: true } }),
-      prisma.estadoMultiFuncion.findUnique({ where: { id: ESTADO_ASIENTO_CONTABLE.PENDIENTE } }),
-    ]);
+    const moneda = await prisma.moneda.findFirst({ where: { codigoSunat: 'PEN' } });
     if (!moneda) throw new ValidationError('No se encontró la moneda PEN (soles).');
-    if (!submodulo) {
-      throw new ValidationError(
-        `No existe el submódulo "Planillas" con modelo origen "${MODELO_ORIGEN_PLANILLA}". Créelo en Submódulos Sistema (ruta planilla, módulo Recursos Humanos) antes de aprobar.`,
-      );
-    }
-    if (!estadoAsiento) throw new ValidationError('No se encontró el estado PENDIENTE para asientos contables.');
-
-    const cuentasPlan = await prisma.planCuentasContable.findMany({
-      where: { id: { in: [...netoPorCuenta.keys()] } },
-      select: { id: true, codigoCuenta: true },
-    });
-    const codigoPorCuenta = new Map(cuentasPlan.map((c) => [Number(c.id), c.codigoCuenta]));
-    const lineas = [...netoPorCuenta.entries()]
-      .filter(([, neto]) => neto !== 0)
-      .map(([cuentaId, neto]) => ({ cuentaId, debe: neto > 0 ? neto / 100 : 0, haber: neto < 0 ? -neto / 100 : 0 }))
-      .sort((a, b) => Number(a.haber > 0) - Number(b.haber > 0) || String(codigoPorCuenta.get(a.cuentaId)).localeCompare(String(codigoPorCuenta.get(b.cuentaId))));
-    if (lineas.length === 0) throw new ValidationError('La planilla no tiene montos para contabilizar.');
-    const totalDebe = lineas.reduce((suma, l) => suma + Math.round(l.debe * 100), 0) / 100;
-    const totalHaber = lineas.reduce((suma, l) => suma + Math.round(l.haber * 100), 0) / 100;
-
-    const glosa = `PLANILLA ${planilla.descripcion}`.toUpperCase().slice(0, 250);
     const fechaVencimiento = planilla.fechaPago ? new Date(planilla.fechaPago) : fechaContable;
 
     await prisma.$transaction(
@@ -474,56 +519,7 @@ const aprobarGerencia = async (id, usuarioId) => {
           }
         }
 
-        // 2. Asiento contable de la planilla
-        const ultimo = await tx.asientoContable.findFirst({
-          where: { empresaId: planilla.empresaId, periodoContableId: periodo.id },
-          orderBy: { correlativo: 'desc' },
-        });
-        const correlativo = ultimo ? Number(ultimo.correlativo) + 1 : 1;
-        const asiento = await tx.asientoContable.create({
-          data: {
-            empresaId: planilla.empresaId,
-            periodoContableId: periodo.id,
-            numeroAsiento: `ASI-${fechaContable.getUTCFullYear()}-${String(correlativo).padStart(6, '0')}`,
-            correlativo,
-            fechaAsiento: fechaContable,
-            glosa,
-            tipoLibro: 'FISCAL',
-            tipoLibroId: TIPO_LIBRO.PLANILLAS,
-            esGerencial: false,
-            esSaldoInicial: false,
-            origenAsiento: 'AUTOMATICO',
-            submoduloOrigenId: submodulo.id,
-            procesoOrigenId: planilla.id,
-            estadoId: estadoAsiento.id,
-            totalDebe,
-            totalHaber,
-            diferencia: 0,
-            estaCuadrado: totalDebe === totalHaber,
-            monedaId: moneda.id,
-            tipoCambio: 1,
-            creadoPor: usuarioId,
-            detalles: {
-              create: lineas.map((l, indice) => ({
-                numeroLinea: indice + 1,
-                planCuentaId: l.cuentaId,
-                glosa,
-                debe: l.debe,
-                haber: l.haber,
-                monedaId: moneda.id,
-                tipoCambio: 1,
-                debeMonedaExtranjera: null,
-                haberMonedaExtranjera: null,
-                submoduloOrigenLineaId: submodulo.id,
-                procesoOrigenLineaId: planilla.id,
-                creadoPor: usuarioId,
-              })),
-            },
-          },
-        });
-        for (const deudaId of deudasCreadas) {
-          await tx.deudaConPersonal.update({ where: { id: deudaId }, data: { asientosContables: { connect: { id: asiento.id } } } });
-        }
+        // 2. Sin asiento: se contabiliza en el cierre mensual (un solo asiento consolidado)
 
         // 3. La planilla queda aprobada por gerencia
         await tx.planilla.update({
@@ -921,6 +917,6 @@ const boletaMensual = async ({ empresaId, personalId, anio, mes }) => {
 };
 
 export default {
-  boletaMensual, listar, obtenerPorId, generar, regenerar, corregirConcepto, aprobarJefePersonal, reabrir, aprobarGerencia,
+  boletaMensual, listar, obtenerPorId, generar, generarLiquidacion, regenerar, corregirConcepto, aprobarJefePersonal, reabrir, aprobarGerencia,
   revertirAprobacionGerencia, obtenerDatosAfpnet, obtenerDatosPlame, eliminar,
 };

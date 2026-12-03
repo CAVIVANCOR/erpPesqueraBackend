@@ -1,5 +1,6 @@
 import cierrePlanillaService from '../../services/RecursosHumanos/cierrePlanilla.service.js';
 import cronogramaVencimientoService from '../../services/RecursosHumanos/cronogramaVencimiento.service.js';
+import provisionBeneficioService from '../../services/RecursosHumanos/provisionBeneficio.service.js';
 import toJSONBigInt from '../../utils/toJSONBigInt.js';
 import { ValidationError } from '../../utils/errors.js';
 
@@ -53,6 +54,25 @@ export async function revertir(req, res, next) {
 export async function listar(req, res, next) {
   try {
     res.json(toJSONBigInt(await cierrePlanillaService.listar({ empresaId: Number(req.query.empresaId) })));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** Carga la provisión acumulada de años anteriores como saldo inicial. Body: empresaId, anio, saldos[{ personalId, tipoBeneficio, monto }] */
+export async function cargarSaldosIniciales(req, res, next) {
+  try {
+    const { empresaId, anio, saldos } = req.body;
+    res.json(toJSONBigInt(await provisionBeneficioService.cargarSaldosIniciales({ empresaId: Number(empresaId), anio: Number(anio), saldos }, personalDelUsuario(req))));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** Provisiones acumuladas y saldos iniciales de una empresa. Query: empresaId, anio */
+export async function listarProvisiones(req, res, next) {
+  try {
+    res.json(toJSONBigInt(await provisionBeneficioService.listar({ empresaId: Number(req.query.empresaId), anio: Number(req.query.anio) })));
   } catch (err) {
     next(err);
   }

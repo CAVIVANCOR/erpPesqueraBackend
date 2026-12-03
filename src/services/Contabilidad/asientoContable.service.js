@@ -1,4 +1,5 @@
 import prisma from "../../config/prismaClient.js";
+import { validarPagoPlanillaConCierre } from "../RecursosHumanos/planilla/pagoPlanillaSinCierre.js";
 import {
   NotFoundError,
   DatabaseError,
@@ -826,6 +827,9 @@ const aprobarAsiento = async (id, aprobadoPorId) => {
         "El asiento no está cuadrado (debe = haber). No se puede aprobar.",
       );
     }
+
+    // Un pago de planilla solo entra a la contabilidad cuando su mes ya está cerrado y consolidado
+    await validarPagoPlanillaConCierre(prisma, asiento);
 
     // Validar que el período esté abierto
     const estadoPeriodoAbierto = await prisma.estadoMultiFuncion.findFirst({
