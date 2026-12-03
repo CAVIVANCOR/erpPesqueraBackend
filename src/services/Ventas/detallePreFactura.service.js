@@ -1,5 +1,6 @@
 import prisma from '../../config/prismaClient.js';
 import { NotFoundError, DatabaseError, ValidationError } from '../../utils/errors.js';
+import { detraccionDeProducto, resolverDetraccionLinea } from '../../utils/detraccionLinea.js';
 
 /**
  * Servicio CRUD para DetallePreFactura
@@ -155,6 +156,11 @@ const crear = async (data) => {
       datosFinales.tipoAfectacionIGVId = producto.tipoAfectacionIGVId;
     }
 
+    // Detracción de la LÍNEA (igual que en Compras): si el usuario no envía nada, la línea copia la sugerencia del producto; si envía un tipo
+    // (o null = "sin detracción"), se valida y se completa el porcentaje con la tasa del tipo.
+    if (datosFinales.tipoDetraccionId === undefined) Object.assign(datosFinales, detraccionDeProducto(producto));
+    Object.assign(datosFinales, await resolverDetraccionLinea(prisma, datosFinales));
+
     // Si se proporcionaron datos comerciales, calcular datos de almacén
     if (tieneCantidadVenta && data.precioUnitarioVenta !== undefined && data.precioUnitarioVenta !== null) {
       const datosAlmacen = calcularDatosAlmacen(
@@ -233,6 +239,9 @@ const actualizar = async (id, data) => {
     if (!datosFinales.tipoAfectacionIGVId && !existente.tipoAfectacionIGVId && producto.tipoAfectacionIGVId) {
       datosFinales.tipoAfectacionIGVId = producto.tipoAfectacionIGVId;
     }
+
+    // Detracción de la línea: solo se toca si el usuario envió el tipo (null = "sin detracción"); se valida y se completa el porcentaje
+    if (data.tipoDetraccionId !== undefined) Object.assign(datosFinales, await resolverDetraccionLinea(prisma, datosFinales));
 
     // Si se proporcionaron datos comerciales, calcular datos de almacén
     const tieneCantidadVenta = data.cantidadVenta !== undefined && data.cantidadVenta !== null;

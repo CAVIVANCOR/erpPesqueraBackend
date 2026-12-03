@@ -7,6 +7,7 @@ import {
 import periodoContableService from "../Contabilidad/periodoContable.service.js";
 import preFacturaService from "./preFactura.service.js";
 import { TIPO_DOC_ID } from "../../utils/tiposDocumento.constants.js";
+import { detraccionDeProducto } from "../../utils/detraccionLinea.js";
 
 /**
  * ════════════════════════════════════════════════════════════════════════════
@@ -365,6 +366,8 @@ const procesarBoleta = async (boleta, parametros, usuarioId) => {
           cantidad: datosAlmacen.cantidad,
           precioUnitario: datosAlmacen.precioUnitario,
           tipoAfectacionIGVId: tipoAfectacion.id,
+          // La línea que se crea sola copia la detracción que sugiere el producto (la elección ahora vive en la línea)
+          ...detraccionDeProducto(producto),
           creadoPor: usuarioId ? Number(usuarioId) : null,
         },
       });

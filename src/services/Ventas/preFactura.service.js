@@ -1007,6 +1007,8 @@ const calcularTotalesEImpuestos = async (preFacturaId, tx = prisma, descuentoNot
                 tipoDetraccion: true,
               },
             },
+            // Detracción elegida en la línea (el producto solo la sugiere), igual que en Compras
+            tipoDetraccion: true,
           },
         },
         anticiposAplicados: { select: { total: true } }, // la detracción se calcula sobre la operación completa
@@ -1050,8 +1052,10 @@ const calcularTotalesEImpuestos = async (preFacturaId, tx = prisma, descuentoNot
     let montoDetraccion = null;
 
     if (aplicaImpuestos) {
+      // La detracción sale de lo elegido en cada LÍNEA (tipo y porcentaje de DetallePreFactura); una línea sin tipo no aplica detracción.
+      // El producto solo sugiere el tipo al crear la línea. Con varias líneas se toma el mayor porcentaje, como antes.
       const detallesConDetraccion = preFactura.detalles.filter(
-        (d) => d.producto?.tipoDetraccionId
+        (d) => d.tipoDetraccionId && d.tipoDetraccion
       );
 
       if (detallesConDetraccion.length > 0) {
@@ -1059,10 +1063,10 @@ const calcularTotalesEImpuestos = async (preFacturaId, tx = prisma, descuentoNot
         let tipoDetraccionMax = null;
 
         for (const detalle of detallesConDetraccion) {
-          const porcentaje = Number(detalle.producto.porcentajeDetraccion || 0);
+          const porcentaje = Number(detalle.porcentajeDetraccion ?? detalle.tipoDetraccion.tasa ?? 0);
           if (porcentaje > porcentajeMax) {
             porcentajeMax = porcentaje;
-            tipoDetraccionMax = detalle.producto.tipoDetraccion;
+            tipoDetraccionMax = detalle.tipoDetraccion;
           }
         }
 
@@ -2874,19 +2878,12 @@ const facturarPreFacturaNegra = async (preFacturaId) => {
       let porcentajeDetraccion = null;
       let montoDetraccion = 0;
 
-      // Verificar si algún producto está sujeto a detracción
+      // Verificar si alguna LÍNEA tiene detracción elegida (tipo y porcentaje de la línea; el producto solo la sugiere)
       for (const detalle of preFactura.detalles) {
-        if (
-          detalle.producto?.sujetoDetraccion &&
-          detalle.producto?.porcentajeDetraccion
-        ) {
+        if (detalle.tipoDetraccionId && Number(detalle.porcentajeDetraccion) > 0) {
           tieneDetraccion = true;
-          // Usar el porcentaje del primer producto sujeto a detracción
-          if (!porcentajeDetraccion) {
-            porcentajeDetraccion = Number(
-              detalle.producto.porcentajeDetraccion,
-            );
-          }
+          // Con varias líneas se toma el mayor porcentaje, igual que el cálculo de totales
+          porcentajeDetraccion = Math.max(Number(porcentajeDetraccion || 0), Number(detalle.porcentajeDetraccion));
         }
       }
 
