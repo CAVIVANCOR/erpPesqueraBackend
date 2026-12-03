@@ -4568,6 +4568,11 @@ model SuspensionLaboral {
   creadoPor               BigInt?
   actualizadoEn           DateTime  @updatedAt
   actualizadoPor          BigInt?
+  esAdelantoVacacional         Boolean    @default(false)
+  adelantoAprobadoJefePor      BigInt?
+  adelantoAprobadoJefeEn       DateTime?
+  adelantoAprobadoGerentePor   BigInt?
+  adelantoAprobadoGerenteEn    DateTime?
 
   personal                Personal              @relation(fields: [personalId], references: [id])
   tipoSuspensionLaboral   TipoSuspensionLaboral @relation(fields: [tipoSuspensionLaboralId], references: [id])
@@ -4818,13 +4823,14 @@ model ProvisionBeneficio {
   creadoPor              BigInt?
   actualizadoEn          DateTime @updatedAt
   actualizadoPor         BigInt?
+  esAplicacion           Boolean  @default(false)
 
   empresa                Empresa          @relation(fields: [empresaId], references: [id])
   personal               Personal         @relation(fields: [personalId], references: [id])
   cierrePlanilla         CierrePlanilla?  @relation(fields: [cierrePlanillaId], references: [id])
   planillaLiquidacion    Planilla?        @relation("ProvisionLiquidada", fields: [planillaLiquidacionId], references: [id])
 
-  @@unique([personalId, anio, mes, tipoBeneficio])
+  @@unique([personalId, anio, mes, tipoBeneficio, esAplicacion])
   @@index([empresaId, anio, mes])
   @@index([personalId, planillaLiquidacionId])
 }
