@@ -356,10 +356,19 @@ const validarSuspension = async (campos, idActual = null) => {
       if (Number(periodo.personalId) !== Number(campos.personalId)) {
         throw new ValidationError('El periodo vacacional elegido pertenece a otro trabajador.');
       }
-      if (campos.dias > libres) {
+      // Pedir más días de los ganados solo se permite como ADELANTO, que aprueban el jefe y gerencia antes de ejecutarse
+      if (campos.dias > libres && !campos.esAdelantoVacacional) {
         throw new ValidationError(
-          `El periodo ${periodo.numeroPeriodo} solo tiene ${Math.max(0, libres)} día(s) disponible(s) y se intentan registrar ${campos.dias}. Elija otro periodo o reduzca los días.`,
+          `El periodo ${periodo.numeroPeriodo} solo tiene ${Math.max(0, libres)} día(s) disponible(s) y se intentan registrar ${campos.dias}. Elija otro periodo, reduzca los días o márquelo como ADELANTO de vacaciones (lo aprueban el jefe y gerencia).`,
         );
+      }
+      if (campos.esAdelantoVacacional && campos.estado === 'EJECUTADA') {
+        const actual = idActual
+          ? await prisma.suspensionLaboral.findUnique({ where: { id: idActual }, select: { adelantoAprobadoJefePor: true, adelantoAprobadoGerentePor: true } })
+          : null;
+        if (!actual?.adelantoAprobadoJefePor || !actual?.adelantoAprobadoGerentePor) {
+          throw new ConflictError('Un adelanto de vacaciones no puede ejecutarse hasta que lo aprueben el jefe y gerencia. Use los botones de aprobación del adelanto.');
+        }
       }
     }
   } else if (campos.periodoVacacionalId) {
@@ -382,6 +391,7 @@ const camposSuspension = (data, existente = null) => {
     fechaInicio: aFecha(data.fechaInicio ?? existente?.fechaInicio, 'La fecha de inicio'),
     fechaFin: aFecha(data.fechaFin ?? existente?.fechaFin, 'La fecha de fin'),
     estado: String(data.estado ?? existente?.estado ?? 'PROGRAMADA').toUpperCase(),
+    esAdelantoVacacional: Boolean(data.esAdelantoVacacional ?? existente?.esAdelantoVacacional ?? false),
     motivoAnulacion: data.motivoAnulacion !== undefined ? data.motivoAnulacion || null : existente?.motivoAnulacion ?? null,
     observaciones: data.observaciones !== undefined ? data.observaciones || null : existente?.observaciones ?? null,
   };
@@ -447,13 +457,84 @@ const actualizarSuspension = async (id, data) => {
     if (cambiaFechasOTipo) await verificarSinBoleta(id);
     const campos = camposSuspension(data, existente);
     await validarSuspension(campos, id);
+    // Si cambian los días o el periodo de un adelanto ya aprobado, las aprobaciones pierden validez y deben repetirse
+    const cambiaAlcance =
+      cambiaFechasOTipo || (data.periodoVacacionalId !== undefined && Number(data.periodoVacacionalId || 0) !== Number(existente.periodoVacacionalId || 0));
+    const reiniciaAprobaciones = campos.esAdelantoVacacional && cambiaAlcance
+      ? { adelantoAprobadoJefePor: null, adelantoAprobadoJefeEn: null, adelantoAprobadoGerentePor: null, adelantoAprobadoGerenteEn: null }
+      : {};
     return await prisma.suspensionLaboral.update({
       where: { id },
-      data: { ...campos, actualizadoPor: data.actualizadoPor || null },
+      data: { ...campos, ...reiniciaAprobaciones, ...(campos.esAdelantoVacacional ? {} : { adelantoAprobadoJefePor: null, adelantoAprobadoJefeEn: null, adelantoAprobadoGerentePor: null, adelantoAprobadoGerenteEn: null }), actualizadoPor: data.actualizadoPor || null },
       include: incluirSuspension,
     });
   } catch (err) {
     manejarError(err, 'actualizar la suspensión');
+  }
+};
+
+/**
+ * Aprobación de un adelanto de vacaciones: la dan el JEFE y GERENCIA, dos personas distintas. Solo con las dos aprobaciones puede ejecutarse.
+ * rol = 'JEFE' | 'GERENTE'; usuarioId = personal que aprueba.
+ */
+const aprobarAdelanto = async (id, rol, usuarioId) => {
+  try {
+    if (!usuarioId) throw new ValidationError('No se pudo identificar al usuario que aprueba: su usuario no está asociado a un personal.');
+    const existente = await prisma.suspensionLaboral.findUnique({ where: { id } });
+    if (!existente) throw new NotFoundError('Suspensión no encontrada');
+    if (!existente.esAdelantoVacacional) throw new ValidationError('Esta vacación no está marcada como adelanto: no requiere aprobación.');
+    if (existente.estado === 'ANULADA') throw new ConflictError('La vacación está anulada: no se puede aprobar.');
+    const esJefe = String(rol).toUpperCase() === 'JEFE';
+    if (!esJefe && String(rol).toUpperCase() !== 'GERENTE') throw new ValidationError('El rol de aprobación debe ser JEFE o GERENTE.');
+    const otro = esJefe ? existente.adelantoAprobadoGerentePor : existente.adelantoAprobadoJefePor;
+    if (otro && Number(otro) === Number(usuarioId)) {
+      throw new ConflictError('El jefe y gerencia deben ser personas distintas: este adelanto ya lo aprobó el mismo usuario con el otro rol.');
+    }
+    return await prisma.suspensionLaboral.update({
+      where: { id },
+      data: esJefe
+        ? { adelantoAprobadoJefePor: usuarioId, adelantoAprobadoJefeEn: new Date(), actualizadoPor: usuarioId }
+        : { adelantoAprobadoGerentePor: usuarioId, adelantoAprobadoGerenteEn: new Date(), actualizadoPor: usuarioId },
+      include: incluirSuspension,
+    });
+  } catch (err) {
+    manejarError(err, 'aprobar el adelanto de vacaciones');
+  }
+};
+
+/**
+ * Guía para registrar una vacación: los periodos del trabajador con sus días libres, el periodo SUGERIDO (el más antiguo con saldo suficiente,
+ * para consumir primero lo más viejo) y los avisos: si los días piden un ADELANTO y si algún periodo ya venció sin gozarse (la ley obliga a pagar
+ * además la indemnización vacacional).
+ */
+const periodosDisponibles = async ({ personalId, dias, excluirSuspensionId }) => {
+  try {
+    personalId = Number(personalId);
+    dias = Number(dias || 0);
+    // Al editar una vacación, sus propios días no deben restar del saldo que se le muestra
+    const excluirId = excluirSuspensionId ? Number(excluirSuspensionId) : null;
+    if (!personalId) throw new ValidationError('Indique el trabajador para consultar sus periodos vacacionales.');
+    const periodos = await prisma.periodoVacacional.findMany({ where: { personalId, activo: true }, orderBy: { numeroPeriodo: 'asc' } });
+    const hoy = indiceDia(new Date());
+    const filas = [];
+    for (const p of periodos) {
+      const { libres } = await saldoLibrePeriodo(p.id, excluirId);
+      filas.push({
+        id: Number(p.id), numeroPeriodo: p.numeroPeriodo, fechaInicio: p.fechaInicio, fechaFin: p.fechaFin, fechaLimiteGoce: p.fechaLimiteGoce,
+        libres: Math.max(0, libres),
+        vencido: libres > 0 && Boolean(p.fechaLimiteGoce) && indiceDia(p.fechaLimiteGoce) < hoy,
+      });
+    }
+    const totalLibres = filas.reduce((s, f) => s + f.libres, 0);
+    // FIFO: primero el periodo más antiguo que cubra todos los días; si ninguno alcanza, el más antiguo con algo de saldo; si no hay saldo, el último (adelanto)
+    const sugerido = (dias > 0 && filas.find((f) => f.libres >= dias)) || filas.find((f) => f.libres > 0) || filas[filas.length - 1] || null;
+    return {
+      periodos: filas, sugeridoId: sugerido?.id ?? null, totalLibres,
+      requiereAdelanto: dias > 0 && sugerido ? dias > sugerido.libres : false,
+      periodosVencidos: filas.filter((f) => f.vencido).map((f) => f.numeroPeriodo),
+    };
+  } catch (err) {
+    manejarError(err, 'consultar los periodos disponibles');
   }
 };
 
@@ -826,6 +907,8 @@ export default {
   crearSuspension,
   actualizarSuspension,
   cambiarEstadoSuspension,
+  aprobarAdelanto,
+  periodosDisponibles,
   eliminarPeriodo,
   eliminarSuspension,
   calcularSaldos,

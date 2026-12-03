@@ -15,6 +15,8 @@ router.put('/periodos/:id', vacaciones.actualizarPeriodo);
 router.delete('/periodos/:id', vacaciones.eliminarPeriodo);
 
 // Suspensiones: vacaciones, faltas, descansos...
+router.get('/periodos-disponibles', vacaciones.periodosDisponibles);
+router.post('/suspensiones/:id/aprobar-adelanto', vacaciones.aprobarAdelanto);
 router.get('/suspensiones', vacaciones.listarSuspensiones);
 router.get('/suspensiones/:id', vacaciones.obtenerSuspension);
 router.post('/suspensiones', vacaciones.crearSuspension);

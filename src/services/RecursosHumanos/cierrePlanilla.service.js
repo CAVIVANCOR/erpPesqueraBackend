@@ -11,7 +11,7 @@ import {
 import periodoContableService from '../Contabilidad/periodoContable.service.js';
 import cronogramaVencimientoService from './cronogramaVencimiento.service.js';
 import { acumularLineas, incluirTrabajadoresParaContabilidad } from './planilla/planillaConceptosMensuales.js';
-import { calcularProvisionesDelMes, armarAsientosDeProvision, cuentasDeBeneficio, ASIENTO_DE_BENEFICIO } from './provisionBeneficio.service.js';
+import { calcularProvisionesDelMes, armarAsientosDeProvision, cuentasDeBeneficio, saldosDeBeneficio, ASIENTO_DE_BENEFICIO } from './provisionBeneficio.service.js';
 
 // Conceptos de la planilla de liquidación y el beneficio que cada uno paga (lo ya provisionado se netea contra su cuenta por pagar)
 const BENEFICIO_DE_CONCEPTO_TRUNCO = { VACACIONES_TRUNCAS: 'VACACIONES', GRATIFICACION_TRUNCA: 'GRATIFICACION', BONIF_TRUNCA: 'BONIFICACION', CTS_TRUNCA: 'CTS' };
@@ -109,10 +109,10 @@ const cargarMes = async ({ empresaId, anio, mes }) => {
   if (liquidados.size > 0) {
     const acumuladas = await prisma.provisionBeneficio.findMany({
       where: { personalId: { in: [...liquidados] }, planillaLiquidacionId: null },
-      select: { personalId: true, tipoBeneficio: true, monto: true },
+      select: { personalId: true, tipoBeneficio: true, monto: true, esAplicacion: true },
     });
     const provisionado = new Map();
-    for (const f of acumuladas) provisionado.set(`${f.personalId}|${f.tipoBeneficio}`, (provisionado.get(`${f.personalId}|${f.tipoBeneficio}`) || 0) + Number(f.monto));
+    for (const f of acumuladas) provisionado.set(`${f.personalId}|${f.tipoBeneficio}`, (provisionado.get(`${f.personalId}|${f.tipoBeneficio}`) || 0) + (f.esAplicacion ? -1 : 1) * Number(f.monto));
     const cacheCuentas = new Map();
     for (const boleta of trabajadores.filter((t) => esLiquidacion.has(Number(t.planillaId)))) {
       const categoria = boleta.esPescador ? 'pescador' : boleta.esObrero ? 'obrero' : 'empleado';
@@ -120,9 +120,20 @@ const cargarMes = async ({ empresaId, anio, mes }) => {
         const tipoBeneficio = BENEFICIO_DE_CONCEPTO_TRUNCO[String(fila.conceptoPlanilla?.codigo || '').toUpperCase()];
         if (!tipoBeneficio) continue;
         const clave = `${boleta.personalId}|${tipoBeneficio}`;
-        const aplicado = Math.min(Number(fila.monto), provisionado.get(clave) || 0);
-        provisionado.set(clave, (provisionado.get(clave) || 0) - aplicado);
+        const saldoBeneficio = provisionado.get(clave) || 0;
         const cuentas = await cuentasDeBeneficio(prisma, tipoBeneficio, categoria, cacheCuentas);
+        // Saldo NEGATIVO de vacaciones = adelanto que el trabajador no llegó a ganar: la liquidación paga menos (se descuenta) y el activo 141211
+        // se cancela contra el gasto de vacaciones, que recién ahora se devenga.
+        if (tipoBeneficio === 'VACACIONES' && saldoBeneficio < 0 && cuentas) {
+          const adelanto = await cuentasDeBeneficio(prisma, 'ADELANTO_VACACIONES', categoria, cacheCuentas);
+          if (adelanto) {
+            const centimosAdelanto = Math.round(-saldoBeneficio * 100);
+            acumulado.netoPorCuenta.set(cuentas.gastoId, (acumulado.netoPorCuenta.get(cuentas.gastoId) || 0) + centimosAdelanto);
+            acumulado.netoPorCuenta.set(adelanto.gastoId, (acumulado.netoPorCuenta.get(adelanto.gastoId) || 0) - centimosAdelanto);
+          }
+        }
+        const aplicado = Math.max(0, Math.min(Number(fila.monto), saldoBeneficio));
+        provisionado.set(clave, saldoBeneficio - aplicado);
         if (!cuentas || aplicado <= 0) continue;
         const centimos = Math.round(aplicado * 100);
         acumulado.netoPorCuenta.set(cuentas.gastoId, (acumulado.netoPorCuenta.get(cuentas.gastoId) || 0) - centimos);
@@ -136,8 +147,63 @@ const cargarMes = async ({ empresaId, anio, mes }) => {
   const filasProvision = await calcularProvisionesDelMes(trabajadores.filter((t) => !esLiquidacion.has(Number(t.planillaId))), {
     regimenLaboralId: empresa?.regimenLaboralId, fechaFinMes: new Date(hasta.getTime() - 86400000), excluirPersonalIds: liquidados,
   });
-  const provisiones = { filas: filasProvision, ...(await armarAsientosDeProvision(prisma, filasProvision, `${nombreMes(mes)}/${anio}`)) };
-  return { planillas, aprobadas, trabajadores, provisiones, aplicacionesLiquidacion, planillasConAsientoPropio: new Set(conAsientoPropio.map((a) => Number(a.procesoOrigenId))), ...acumulado };
+  // VACACIONES GOZADAS: la remuneración vacacional pagada en las planillas del mes no es un gasto nuevo, porque ya se provisionó mes a mes.
+  // Se netea contra el saldo de la provisión del trabajador (cuenta corriente: provisiones menos vacaciones pagadas); lo que exceda es un
+  // ADELANTO (activo 141211, configurado en el concepto ADELANTO_VACACIONES) que se compensa con la provisión que el trabajador gane después.
+  const categoriaDe = (t) => (t.esPescador ? 'pescador' : t.esObrero ? 'obrero' : 'empleado');
+  const vacacionesGozadas = new Map();
+  for (const t of trabajadores) {
+    if (esLiquidacion.has(Number(t.planillaId)) || liquidados.has(Number(t.personalId))) continue;
+    if (t.personal?.tipoContrato?.liquidaBeneficiosEnCadaPago || t.contratoPersonal?.liquidaBeneficiosEnBoleta) continue;
+    for (const c of t.conceptos) {
+      if (String(c.conceptoPlanilla?.codigo || '').toUpperCase() !== 'VACACIONES') continue;
+      const actual = vacacionesGozadas.get(Number(t.personalId)) || { monto: 0, categoria: categoriaDe(t) };
+      actual.monto += Number(c.monto);
+      vacacionesGozadas.set(Number(t.personalId), actual);
+    }
+  }
+  const provisionVacaciones = new Map(filasProvision.filter((f) => f.tipoBeneficio === 'VACACIONES').map((f) => [Number(f.personalId), f]));
+  const idsVacaciones = [...new Set([...vacacionesGozadas.keys(), ...provisionVacaciones.keys()])];
+  const saldosVacaciones = idsVacaciones.length ? await saldosDeBeneficio(prisma, idsVacaciones, 'VACACIONES') : new Map();
+  const lineasExtra = [];
+  const aplicacionesVacaciones = [];
+  const faltantesVacaciones = new Set();
+  const cacheVacaciones = new Map();
+  const ajustar = (cuentaId, centimos) => acumulado.netoPorCuenta.set(cuentaId, (acumulado.netoPorCuenta.get(cuentaId) || 0) + centimos);
+  for (const personalId of idsVacaciones) {
+    const gozada = vacacionesGozadas.get(personalId);
+    const categoria = gozada?.categoria || provisionVacaciones.get(personalId)?.categoria;
+    const previo = saldosVacaciones.get(personalId) || 0;
+    const provisionDelMes = provisionVacaciones.get(personalId)?.monto || 0;
+    const pagado = Math.round((gozada?.monto || 0) * 100) / 100;
+    const compensacion = previo < 0 ? Math.min(provisionDelMes, -previo) : 0;
+    if (pagado <= 0 && compensacion <= 0) continue;
+    const vacaciones = await cuentasDeBeneficio(prisma, 'VACACIONES', categoria, cacheVacaciones);
+    const adelanto = await cuentasDeBeneficio(prisma, 'ADELANTO_VACACIONES', categoria, cacheVacaciones);
+    const aplicado = Math.round(Math.max(0, Math.min(pagado, previo + provisionDelMes)) * 100) / 100;
+    const exceso = Math.round((pagado - aplicado) * 100) / 100;
+    if (!vacaciones || ((exceso > 0 || compensacion > 0) && !adelanto)) {
+      faltantesVacaciones.add(`${!vacaciones ? 'Vacaciones' : 'Adelanto de vacaciones (concepto ADELANTO_VACACIONES)'} (${categoria})`);
+      continue;
+    }
+    if (compensacion > 0) {
+      // Provisión del mes que repone el adelanto anterior: Debe provisión por pagar / Haber adelanto (activo), dentro del asiento de vacaciones
+      lineasExtra.push({ clave: 'VACACIONES', cuentaId: vacaciones.pasivoId, centimos: Math.round(compensacion * 100) });
+      lineasExtra.push({ clave: 'VACACIONES', cuentaId: adelanto.gastoId, centimos: -Math.round(compensacion * 100) });
+    }
+    if (aplicado > 0) {
+      ajustar(vacaciones.gastoId, -Math.round(aplicado * 100));
+      ajustar(vacaciones.pasivoId, Math.round(aplicado * 100));
+    }
+    if (exceso > 0) {
+      ajustar(vacaciones.gastoId, -Math.round(exceso * 100));
+      ajustar(adelanto.gastoId, Math.round(exceso * 100));
+    }
+    if (pagado > 0) aplicacionesVacaciones.push({ personalId, monto: pagado });
+  }
+  const armado = await armarAsientosDeProvision(prisma, filasProvision, `${nombreMes(mes)}/${anio}`, lineasExtra);
+  const provisiones = { filas: filasProvision, asientos: armado.asientos, faltantes: [...armado.faltantes, ...faltantesVacaciones] };
+  return { planillas, aprobadas, trabajadores, provisiones, aplicacionesLiquidacion, aplicacionesVacaciones, planillasConAsientoPropio: new Set(conAsientoPropio.map((a) => Number(a.procesoOrigenId))), ...acumulado };
 };
 
 /** Tipos de deuda tributaria activos por cuenta contable que acreditan (un tipo por cuenta). */
@@ -223,6 +289,7 @@ const armarResumen = async (datos, { anio, mes, empresa }) => {
     // Asientos independientes de provisión (gratificaciones, CTS y vacaciones) con su detalle por trabajador
     provisiones: { asientos: provisiones?.asientos || [], detalle: provisiones?.filas || [] },
     aplicacionesLiquidacion: datos.aplicacionesLiquidacion || [],
+    aplicacionesVacaciones: datos.aplicacionesVacaciones || [],
     bloqueos, puedeContabilizar: bloqueos.length === 0,
   };
 };
@@ -382,7 +449,18 @@ const contabilizar = async ({ empresaId, anio, mes }, usuarioId) => {
             esSaldoInicial: false, cierrePlanillaId: nuevo.id, asientoContableId: asientoDeProvision.get(ASIENTO_DE_BENEFICIO[f.tipoBeneficio]) ?? null,
           };
           await tx.provisionBeneficio.upsert({
-            where: { personalId_anio_mes_tipoBeneficio: { personalId: f.personalId, anio, mes, tipoBeneficio: f.tipoBeneficio } },
+            where: { personalId_anio_mes_tipoBeneficio_esAplicacion: { personalId: f.personalId, anio, mes, tipoBeneficio: f.tipoBeneficio, esAplicacion: false } },
+            create: { ...datos, creadoPor: usuarioId, actualizadoPor: usuarioId },
+            update: { ...datos, actualizadoPor: usuarioId },
+          });
+        }
+
+        // Vacaciones gozadas pagadas en el mes: consumen la provisión del trabajador (el saldo puede quedar negativo = adelanto)
+        for (const a of resumen.aplicacionesVacaciones) {
+          const clave = { personalId: a.personalId, anio, mes, tipoBeneficio: 'VACACIONES', esAplicacion: true };
+          const datos = { empresaId, ...clave, base: 0, monto: a.monto, esSaldoInicial: false, cierrePlanillaId: nuevo.id, asientoContableId: asientoDeProvision.get('VACACIONES') ?? null };
+          await tx.provisionBeneficio.upsert({
+            where: { personalId_anio_mes_tipoBeneficio_esAplicacion: clave },
             create: { ...datos, creadoPor: usuarioId, actualizadoPor: usuarioId },
             update: { ...datos, actualizadoPor: usuarioId },
           });

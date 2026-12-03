@@ -34,6 +34,8 @@ export const crearSuspension = accion((req) => vacacionesService.crearSuspension
 export const actualizarSuspension = accion((req) => vacacionesService.actualizarSuspension(id(req), req.body));
 export const ejecutarSuspension = accion((req) => vacacionesService.cambiarEstadoSuspension(id(req), 'EJECUTADA', req.body));
 export const anularSuspension = accion((req) => vacacionesService.cambiarEstadoSuspension(id(req), 'ANULADA', req.body));
+export const aprobarAdelanto = accion((req) => vacacionesService.aprobarAdelanto(id(req), req.body.rol, Number(req.body.actualizadoPor) || null));
+export const periodosDisponibles = accion((req) => vacacionesService.periodosDisponibles(req.query));
 export const eliminarSuspension = accion(async (req) => {
   await vacacionesService.eliminarSuspension(id(req));
   return { eliminado: true, id: id(req) };

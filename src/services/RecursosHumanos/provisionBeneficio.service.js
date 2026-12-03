@@ -19,7 +19,22 @@ import parametroLegalService from './parametroLegal.service.js';
 export const TIPOS_BENEFICIO = ['GRATIFICACION', 'BONIFICACION', 'CTS', 'VACACIONES'];
 
 // Concepto de planilla cuyas cuentas contables (gasto y pasivo por categoría del trabajador) usa cada beneficio
-const CONCEPTO_DE_CUENTAS = { GRATIFICACION: 'GRATIFICACION', BONIFICACION: 'BONIFICACION_EXTRAORDINARIA', CTS: 'CTS_CANCELATORIA', VACACIONES: 'VACACIONES' };
+// ADELANTO_VACACIONES: activo (141211) donde se registra la vacación pagada por encima de lo provisionado hasta que el trabajador la gane
+const CONCEPTO_DE_CUENTAS = { GRATIFICACION: 'GRATIFICACION', BONIFICACION: 'BONIFICACION_EXTRAORDINARIA', CTS: 'CTS_CANCELATORIA', VACACIONES: 'VACACIONES', ADELANTO_VACACIONES: 'ADELANTO_VACACIONES' };
+
+/**
+ * Saldo de la cuenta corriente de un beneficio por trabajador: provisiones (y saldo inicial) menos lo aplicado (vacaciones gozadas pagadas),
+ * sin contar lo que una liquidación ya cobró. Puede ser NEGATIVO: es el adelanto que el trabajador aún no ha ganado.
+ */
+export const saldosDeBeneficio = async (db, personalIds, tipoBeneficio) => {
+  const filas = await db.provisionBeneficio.findMany({
+    where: { personalId: { in: personalIds }, tipoBeneficio, planillaLiquidacionId: null },
+    select: { personalId: true, monto: true, esAplicacion: true },
+  });
+  const saldos = new Map();
+  for (const f of filas) saldos.set(Number(f.personalId), (saldos.get(Number(f.personalId)) || 0) + (f.esAplicacion ? -1 : 1) * Number(f.monto));
+  return saldos;
+};
 // Asiento independiente en el que se contabiliza cada beneficio (la bonificación va con las gratificaciones)
 export const ASIENTO_DE_BENEFICIO = { GRATIFICACION: 'GRATIFICACIONES', BONIFICACION: 'GRATIFICACIONES', CTS: 'CTS', VACACIONES: 'VACACIONES' };
 export const ETIQUETA_BENEFICIO = { GRATIFICACION: 'Gratificación', BONIFICACION: 'Bonificación extraordinaria', CTS: 'CTS', VACACIONES: 'Vacaciones' };
@@ -84,10 +99,16 @@ export const calcularProvisionesDelMes = async (boletas, { regimenLaboralId, fec
  * Arma los asientos independientes de provisión: { clave, glosa, lineas[{cuentaId, debe, haber}], totalDebe, totalHaber } y los avisos de cuentas
  * faltantes. Se trabaja en céntimos para que cada asiento cuadre exactamente.
  */
-export const armarAsientosDeProvision = async (db, filas, etiquetaMes) => {
+export const armarAsientosDeProvision = async (db, filas, etiquetaMes, lineasExtra = []) => {
   const cache = new Map();
   const asientos = new Map();
   const faltantes = new Set();
+  // Líneas adicionales de un asiento (p. ej. compensar el adelanto de vacaciones con la provisión que el trabajador gana): { clave, cuentaId, centimos }
+  for (const e of lineasExtra) {
+    const asiento = asientos.get(e.clave) || { clave: e.clave, neto: new Map() };
+    asiento.neto.set(e.cuentaId, (asiento.neto.get(e.cuentaId) || 0) + e.centimos);
+    asientos.set(e.clave, asiento);
+  }
   for (const f of filas) {
     const cuentas = await cuentasDeBeneficio(db, f.tipoBeneficio, f.categoria, cache);
     if (!cuentas) {
@@ -127,9 +148,9 @@ export const cargarSaldosIniciales = async ({ empresaId, anio, saldos }, usuario
     if (!Number.isFinite(monto) || monto < 0) throw new ValidationError(`${fila}: el monto debe ser cero o mayor.`);
     const personal = await prisma.personal.findFirst({ where: { id: Number(s.personalId), empresaId: Number(empresaId) }, select: { id: true } });
     if (!personal) throw new ValidationError(`${fila}: el trabajador ${s.personalId} no pertenece a la empresa.`);
-    const clave = { personalId: personal.id, anio: Number(anio), mes: 0, tipoBeneficio: s.tipoBeneficio };
+    const clave = { personalId: personal.id, anio: Number(anio), mes: 0, tipoBeneficio: s.tipoBeneficio, esAplicacion: false };
     await prisma.provisionBeneficio.upsert({
-      where: { personalId_anio_mes_tipoBeneficio: clave },
+      where: { personalId_anio_mes_tipoBeneficio_esAplicacion: clave },
       create: { ...clave, empresaId: Number(empresaId), base: 0, monto, esSaldoInicial: true, creadoPor: usuarioId, actualizadoPor: usuarioId },
       update: { monto, actualizadoPor: usuarioId },
     });
@@ -218,7 +239,8 @@ export const listar = async ({ empresaId, anio }) => {
   const porPersona = new Map();
   for (const f of filas) {
     const actual = porPersona.get(Number(f.personalId)) || { personalId: Number(f.personalId), trabajador: `${f.personal.apellidos} ${f.personal.nombres}`.trim(), GRATIFICACION: 0, BONIFICACION: 0, CTS: 0, VACACIONES: 0 };
-    actual[f.tipoBeneficio] = redondear(actual[f.tipoBeneficio] + Number(f.monto));
+    // Lo aplicado (vacaciones gozadas pagadas) resta; un saldo negativo es adelanto aún no ganado
+    actual[f.tipoBeneficio] = redondear(actual[f.tipoBeneficio] + (f.esAplicacion ? -1 : 1) * Number(f.monto));
     porPersona.set(Number(f.personalId), actual);
   }
   return [...porPersona.values()];

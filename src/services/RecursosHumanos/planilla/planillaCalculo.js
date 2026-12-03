@@ -225,11 +225,12 @@ export async function calcularPlanilla(tx, planilla) {
   if (esLiquidacion) {
     const filas = await tx.provisionBeneficio.findMany({
       where: { personalId: { in: [...new Set(contratos.map((c) => Number(c.personalId)))] }, planillaLiquidacionId: null },
-      select: { personalId: true, tipoBeneficio: true, monto: true },
+      select: { personalId: true, tipoBeneficio: true, monto: true, esAplicacion: true },
     });
     for (const f of filas) {
       const acumulado = provisionAcumulada.get(Number(f.personalId)) || {};
-      acumulado[f.tipoBeneficio] = (acumulado[f.tipoBeneficio] || 0) + Number(f.monto);
+      // Lo aplicado (vacaciones ya gozadas y pagadas) no se vuelve a liquidar; un saldo negativo (adelanto) se descuenta
+      acumulado[f.tipoBeneficio] = (acumulado[f.tipoBeneficio] || 0) + (f.esAplicacion ? -1 : 1) * Number(f.monto);
       provisionAcumulada.set(Number(f.personalId), acumulado);
     }
   }
