@@ -20,6 +20,7 @@ router.delete('/:id', checkPermission(RUTA, 'editar'), controller.revertir);
 
 // Provisiones de beneficios por trabajador y sus saldos iniciales (provisión acumulada de años anteriores)
 router.get('/provisiones', checkPermission(RUTA, 'ver'), controller.listarProvisiones);
+router.post('/provisiones/saldos-iniciales/desde-deudas', checkPermission(RUTA, 'editar'), controller.cargarSaldosInicialesDesdeDeudas);
 router.post('/provisiones/saldos-iniciales', checkPermission(RUTA, 'editar'), controller.cargarSaldosIniciales);
 
 // Los vencimientos tributarios son datos de la empresa y se cargan en su ficha: usan el permiso del módulo Empresas

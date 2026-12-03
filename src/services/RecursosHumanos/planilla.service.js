@@ -9,6 +9,7 @@ import {
   MODELO_ORIGEN_PLANILLA,
 } from '../../utils/planilla.constants.js';
 import periodoContableService from '../Contabilidad/periodoContable.service.js';
+import provisionBeneficioService from './provisionBeneficio.service.js';
 import { calcularPlanilla } from './planilla/planillaCalculo.js';
 import {
   acumularLineas,
@@ -521,6 +522,14 @@ const aprobarGerencia = async (id, usuarioId) => {
 
         // 2. Sin asiento: se contabiliza en el cierre mensual (un solo asiento consolidado)
 
+        // Liquidación: la liquidación ya incluye lo provisionado, así que las deudas iniciales de CTS y vacaciones del trabajador se canjean
+        // por la nueva deuda; si no, Caja vería (y podría pagar) dos veces el mismo beneficio.
+        if (planilla.tipoPlanilla === 'LIQUIDACION') {
+          for (const trabajador of trabajadores) {
+            await provisionBeneficioService.canjearDeudasInicialesPorLiquidacion(tx, { personalId: trabajador.personalId, planillaId: planilla.id }, usuarioId);
+          }
+        }
+
         // 3. La planilla queda aprobada por gerencia
         await tx.planilla.update({
           where: { id },
@@ -604,6 +613,8 @@ const revertirAprobacionGerencia = async (id, usuarioId = null) => {
         await tx.detalleAsientoContable.deleteMany({ where: { asientoContableId: { in: asientoIds } } });
         await tx.asientoContable.deleteMany({ where: { id: { in: asientoIds } } });
         await tx.deudaConPersonal.deleteMany({ where: { id: { in: deudaIds } } });
+        // Una liquidación había canjeado las deudas iniciales de CTS y vacaciones del trabajador: vuelven a su saldo
+        if (planilla.tipoPlanilla === 'LIQUIDACION') await provisionBeneficioService.restaurarDeudasInicialesDeLiquidacion(tx, id, usuarioId);
         await tx.planilla.update({
           where: { id },
           data: {

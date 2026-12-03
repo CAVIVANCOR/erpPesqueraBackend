@@ -69,6 +69,16 @@ export async function cargarSaldosIniciales(req, res, next) {
   }
 }
 
+/** Carga como saldo inicial de provisión lo registrado como deuda inicial de CTS y vacaciones. Body: empresaId, anio */
+export async function cargarSaldosInicialesDesdeDeudas(req, res, next) {
+  try {
+    const { empresaId, anio } = req.body;
+    res.json(toJSONBigInt(await provisionBeneficioService.cargarSaldosInicialesDesdeDeudas({ empresaId: Number(empresaId), anio: Number(anio) }, personalDelUsuario(req))));
+  } catch (err) {
+    next(err);
+  }
+}
+
 /** Provisiones acumuladas y saldos iniciales de una empresa. Query: empresaId, anio */
 export async function listarProvisiones(req, res, next) {
   try {

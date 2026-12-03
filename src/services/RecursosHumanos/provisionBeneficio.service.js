@@ -138,6 +138,82 @@ export const cargarSaldosIniciales = async ({ empresaId, anio, saldos }, usuario
   return { cargados };
 };
 
+const ESTADO_DEUDA_PERSONAL = { PENDIENTE: 114, PARCIAL: 115, ANULADO: 118, CANJEADO: 119 };
+const MARCA_CANJE = (planillaId) => `[CANJEADA POR LIQUIDACION planilla ${planillaId}]`;
+
+// Beneficio al que corresponde un tipo de deuda con personal, por su nombre (CTS EMPLEADOS, CTS POR PAGAR, VACACIONES, VACACIONES POR PAGAR...)
+const beneficioDeTipoDeuda = (nombre) => {
+  const n = String(nombre || '').toUpperCase();
+  return n.includes('CTS') ? 'CTS' : n.includes('VACACIONES') ? 'VACACIONES' : null;
+};
+
+const deudasInicialesDeBeneficios = async (db, filtro) => {
+  const deudas = await db.deudaConPersonal.findMany({
+    where: { esSaldoInicial: true, ...filtro },
+    include: { tipoDeuda: { select: { nombre: true } } },
+  });
+  return deudas.map((d) => ({ ...d, tipoBeneficio: beneficioDeTipoDeuda(d.tipoDeuda?.nombre) })).filter((d) => d.tipoBeneficio);
+};
+
+/**
+ * Carga como saldo inicial de provisión (mes 0) lo que ya está registrado como deuda inicial de CTS y vacaciones de cada trabajador.
+ * Los tipos "CTS EMPLEADOS" y "CTS POR PAGAR" (y los de vacaciones) son el mismo beneficio: se suman por trabajador. Se puede repetir.
+ */
+export const cargarSaldosInicialesDesdeDeudas = async ({ empresaId, anio }, usuarioId) => {
+  if (!empresaId || !anio) throw new ValidationError('Indique la empresa y el año de los saldos iniciales.');
+  const deudas = (await deudasInicialesDeBeneficios(prisma, {
+    empresaId, saldoPendiente: { gt: 0 }, estadoId: { notIn: [ESTADO_DEUDA_PERSONAL.ANULADO, ESTADO_DEUDA_PERSONAL.CANJEADO] },
+  }));
+  const sumas = new Map();
+  for (const d of deudas) {
+    const clave = `${d.personalId}|${d.tipoBeneficio}`;
+    sumas.set(clave, (sumas.get(clave) || 0) + Number(d.saldoPendiente));
+  }
+  const saldos = [...sumas.entries()].map(([clave, monto]) => {
+    const [personalId, tipoBeneficio] = clave.split('|');
+    return { personalId: Number(personalId), tipoBeneficio, monto: redondear(monto) };
+  });
+  if (saldos.length === 0) throw new ValidationError('No hay deudas iniciales de CTS ni de vacaciones con saldo pendiente para cargar.');
+  return { ...(await cargarSaldosIniciales({ empresaId, anio, saldos }, usuarioId)), trabajadores: new Set(saldos.map((s) => s.personalId)).size };
+};
+
+/**
+ * Al aprobar una liquidación: las deudas iniciales de CTS y vacaciones del trabajador pasan a CANJEADAS (su saldo queda en la liquidación),
+ * para que Caja vea una sola deuda por beneficio y no pague dos veces. Cada una queda marcada con la planilla para poder restaurarla.
+ */
+export const canjearDeudasInicialesPorLiquidacion = async (tx, { personalId, planillaId }, usuarioId) => {
+  const deudas = await deudasInicialesDeBeneficios(tx, {
+    personalId, saldoPendiente: { gt: 0 }, estadoId: { notIn: [ESTADO_DEUDA_PERSONAL.ANULADO, ESTADO_DEUDA_PERSONAL.CANJEADO] },
+  });
+  for (const d of deudas) {
+    await tx.deudaConPersonal.update({
+      where: { id: d.id },
+      data: {
+        saldoPendiente: 0, estadoId: ESTADO_DEUDA_PERSONAL.CANJEADO, actualizadoPor: usuarioId,
+        observaciones: `${d.observaciones ? `${d.observaciones} ` : ''}${MARCA_CANJE(planillaId)}`,
+      },
+    });
+  }
+  return deudas.length;
+};
+
+/** Reversión de la aprobación de la liquidación: las deudas iniciales canjeadas por ella recuperan su saldo y su estado */
+export const restaurarDeudasInicialesDeLiquidacion = async (tx, planillaId, usuarioId) => {
+  const marca = MARCA_CANJE(planillaId);
+  const deudas = await tx.deudaConPersonal.findMany({ where: { esSaldoInicial: true, estadoId: ESTADO_DEUDA_PERSONAL.CANJEADO, observaciones: { contains: marca } } });
+  for (const d of deudas) {
+    const saldo = Math.max(0, redondear(Number(d.montoOriginal) - Number(d.montoPagado) - Number(d.montoPagadoAnterior)));
+    await tx.deudaConPersonal.update({
+      where: { id: d.id },
+      data: {
+        saldoPendiente: saldo, estadoId: saldo < Number(d.montoOriginal) ? ESTADO_DEUDA_PERSONAL.PARCIAL : ESTADO_DEUDA_PERSONAL.PENDIENTE,
+        observaciones: String(d.observaciones).replace(` ${marca}`, '').replace(marca, '').trim() || null, actualizadoPor: usuarioId,
+      },
+    });
+  }
+  return deudas.length;
+};
+
 /** Provisión acumulada por trabajador y beneficio (saldos iniciales más provisiones mensuales) que aún no se aplicó en una liquidación */
 export const listar = async ({ empresaId, anio }) => {
   if (!empresaId) throw new ValidationError('Indique la empresa de las provisiones.');
@@ -155,4 +231,4 @@ export const listar = async ({ empresaId, anio }) => {
   return [...porPersona.values()];
 };
 
-export default { listar, calcularProvisionesDelMes, armarAsientosDeProvision, cargarSaldosIniciales, cuentasDeBeneficio, TIPOS_BENEFICIO };
+export default { listar, cargarSaldosInicialesDesdeDeudas, canjearDeudasInicialesPorLiquidacion, restaurarDeudasInicialesDeLiquidacion, calcularProvisionesDelMes, armarAsientosDeProvision, cargarSaldosIniciales, cuentasDeBeneficio, TIPOS_BENEFICIO };
