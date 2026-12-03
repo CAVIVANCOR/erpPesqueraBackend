@@ -2629,6 +2629,23 @@ const generarComprobanteElectronico = async (preFacturaId) => {
         );
       }
 
+      // DIRECCIÓN FISCAL DEL CLIENTE: queda grabada en el comprobante y en el XML firmado, y un comprobante aceptado por SUNAT no se puede
+      // regenerar. Por eso se exige ANTES de emitir: la elegida en la venta o, si no hay, la dirección fiscal de la entidad. En facturas (01)
+      // y para clientes con RUC es obligatoria; en boletas a consumidores sin RUC puede faltar.
+      const direccionClienteFiscal = String(
+        preFactura.dirFiscal?.direccionArmada ||
+          preFactura.dirFiscal?.direccion ||
+          preFactura.cliente.direcciones?.[0]?.direccionArmada ||
+          preFactura.cliente.direcciones?.[0]?.direccion ||
+          "",
+      ).trim();
+      const exigeDireccion = codigoTipoFinal === "01" || String(preFactura.cliente.numeroDocumento || "").length === 11;
+      if (exigeDireccion && direccionClienteFiscal.length < 5) {
+        throw new ValidationError(
+          `El cliente ${preFactura.cliente.razonSocial || preFactura.clienteId} no tiene una dirección fiscal válida: no se puede generar el comprobante. Registre su dirección fiscal en Entidades Comerciales (sección Direcciones, marcada como fiscal) y vuelva a generarlo.`,
+        );
+      }
+
       // Líneas del comprobante, totales por tipo de afectación y datos de notas/cuotas
       const lineasComprobante = await construirLineasComprobante(tx, preFactura);
 
@@ -2672,13 +2689,7 @@ const generarComprobanteElectronico = async (preFacturaId) => {
           tipoDocumentoClienteId: preFactura.cliente.tipoDocumentoId || Number(6),
           numeroDocumentoCliente: preFactura.cliente.numeroDocumento || "",
           razonSocialCliente: preFactura.cliente.razonSocial || "",
-          direccionCliente:
-            preFactura.dirFiscal?.direccionArmada ||
-            preFactura.dirFiscal?.direccion ||
-            preFactura.cliente.direcciones?.[0]?.direccionArmada ||
-            preFactura.cliente.direcciones?.[0]?.direccion ||
-            preFactura.cliente.direccion ||
-            "Sin dirección",
+          direccionCliente: direccionClienteFiscal || "Sin dirección",
           emailCliente: preFactura.cliente.email,
           // Moneda
           monedaId: preFactura.monedaId,
