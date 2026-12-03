@@ -51,7 +51,8 @@ const incluirListado = {
 };
 
 const incluirDetalle = {
-  empresa: { select: { id: true, razonSocial: true, ruc: true } },
+  // logo, dirección y teléfono: los usa el encabezado de la boleta de pago en PDF
+  empresa: { select: { id: true, razonSocial: true, ruc: true, logo: true, direccion: true, telefono: true } },
   estado: { select: { id: true, descripcion: true, severityColor: true } },
   aprobadorJefePersonal: { select: { id: true, nombres: true, apellidos: true } },
   aprobadorGerente: { select: { id: true, nombres: true, apellidos: true } },
@@ -846,7 +847,7 @@ const boletaMensual = async ({ empresaId, personalId, anio, mes }) => {
         planilla: { empresaId: empresa, fechaFin: { gte: new Date(Date.UTC(a, m - 1, 1)), lt: new Date(Date.UTC(a, m, 1)) } },
       },
       include: {
-        planilla: { include: { empresa: { select: { id: true, razonSocial: true, ruc: true } } } },
+        planilla: { include: { empresa: { select: { id: true, razonSocial: true, ruc: true, logo: true, direccion: true, telefono: true } } } },
         personal: {
           select: {
             id: true, nombres: true, apellidos: true, numeroDocumento: true, fechaIngreso: true, cuspp: true,
