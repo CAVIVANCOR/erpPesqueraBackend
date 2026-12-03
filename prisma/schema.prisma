@@ -5050,6 +5050,7 @@ model TipoDeudaPersonal {
   cuentaProvisionId     BigInt?                                               // Cuenta de gasto que se carga al provisionar la planilla (FK a PlanCuentasContable: 62.1.1 Sueldos y Salarios, etc.)
   periodicidad          FrecuenciaPago?                                       // ⭐ NUEVO: Periodicidad del pago (MENSUAL, QUINCENAL, SEMANAL, etc.) - OPCIONAL
   activo                Boolean                 @default(true)                // Estado del tipo de deuda (true = activo, false = inactivo)
+  tipoBeneficioProvision   String?   @db.VarChar(25)   // Beneficio social que respalda este tipo de deuda: CTS | VACACIONES | GRATIFICACION | BONIFICACION. Vacío = no es un beneficio provisionado
   
   // ========================================
   // AUDITORÍA
@@ -5114,7 +5115,7 @@ model DeudaConPersonal {
   estadoId              BigInt                                                // Estado (PENDIENTE, PAGADA, PARCIAL)
   esGerencial           Boolean                 @default(false)               // true = Pago en negro (sin declarar a SUNAT), false = Pago formal
   esSaldoInicial        Boolean                 @default(false)               // true = Saldo inicial de migración (sin origen), false = Deuda generada
-
+  canjeadaPorPlanillaId    BigInt?   // Planilla de liquidación que canjeó esta deuda por la suya; vacío = no canjeada
 
   // ========================================
   // INTEGRACIÓN CONTABLE
@@ -5160,6 +5161,7 @@ model DeudaConPersonal {
   @@index([periodoContableId])                                                // Control de cierre contable
   @@index([esGerencial])                                                      // Filtro deudas negras/blancas
   @@index([moduloOrigenId, origenId])                                         // Trazabilidad al origen
+  @@index([canjeadaPorPlanillaId])
 }
 
 
