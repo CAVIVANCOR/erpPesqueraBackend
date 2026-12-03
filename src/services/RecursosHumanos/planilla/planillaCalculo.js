@@ -167,6 +167,8 @@ export async function calcularPlanilla(tx, planilla) {
     where: {
       empresaId: planilla.empresaId,
       activo: true,
+      // Criterio de RRHH: quien está en locación de servicios cobra por recibo por honorarios y NO entra en la planilla
+      esLocacionServicios: false,
       fechaInicio: { lte: fechaFin },
       OR: [{ fechaFin: null }, { fechaFin: { gte: fechaInicio } }],
       ...(planilla.periodicidadDias
