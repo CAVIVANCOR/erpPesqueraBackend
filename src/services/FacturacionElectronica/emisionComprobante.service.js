@@ -5,7 +5,7 @@ import prisma from '../../config/prismaClient.js';
 import { NotFoundError, ValidationError, ConflictError } from '../../utils/errors.js';
 import { ESTADO_PREFACTURA } from '../../utils/estados.constants.js';
 import smartpseService from './smartpse.service.js';
-import { construirXmlFacturaBoleta, validarComprobante, fechaISO } from './ubl/ublFacturaBoleta.builder.js';
+import { construirXmlComprobante, validarComprobante, fechaISO } from './ubl/ublFacturaBoleta.builder.js';
 
 /**
  * Orquestador de la emisión de comprobantes electrónicos con Smart PSE (Flujo A: firma + envío en una llamada).
@@ -26,7 +26,7 @@ const ESTADO_OSE = { ENVIADO: 51, ACEPTADO: 52, RECHAZADO: 53, ERROR: 54 };
 // Carpeta base de los archivos de comprobantes (misma convención que otros adjuntos del ERP: uploads/ bajo el cwd)
 export const DIRECTORIO_COMPROBANTES = path.join(process.cwd(), 'uploads', 'comprobantes-electronicos');
 
-const TIPOS_HABILITADOS = ['01', '03'];
+const TIPOS_HABILITADOS = ['01', '03', '07', '08'];
 
 // Todo lo que el generador de XML necesita
 const INCLUDE_EMISION = {
@@ -46,6 +46,17 @@ const cargarComprobante = async (id) => {
   const comprobante = await prisma.comprobanteElectronico.findUnique({ where: { id }, include: INCLUDE_EMISION });
   if (!comprobante) throw new NotFoundError('Comprobante no encontrado');
   return comprobante;
+};
+
+/**
+ * Valida un comprobante recién creado contra todo lo que exige SUNAT, DENTRO de la transacción de su generación: si algo falla, lanza un
+ * ValidationError con la lista de problemas (error.problemas) y la transacción se revierte, de modo que no queda un comprobante inválido
+ * ni se consume correlativo ni crédito del proveedor.
+ */
+export const validarComprobanteGenerado = async (tx, id) => {
+  const comprobante = await tx.comprobanteElectronico.findUnique({ where: { id }, include: INCLUDE_EMISION });
+  if (!comprobante) throw new NotFoundError('Comprobante no encontrado');
+  validarComprobante({ ...comprobante, numeroCorrelativo: Number(comprobante.numeroCorrelativo) || 1 });
 };
 
 /**
@@ -154,7 +165,7 @@ const emitirComprobante = async (id, usuarioId = null) => {
 
   if (comprobante.aceptadoPorSunat) throw new ConflictError(`El comprobante ${nombreDoc} ya fue aceptado por SUNAT.`);
   if (!TIPOS_HABILITADOS.includes(tipo)) {
-    throw new ValidationError('Por ahora solo se emiten facturas y boletas con Smart PSE: las notas de crédito y de débito se habilitan en la siguiente entrega.');
+    throw new ValidationError(`El tipo de comprobante "${tipo}" no se emite con Smart PSE: solo factura (01), boleta (03), nota de crédito (07) y nota de débito (08).`);
   }
   if (tipo === '03' && comprobante.empresa.facturacionElectronicaBoletaModo === 'RESUMEN_DIARIO') {
     throw new ValidationError(
@@ -181,7 +192,7 @@ const emitirComprobante = async (id, usuarioId = null) => {
   const nombreArchivo = smartpseService.construirNombreArchivo(comprobante.empresa.ruc, tipo, serie, correlativo);
 
   // 3. XML
-  const xml = construirXmlFacturaBoleta(final);
+  const xml = construirXmlComprobante(final);
   const payload = { nombreArchivo, xml };
 
   await prisma.comprobanteElectronico.update({

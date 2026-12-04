@@ -22,6 +22,8 @@ export function errorHandler(err, req, res, next) {
     message: err.message || 'Error interno del servidor',
     mensaje: err.message || 'Error interno del servidor',
     codigo: err.codigo || 'ERR_INTERNO',
+    // Lista de problemas concretos (p. ej. validación de un comprobante electrónico) para mostrarla en un diálogo
+    problemas: Array.isArray(err.problemas) ? err.problemas : undefined,
     detalles: process.env.NODE_ENV === 'development' ? (err.detalles || err.stack) : undefined,
   });
 }

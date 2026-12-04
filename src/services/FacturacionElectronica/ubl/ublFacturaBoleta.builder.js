@@ -97,19 +97,24 @@ export const revisarComprobante = (c) => {
   const problemas = [];
   const tipo = codigoTipo(c);
 
-  if (!['01', '03'].includes(tipo)) {
-    problemas.push(`El tipo de comprobante "${c.tipoComprobante?.descripcion || tipo || 'sin definir'}" no está habilitado: solo factura (01) y boleta de venta (03).`);
+  if (!['01', '03', '07', '08'].includes(tipo)) {
+    problemas.push(`El tipo de comprobante "${c.tipoComprobante?.descripcion || tipo || 'sin definir'}" no está habilitado: solo factura (01), boleta de venta (03), nota de crédito (07) y nota de débito (08).`);
     return problemas;
   }
+  const esNota = tipo === '07' || tipo === '08';
+  // Tipo del documento que la nota modifica (01 factura / 03 boleta): define el prefijo de la serie y si el cliente debe tener RUC
+  const tipoAfectado = esNota ? String(c.comprobanteModifica?.tipoComprobante?.codigoSunat || '').trim() : tipo;
 
   // Emisor
   if (!/^\d{11}$/.test(String(c.empresa?.ruc || '').trim())) problemas.push('El RUC de la empresa emisora debe tener 11 dígitos.');
   if (!String(c.empresa?.razonSocial || '').trim()) problemas.push('La empresa emisora no tiene razón social.');
 
   // Serie y correlativo
-  const prefijo = tipo === '01' ? 'F' : 'B';
+  // Las notas toman el prefijo del documento que modifican (F si afectan una factura, B si afectan una boleta)
+  const prefijo = tipoAfectado === '01' ? 'F' : 'B';
   if (!new RegExp(`^${prefijo}[A-Z0-9]{3}$`).test(String(c.numeroSerie || ''))) {
-    problemas.push(`La serie "${c.numeroSerie}" no es válida para ${tipo === '01' ? 'una factura' : 'una boleta'}: debe tener 4 caracteres y empezar con ${prefijo}.`);
+    const nombreDoc = esNota ? `una ${tipo === '07' ? 'nota de crédito' : 'nota de débito'} que afecta ${tipoAfectado === '01' ? 'una factura' : 'una boleta'}` : tipo === '01' ? 'una factura' : 'una boleta';
+    problemas.push(`La serie "${c.numeroSerie}" no es válida para ${nombreDoc}: debe tener 4 caracteres y empezar con ${prefijo}.`);
   }
   if (!Number.isInteger(Number(c.numeroCorrelativo)) || Number(c.numeroCorrelativo) < 1 || Number(c.numeroCorrelativo) > 99999999) {
     problemas.push('El correlativo debe ser un entero entre 1 y 99999999.');
@@ -127,8 +132,8 @@ export const revisarComprobante = (c) => {
   const numeroCliente = String(c.numeroDocumentoCliente || '').trim();
   const totalEnSoles = moneda === 'PEN' ? Number(c.totalComprobante) : Number(c.totalComprobante) * Number(c.tipoCambio || 1);
   if (!String(c.razonSocialCliente || '').trim()) problemas.push('El cliente no tiene razón social o nombre.');
-  if (tipo === '01') {
-    if (docCliente !== '6' || !/^\d{11}$/.test(numeroCliente)) problemas.push('Una factura exige el RUC del cliente (11 dígitos).');
+  if (tipoAfectado === '01') {
+    if (docCliente !== '6' || !/^\d{11}$/.test(numeroCliente)) problemas.push(`${esNota ? 'Una nota que afecta una factura' : 'Una factura'} exige el RUC del cliente (11 dígitos).`);
   } else if (docCliente === '0' || !numeroCliente || numeroCliente === '-') {
     if (totalEnSoles >= MONTO_MINIMO_BOLETA_CON_DOCUMENTO) {
       problemas.push(`Una boleta de ${MONTO_MINIMO_BOLETA_CON_DOCUMENTO} soles o más exige el documento del cliente.`);
@@ -137,6 +142,43 @@ export const revisarComprobante = (c) => {
     problemas.push('El DNI del cliente debe tener 8 dígitos.');
   } else if (docCliente === '6' && !/^\d{11}$/.test(numeroCliente)) {
     problemas.push('El RUC del cliente debe tener 11 dígitos.');
+  }
+
+  // Datos que SUNAT exige y que no se pueden inventar: la dirección del emisor (domicilio fiscal) y, en facturas (y notas que las afectan),
+  // la del cliente. Una factura sin dirección del adquirente no es válida, por eso se avisa antes de emitir.
+  const sinTexto = (t) => !String(t ?? '').trim() || /^sin direcci[oó]n$/i.test(String(t).trim()) || String(t).trim().length < 5;
+  if (sinTexto(c.empresa?.direccion)) {
+    problemas.push('La empresa emisora no tiene dirección fiscal. Registre la dirección fiscal de la entidad comercial de la empresa (Entidades Comerciales > Direcciones, marcada como fiscal).');
+  }
+  if (tipoAfectado === '01' && sinTexto(c.direccionCliente)) {
+    problemas.push(`El cliente ${c.razonSocialCliente || ''} no tiene dirección fiscal: es obligatoria en una factura. Regístrela en Entidades Comerciales > Direcciones, marcada como fiscal, y vuelva a generar el comprobante.`);
+  }
+  if (moneda !== 'PEN' && !(Number(c.tipoCambio) > 0)) problemas.push('El comprobante está en moneda extranjera y no tiene tipo de cambio.');
+  // Una venta al crédito debe informar sus cuotas (fecha y monto) en la factura
+  if (tipo === '01' && c.formaPago?.esCredito && (c.cuotas || []).length === 0) {
+    problemas.push('La venta es al crédito pero el comprobante no tiene cuotas: revise la forma de pago y la fecha de vencimiento de la venta.');
+  }
+
+  // Nota de crédito / débito: motivo (catálogos 09 y 10) y documento que modifica (debe ser una factura o boleta ya aceptada por SUNAT)
+  if (esNota) {
+    const mod = c.comprobanteModifica;
+    if (!mod) problemas.push('La nota no tiene el documento que modifica: elija el documento afectado en la venta y genere primero su comprobante.');
+    else {
+      if (!['01', '03'].includes(tipoAfectado)) problemas.push('Una nota solo puede modificar una factura (01) o una boleta de venta (03).');
+      if (!(Number(mod.numeroCorrelativo) > 0) || !mod.numeroSerie) problemas.push(`El documento que modifica (${mod.numeroCompleto || 'sin número'}) todavía no tiene serie y número: emítalo primero.`);
+      if (!mod.aceptadoPorSunat) problemas.push(`El documento que modifica (${mod.numeroCompleto}) no está aceptado por SUNAT: una nota solo se emite sobre un comprobante aceptado.`);
+      if (tipo === '07' && Number(c.totalComprobante) > Number(mod.totalComprobante) + TOLERANCIA) {
+        problemas.push(`La nota de crédito (${dec(c.totalComprobante)}) supera el importe del documento que modifica (${dec(mod.totalComprobante)}).`);
+      }
+    }
+    const motivo = c.motivoNotaCreditoDebito;
+    if (!motivo) problemas.push('Elija el motivo de la nota (catálogo 09 de SUNAT para crédito, catálogo 10 para débito).');
+    else {
+      if (Boolean(motivo.esNCND) !== (tipo === '08')) problemas.push(`El motivo "${motivo.descripcion}" no corresponde a ${tipo === '07' ? 'una nota de crédito' : 'una nota de débito'}.`);
+      if (!/^\d{2}$/.test(String(motivo.codigoSunat || '').trim())) problemas.push(`El motivo "${motivo.descripcion}" no tiene un código SUNAT de 2 dígitos.`);
+      if (!String(motivo.descripcion || '').trim()) problemas.push('El motivo de la nota no tiene descripción.');
+    }
+    if (c.sujetoDetraccion) problemas.push('Una nota no lleva detracción.');
   }
 
   // Alcance de esta versión
@@ -235,9 +277,12 @@ export const revisarComprobante = (c) => {
 export const validarComprobante = (c) => {
   const problemas = revisarComprobante(c);
   if (problemas.length > 0) {
-    throw new ValidationError(
+    const error = new ValidationError(
       `El comprobante ${numeroSerieCorrelativo(c)} no se puede enviar a SUNAT. Corrija: ${problemas.map((p, i) => `${i + 1}) ${p}`).join(' ')}`,
     );
+    // La lista viaja aparte para que la pantalla la muestre en un diálogo, un problema por línea
+    error.problemas = problemas;
+    throw error;
   }
 };
 
@@ -253,14 +298,16 @@ const bloqueSubtotalImpuesto = (tributo, base, impuesto, moneda) =>
   `<cac:TaxCategory><cbc:ID schemeID="UN/ECE 5305" schemeName="Tax Category Identifier" schemeAgencyName="United Nations Economic Commission for Europe">${tributo.categoria}</cbc:ID>` +
   `${bloqueTributo(tributo)}</cac:TaxCategory></cac:TaxSubtotal>`;
 
-const bloqueLinea = (d, moneda) => {
+// La línea de una factura/boleta es cac:InvoiceLine (cbc:InvoicedQuantity); la de una nota de crédito es cac:CreditNoteLine (cbc:CreditedQuantity)
+// y la de una nota de débito cac:DebitNoteLine (cbc:DebitedQuantity). El resto de la línea es idéntico.
+const bloqueLinea = (d, moneda, tagLinea = 'InvoiceLine', tagCantidad = 'InvoicedQuantity') => {
   const categoria = categoriaDeLinea(d);
   const tributo = TRIBUTO_POR_CATEGORIA[categoria];
   const descuento = Number(d.descuento || 0);
-  const partes = [`<cac:InvoiceLine><cbc:ID>${d.numeroLinea}</cbc:ID>`];
+  const partes = [`<cac:${tagLinea}><cbc:ID>${d.numeroLinea}</cbc:ID>`];
 
   partes.push(
-    `<cbc:InvoicedQuantity unitCode="${esc(d.codigoUnidadSUNAT)}" unitCodeListID="UN/ECE rec 20" unitCodeListAgencyName="United Nations Economic Commission for Europe">${dec(d.cantidad, 4)}</cbc:InvoicedQuantity>`,
+    `<cbc:${tagCantidad} unitCode="${esc(d.codigoUnidadSUNAT)}" unitCodeListID="UN/ECE rec 20" unitCodeListAgencyName="United Nations Economic Commission for Europe">${dec(d.cantidad, 4)}</cbc:${tagCantidad}>`,
     montoMoneda('LineExtensionAmount', d.subtotal, moneda),
     // Precio unitario con IGV; código 01 = precio unitario (incluye el IGV) de una operación onerosa
     `<cac:PricingReference><cac:AlternativeConditionPrice><cbc:PriceAmount currencyID="${moneda}">${dec(d.precioUnitario, 6)}</cbc:PriceAmount>` +
@@ -295,7 +342,7 @@ const bloqueLinea = (d, moneda) => {
         : '') +
       `</cac:Item>`,
     // Valor unitario SIN IGV (hasta 10 decimales admitidos por SUNAT)
-    `<cac:Price><cbc:PriceAmount currencyID="${moneda}">${dec(d.valorUnitario, 6)}</cbc:PriceAmount></cac:Price></cac:InvoiceLine>`,
+    `<cac:Price><cbc:PriceAmount currencyID="${moneda}">${dec(d.valorUnitario, 6)}</cbc:PriceAmount></cac:Price></cac:${tagLinea}>`,
   );
   return partes.join('');
 };
@@ -471,4 +518,87 @@ export const construirXmlFacturaBoleta = (c) => {
   return xml.filter(Boolean).join('');
 };
 
-export default { construirXmlFacturaBoleta, validarComprobante, revisarComprobante, montoEnLetras };
+/**
+ * Construye el XML UBL 2.1 sin firmar de una NOTA DE CRÉDITO (07, raíz CreditNote) o NOTA DE DÉBITO (08, raíz DebitNote).
+ * Difiere de la factura en: raíz y espacio de nombres, cac:DiscrepancyResponse (motivo, catálogo 09 crédito / 10 débito),
+ * cac:BillingReference (documento que modifica), líneas CreditNoteLine/DebitNoteLine, total monetario (LegalMonetaryTotal en crédito,
+ * RequestedMonetaryTotal en débito) y sin fecha de vencimiento, tipo de operación, detracción ni cuotas.
+ */
+export const construirXmlNota = (c) => {
+  validarComprobante(c);
+
+  const esCredito = codigoTipo(c) === '07';
+  const e = esCredito
+    ? { raiz: 'CreditNote', ns: 'urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2', linea: 'CreditNoteLine', cantidad: 'CreditedQuantity', total: 'LegalMonetaryTotal', catalogo: '09', listaMotivo: 'Tipo de nota de credito' }
+    : { raiz: 'DebitNote', ns: 'urn:oasis:names:specification:ubl:schema:xsd:DebitNote-2', linea: 'DebitNoteLine', cantidad: 'DebitedQuantity', total: 'RequestedMonetaryTotal', catalogo: '10', listaMotivo: 'Tipo de nota de debito' };
+  const moneda = String(c.moneda.codigoSunat).trim().toUpperCase();
+  const ruc = String(c.empresa.ruc).trim();
+  const docCliente = codigoDocCliente(c.tipoDocumentoCliente?.codSunat, '0');
+  const numeroCliente = String(c.numeroDocumentoCliente || '').trim() || '-';
+  const nombreMoneda = NOMBRE_MONEDA[moneda] || String(c.moneda.nombreLargo || moneda).toUpperCase();
+  const mod = c.comprobanteModifica;
+  const motivo = c.motivoNotaCreditoDebito;
+  // El documento afectado se referencia con su serie y su correlativo de 8 dígitos, igual que en su propio XML
+  const numeroModifica = `${mod.numeroSerie}-${String(Number(mod.numeroCorrelativo)).padStart(8, '0')}`;
+
+  const bases = {};
+  const impuestos = {};
+  for (const d of c.detalles) {
+    const categoria = categoriaDeLinea(d);
+    bases[categoria] = (bases[categoria] || 0) + Number(d.subtotal);
+    impuestos[categoria] = (impuestos[categoria] || 0) + Number(d.igv);
+  }
+  const subtotalesCabecera = Object.keys(bases)
+    .map((categoria) => bloqueSubtotalImpuesto(TRIBUTO_POR_CATEGORIA[categoria], bases[categoria], impuestos[categoria], moneda))
+    .join('');
+
+  const xml = [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<${e.raiz} xmlns="${e.ns}" xmlns:cac="${NS.cac}" xmlns:cbc="${NS.cbc}" xmlns:ccts="${NS.ccts}" xmlns:ds="${NS.ds}" xmlns:ext="${NS.ext}" xmlns:qdt="${NS.qdt}" xmlns:udt="${NS.udt}" xmlns:xsi="${NS.xsi}">`,
+    `<ext:UBLExtensions><ext:UBLExtension><ext:ExtensionContent></ext:ExtensionContent></ext:UBLExtension></ext:UBLExtensions>`,
+    `<cbc:UBLVersionID>2.1</cbc:UBLVersionID><cbc:CustomizationID>2.0</cbc:CustomizationID>`,
+    `<cbc:ID>${esc(c.numeroSerie)}-${String(Number(c.numeroCorrelativo)).padStart(8, '0')}</cbc:ID>`,
+    `<cbc:IssueDate>${fechaISO(c.fechaEmision)}</cbc:IssueDate>`,
+    c.horaEmision ? `<cbc:IssueTime>${esc(c.horaEmision)}</cbc:IssueTime>` : '',
+    `<cbc:Note languageLocaleID="1000">${esc(numeroALetras(Number(c.totalComprobante), nombreMoneda))}</cbc:Note>`,
+    `<cbc:DocumentCurrencyCode listID="ISO 4217 Alpha" listName="Currency" listAgencyName="United Nations Economic Commission for Europe">${moneda}</cbc:DocumentCurrencyCode>`,
+    // Motivo de la nota (catálogo 09 en crédito, 10 en débito) y documento que modifica
+    `<cac:DiscrepancyResponse><cbc:ReferenceID>${esc(numeroModifica)}</cbc:ReferenceID>` +
+      `<cbc:ResponseCode listAgencyName="PE:SUNAT" listName="${e.listaMotivo}" listURI="urn:pe:gob:sunat:cpe:see:gem:catalogos:catalogo${e.catalogo}">${esc(String(motivo.codigoSunat).trim())}</cbc:ResponseCode>` +
+      `<cbc:Description><![CDATA[${motivo.descripcion}]]></cbc:Description></cac:DiscrepancyResponse>`,
+    `<cac:BillingReference><cac:InvoiceDocumentReference><cbc:ID>${esc(numeroModifica)}</cbc:ID>` +
+      `<cbc:DocumentTypeCode listAgencyName="PE:SUNAT" listName="Tipo de Documento" listURI="urn:pe:gob:sunat:cpe:see:gem:catalogos:catalogo01">${esc(String(mod.tipoComprobante.codigoSunat).trim())}</cbc:DocumentTypeCode></cac:InvoiceDocumentReference></cac:BillingReference>`,
+    c.guiaRemision
+      ? `<cac:DespatchDocumentReference><cbc:ID>${esc(String(c.guiaRemision).trim())}</cbc:ID><cbc:DocumentTypeCode listAgencyName="PE:SUNAT" listName="Tipo de Documento" listURI="urn:pe:gob:sunat:cpe:see:gem:catalogos:catalogo01">09</cbc:DocumentTypeCode></cac:DespatchDocumentReference>`
+      : '',
+    // Firma: el valor lo inserta Smart PSE; el Id no puede empezar con dígito (prefijo SIGN-)
+    `<cac:Signature><cbc:ID>SIGN-${ruc}</cbc:ID><cac:SignatoryParty><cac:PartyIdentification><cbc:ID>${ruc}</cbc:ID></cac:PartyIdentification>` +
+      `<cac:PartyName><cbc:Name><![CDATA[${c.empresa.razonSocial}]]></cbc:Name></cac:PartyName></cac:SignatoryParty>` +
+      `<cac:DigitalSignatureAttachment><cac:ExternalReference><cbc:URI>#SIGN-${ruc}</cbc:URI></cac:ExternalReference></cac:DigitalSignatureAttachment></cac:Signature>`,
+    `<cac:AccountingSupplierParty><cac:Party>` +
+      `<cac:PartyIdentification><cbc:ID schemeID="6" schemeName="Documento de Identidad" schemeAgencyName="PE:SUNAT" schemeURI="urn:pe:gob:sunat:cpe:see:gem:catalogos:catalogo06">${ruc}</cbc:ID></cac:PartyIdentification>` +
+      `<cac:PartyName><cbc:Name><![CDATA[${c.empresa.nombreComercial || c.empresa.razonSocial}]]></cbc:Name></cac:PartyName>` +
+      `<cac:PartyLegalEntity><cbc:RegistrationName><![CDATA[${c.empresa.razonSocial}]]></cbc:RegistrationName>` +
+      `<cac:RegistrationAddress><cbc:AddressTypeCode>${CODIGO_ESTABLECIMIENTO_DEFECTO}</cbc:AddressTypeCode>` +
+      (c.empresa.direccion ? `<cac:AddressLine><cbc:Line><![CDATA[${c.empresa.direccion}]]></cbc:Line></cac:AddressLine>` : '') +
+      `<cac:Country><cbc:IdentificationCode>PE</cbc:IdentificationCode></cac:Country></cac:RegistrationAddress></cac:PartyLegalEntity></cac:Party></cac:AccountingSupplierParty>`,
+    `<cac:AccountingCustomerParty><cac:Party>` +
+      `<cac:PartyIdentification><cbc:ID schemeID="${esc(docCliente)}" schemeName="Documento de Identidad" schemeAgencyName="PE:SUNAT" schemeURI="urn:pe:gob:sunat:cpe:see:gem:catalogos:catalogo06">${esc(numeroCliente)}</cbc:ID></cac:PartyIdentification>` +
+      `<cac:PartyLegalEntity><cbc:RegistrationName><![CDATA[${c.razonSocialCliente}]]></cbc:RegistrationName>` +
+      (c.direccionCliente
+        ? `<cac:RegistrationAddress><cac:AddressLine><cbc:Line><![CDATA[${c.direccionCliente}]]></cbc:Line></cac:AddressLine><cac:Country><cbc:IdentificationCode>PE</cbc:IdentificationCode></cac:Country></cac:RegistrationAddress>`
+        : '') +
+      `</cac:PartyLegalEntity></cac:Party></cac:AccountingCustomerParty>`,
+    `<cac:TaxTotal>${montoMoneda('TaxAmount', c.totalIgv, moneda)}${subtotalesCabecera}</cac:TaxTotal>`,
+    `<cac:${e.total}>${montoMoneda('PayableAmount', c.totalComprobante, moneda)}</cac:${e.total}>`,
+    ...c.detalles.map((d) => bloqueLinea(d, moneda, e.linea, e.cantidad)),
+    `</${e.raiz}>`,
+  ];
+
+  return xml.filter(Boolean).join('');
+};
+
+/** XML según el tipo: factura y boleta (Invoice), nota de crédito (CreditNote) o nota de débito (DebitNote) */
+export const construirXmlComprobante = (c) => (['07', '08'].includes(codigoTipo(c)) ? construirXmlNota(c) : construirXmlFacturaBoleta(c));
+
+export default { construirXmlFacturaBoleta, construirXmlNota, construirXmlComprobante, validarComprobante, revisarComprobante, montoEnLetras };

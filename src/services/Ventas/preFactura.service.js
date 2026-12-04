@@ -1,5 +1,5 @@
 import prisma from "../../config/prismaClient.js";
-import emisionComprobanteService from "../FacturacionElectronica/emisionComprobante.service.js";
+import emisionComprobanteService, { validarComprobanteGenerado } from "../FacturacionElectronica/emisionComprobante.service.js";
 import pdfService from "../pdf/pdfService.js";
 import {
   NotFoundError,
@@ -2377,8 +2377,11 @@ const construirLineasComprobante = async (tx, preFactura) => {
       throw new ValidationError(`La línea ${indice + 1} (${nombreLinea}) de la PreFactura ${preFactura.codigo} no tiene tipo de afectación del IGV.`);
     }
 
-    const cantidad = Number(detalle.cantidad);
-    const valorUnitario = Number(detalle.precioUnitario || 0);
+    // El comprobante se emite en la unidad COMERCIAL en que se vendió (cantidadVenta, precioUnitarioVenta y unidad comercial del producto), no en
+    // la de almacén. Solo si la línea no tiene datos comerciales se usa la cantidad y el precio de almacén.
+    const usaComercial = detalle.cantidadVenta != null && detalle.precioUnitarioVenta != null && Boolean(detalle.producto?.unidadMedidaComercialId);
+    const cantidad = usaComercial ? Number(detalle.cantidadVenta) : Number(detalle.cantidad);
+    const valorUnitario = usaComercial ? Number(detalle.precioUnitarioVenta) : Number(detalle.precioUnitario || 0);
     const porcentajeIgv = afectacion.calculaIGV ? porcentajeIgvPreFactura : 0;
     const subtotal = redondear2(cantidad * valorUnitario);
     const igv = redondear2((subtotal * porcentajeIgv) / 100);
@@ -2391,7 +2394,8 @@ const construirLineasComprobante = async (tx, preFactura) => {
     else if (afectacion.categoria === "GRATUITO") totales.totalGratuito += subtotal;
     else totales.totalInafecto += subtotal;
 
-    const unidad = detalle.producto?.unidadMedida;
+    // Unidad de la línea: la comercial del producto cuando se vendió en ella; si no, la de almacén
+    const unidad = usaComercial ? detalle.producto.unidadMedidaComercial : detalle.producto?.unidadMedida;
     return {
       numeroLinea: indice + 1,
       productoId: detalle.productoId,
@@ -2403,11 +2407,11 @@ const construirLineasComprobante = async (tx, preFactura) => {
       observaciones: String(detalle.observaciones || "").trim() || null,
       // Elección de la línea de venta (descripción armada + observación, o solo la observación): también queda congelada
       mostrarDescripcionArmada: detalle.mostrarDescripcionArmada !== false,
-      unidadMedidaId: detalle.producto?.unidadMedidaId,
+      unidadMedidaId: unidad?.id ?? detalle.producto?.unidadMedidaId,
       codigoUnidadSUNAT: UNIDAD_SUNAT_POR_SIMBOLO[String(unidad?.simbolo || "").toUpperCase()] || "NIU",
       // Lo que se imprime en la columna Unidad: el símbolo de la unidad comercial del producto (la que usa la venta); si no tiene, la del almacén.
       // El código de unidad que viaja al XML sigue siendo el de SUNAT (codigoUnidadSUNAT), no el símbolo.
-      nombreUnidad: detalle.producto?.unidadMedidaComercial?.simbolo || unidad?.simbolo || unidad?.nombre || null,
+      nombreUnidad: unidad?.simbolo || unidad?.nombre || null,
       cantidad,
       valorUnitario,
       precioUnitario: valorUnitario * (1 + porcentajeIgv / 100),
@@ -2471,7 +2475,8 @@ const construirLineasComprobante = async (tx, preFactura) => {
 
   // El comprobante es el documento que se declara a SUNAT: su total debe ser el de la venta
   const totalComprobante = redondear2(totales.totalComprobante);
-  const totalVenta = redondear2(Number(preFactura.total));
+  // En una nota de crédito la venta guarda el total con signo negativo (convención contable del ERP), pero el comprobante declara el importe en positivo
+  const totalVenta = redondear2(Math.abs(Number(preFactura.total)));
   if (Math.abs(totalComprobante - totalVenta) > 0.1) {
     throw new ValidationError(
       `El total del comprobante (${totalComprobante.toFixed(2)}) no coincide con el total de la venta ${preFactura.codigo} (${totalVenta.toFixed(2)}). Revise el tipo de afectación del IGV de las líneas y el IGV de la venta antes de generar el comprobante.`
@@ -2639,11 +2644,18 @@ const generarComprobanteElectronico = async (preFacturaId) => {
           preFactura.cliente.direcciones?.[0]?.direccion ||
           "",
       ).trim();
-      const exigeDireccion = codigoTipoFinal === "01" || String(preFactura.cliente.numeroDocumento || "").length === 11;
+      // La dirección del adquirente es obligatoria solo en facturas; en boletas nunca (aunque el cliente tenga RUC). Las notas se validan
+      // después contra el tipo del documento que modifican (validarComprobanteGenerado).
+      const exigeDireccion = codigoTipoFinal === "01";
       if (exigeDireccion && direccionClienteFiscal.length < 5) {
-        throw new ValidationError(
+        const errorDireccion = new ValidationError(
           `El cliente ${preFactura.cliente.razonSocial || preFactura.clienteId} no tiene una dirección fiscal válida: no se puede generar el comprobante. Registre su dirección fiscal en Entidades Comerciales (sección Direcciones, marcada como fiscal) y vuelva a generarlo.`,
         );
+        // También viaja como lista para que la pantalla lo muestre en el diálogo de problemas del comprobante
+        errorDireccion.problemas = [
+          `El cliente ${preFactura.cliente.razonSocial || preFactura.clienteId} no tiene dirección fiscal: es obligatoria. Regístrela en Entidades Comerciales > Direcciones, marcada como fiscal, y vuelva a generar el comprobante.`,
+        ];
+        throw errorDireccion;
       }
 
       // Líneas del comprobante, totales por tipo de afectación y datos de notas/cuotas
@@ -2768,6 +2780,9 @@ const generarComprobanteElectronico = async (preFacturaId) => {
           estadoId: ESTADO_PREFACTURA.COMPROBANTE_ELECTRONICO_GENERADO,
         },
       });
+
+      // Validación completa contra SUNAT antes de confirmar: si falla, se revierte todo y el usuario recibe la lista de problemas
+      await validarComprobanteGenerado(tx, comprobanteElectronico.id);
 
       return comprobanteElectronico;
     });
