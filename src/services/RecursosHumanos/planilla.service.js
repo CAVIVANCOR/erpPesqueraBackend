@@ -884,6 +884,20 @@ const boletaMensual = async ({ empresaId, personalId, anio, mes }) => {
         else porConcepto.set(clave, { ...c, monto: Number(c.monto) });
       }
     }
+    // DÍAS REALES. El importe de cada quincena es fijo (media remuneración sobre 30 días), pero la boleta del mes muestra los días del calendario:
+    // la 1ra quincena de enero son 15 días y la 2da (16 al 31) son 16, o sea 31 en el mes. Una boleta cuyo periodo el trabajador cubrió completo
+    // cuenta los días calendario de su periodo; si ingresó o cesó a mitad del periodo se respeta lo que cubrió su contrato.
+    const MS_DIA = 24 * 60 * 60 * 1000;
+    const diasCubiertosReales = (b) => {
+      const periodicidad = Number(b.planilla.periodicidadDias || 0);
+      const nominales = Number(b.diasTrabajados) + Number(b.diasNoLaborados || 0) + Number(b.diasSubsidiados || 0);
+      const calendario = Math.round((new Date(b.planilla.fechaFin).getTime() - new Date(b.planilla.fechaInicio).getTime()) / MS_DIA) + 1;
+      return periodicidad > 0 && nominales >= periodicidad ? calendario : nominales;
+    };
+    const diasTrabajadosReales = boletas.reduce(
+      (total, b) => total + Math.max(0, diasCubiertosReales(b) - Number(b.diasNoLaborados || 0) - Number(b.diasSubsidiados || 0)),
+      0,
+    );
     const horas = boletas.map((b) => b.horasJornada);
     const fechas = boletas.map((b) => b.planilla);
     return {
@@ -900,7 +914,7 @@ const boletaMensual = async ({ empresaId, personalId, anio, mes }) => {
         id: undefined,
         planillaId: undefined,
         planilla: undefined,
-        diasTrabajados: suma('diasTrabajados'),
+        diasTrabajados: diasTrabajadosReales,
         diasMes: boletas.map((b) => b.diasMes).find((d) => d) || null,
         diasNoLaborados: suma('diasNoLaborados'),
         diasSubsidiados: suma('diasSubsidiados'),

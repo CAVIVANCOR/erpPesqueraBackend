@@ -76,6 +76,9 @@ export const acumularLineas = (trabajadores, incluirFila) => {
   const netoPorCuenta = new Map();
   const haberTributario = new Map();
   const sinCuentas = new Set();
+  // origenes: de qué trabajador sale cada céntimo de cada cuenta (Debe positivo, Haber negativo). Solo sirve para que el cierre mensual
+  // muestre de dónde salen los totales de las líneas del asiento; no interviene en ningún cálculo contable.
+  const origenes = [];
   for (const trabajador of trabajadores) {
     for (const fila of trabajador.conceptos) {
       const centimos = Math.round(Number(fila.monto) * 100);
@@ -87,6 +90,11 @@ export const acumularLineas = (trabajadores, incluirFila) => {
       }
       netoPorCuenta.set(resuelto.debe, (netoPorCuenta.get(resuelto.debe) || 0) + centimos);
       netoPorCuenta.set(resuelto.haber, (netoPorCuenta.get(resuelto.haber) || 0) - centimos);
+      const nombreTrabajador = `${trabajador.personal?.apellidos || ''} ${trabajador.personal?.nombres || ''}`.trim();
+      origenes.push(
+        { personalId: Number(trabajador.personalId), trabajador: nombreTrabajador, cuentaId: resuelto.debe, centimos },
+        { personalId: Number(trabajador.personalId), trabajador: nombreTrabajador, cuentaId: resuelto.haber, centimos: -centimos },
+      );
       // Deuda tributaria solo por retenciones (AFP/ONP, 5ta) y aportes del empleador. Las cuentas por pagar al trabajador (sueldos, vacaciones,
       // movilidad, gratificación, CTS) están en el asiento consolidado, pero NO son tributos: se pagan como deuda con el personal.
       if (!fila.conceptoPlanilla.esProvision && esConceptoMensual(fila.conceptoPlanilla)) {
@@ -94,7 +102,7 @@ export const acumularLineas = (trabajadores, incluirFila) => {
       }
     }
   }
-  return { netoPorCuenta, haberTributario, sinCuentas };
+  return { netoPorCuenta, haberTributario, sinCuentas, origenes };
 };
 
 /** Selección de datos que necesitan la aprobación por periodicidad y el cierre mensual (misma forma para ambos). */

@@ -94,6 +94,10 @@ const cargarMes = async ({ empresaId, anio, mes }) => {
     : [];
   // El asiento del cierre es el ÚNICO de la planilla del mes (criterio de la contadora): incluye sueldos, retenciones, aportes y liquidaciones
   const acumulado = acumularLineas(trabajadores, () => true);
+  // Los ajustes del cierre (neteo de provisiones, adelantos de vacaciones) también se anotan por trabajador para que el detalle explique el total de cada cuenta
+  const nombrePersonal = new Map(trabajadores.map((t) => [Number(t.personalId), `${t.personal?.apellidos || ''} ${t.personal?.nombres || ''}`.trim()]));
+  const anotarOrigen = (personalId, cuentaId, centimos) =>
+    acumulado.origenes.push({ personalId: Number(personalId), trabajador: nombrePersonal.get(Number(personalId)) || `Personal ${personalId}`, cuentaId, centimos });
   // Planillas aprobadas con el criterio anterior (un asiento por planilla): contabilizarlas de nuevo duplicaría el gasto
   const submoduloPlanilla = await prisma.submoduloSistema.findFirst({ where: { nombreModeloOrigen: MODELO_ORIGEN_PLANILLA, activo: true }, select: { id: true } });
   const conAsientoPropio = submoduloPlanilla && aprobadas.length
@@ -130,6 +134,8 @@ const cargarMes = async ({ empresaId, anio, mes }) => {
             const centimosAdelanto = Math.round(-saldoBeneficio * 100);
             acumulado.netoPorCuenta.set(cuentas.gastoId, (acumulado.netoPorCuenta.get(cuentas.gastoId) || 0) + centimosAdelanto);
             acumulado.netoPorCuenta.set(adelanto.gastoId, (acumulado.netoPorCuenta.get(adelanto.gastoId) || 0) - centimosAdelanto);
+            anotarOrigen(boleta.personalId, cuentas.gastoId, centimosAdelanto);
+            anotarOrigen(boleta.personalId, adelanto.gastoId, -centimosAdelanto);
           }
         }
         const aplicado = Math.max(0, Math.min(Number(fila.monto), saldoBeneficio));
@@ -138,6 +144,8 @@ const cargarMes = async ({ empresaId, anio, mes }) => {
         const centimos = Math.round(aplicado * 100);
         acumulado.netoPorCuenta.set(cuentas.gastoId, (acumulado.netoPorCuenta.get(cuentas.gastoId) || 0) - centimos);
         acumulado.netoPorCuenta.set(cuentas.pasivoId, (acumulado.netoPorCuenta.get(cuentas.pasivoId) || 0) + centimos);
+        anotarOrigen(boleta.personalId, cuentas.gastoId, -centimos);
+        anotarOrigen(boleta.personalId, cuentas.pasivoId, centimos);
       }
       aplicacionesLiquidacion.push({ personalId: Number(boleta.personalId), planillaId: Number(boleta.planillaId) });
     }
@@ -169,8 +177,13 @@ const cargarMes = async ({ empresaId, anio, mes }) => {
   const aplicacionesVacaciones = [];
   const faltantesVacaciones = new Set();
   const cacheVacaciones = new Map();
-  const ajustar = (cuentaId, centimos) => acumulado.netoPorCuenta.set(cuentaId, (acumulado.netoPorCuenta.get(cuentaId) || 0) + centimos);
+  let personalDelAjuste = null;
+  const ajustar = (cuentaId, centimos) => {
+    acumulado.netoPorCuenta.set(cuentaId, (acumulado.netoPorCuenta.get(cuentaId) || 0) + centimos);
+    anotarOrigen(personalDelAjuste, cuentaId, centimos);
+  };
   for (const personalId of idsVacaciones) {
+    personalDelAjuste = personalId;
     const gozada = vacacionesGozadas.get(personalId);
     const categoria = gozada?.categoria || provisionVacaciones.get(personalId)?.categoria;
     const previo = saldosVacaciones.get(personalId) || 0;
@@ -286,6 +299,17 @@ const armarResumen = async (datos, { anio, mes, empresa }) => {
     empresaId: Number(empresa.id), anio, mes,
     planillas: planillas.map((p) => ({ id: Number(p.id), descripcion: p.descripcion, estadoId: Number(p.estadoId), cierrePlanillaId: p.cierrePlanillaId ? Number(p.cierrePlanillaId) : null })),
     lineas, deudas, totalDebe, totalHaber,
+    // Detalle del asiento por trabajador y cuenta (matriz del Excel): la suma por cuenta coincide con la línea del asiento. Solo informativo.
+    origenes: (() => {
+      const agrupado = new Map();
+      for (const o of datos.origenes || []) {
+        const clave = `${o.personalId}|${o.cuentaId}`;
+        const previo = agrupado.get(clave) || { personalId: o.personalId, trabajador: o.trabajador, codigoCuenta: infoCuenta.get(o.cuentaId)?.codigoCuenta, centimos: 0 };
+        previo.centimos += o.centimos;
+        agrupado.set(clave, previo);
+      }
+      return [...agrupado.values()].filter((o) => o.centimos !== 0).map((o) => ({ personalId: o.personalId, trabajador: o.trabajador, codigoCuenta: o.codigoCuenta, monto: o.centimos / 100 }));
+    })(),
     // Asientos independientes de provisión (gratificaciones, CTS y vacaciones) con su detalle por trabajador
     provisiones: { asientos: provisiones?.asientos || [], detalle: provisiones?.filas || [] },
     aplicacionesLiquidacion: datos.aplicacionesLiquidacion || [],
