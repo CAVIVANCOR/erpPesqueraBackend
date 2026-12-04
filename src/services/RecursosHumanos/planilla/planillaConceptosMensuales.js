@@ -87,7 +87,9 @@ export const acumularLineas = (trabajadores, incluirFila) => {
       }
       netoPorCuenta.set(resuelto.debe, (netoPorCuenta.get(resuelto.debe) || 0) + centimos);
       netoPorCuenta.set(resuelto.haber, (netoPorCuenta.get(resuelto.haber) || 0) - centimos);
-      if (!fila.conceptoPlanilla.esProvision) {
+      // Deuda tributaria solo por retenciones (AFP/ONP, 5ta) y aportes del empleador. Las cuentas por pagar al trabajador (sueldos, vacaciones,
+      // movilidad, gratificación, CTS) están en el asiento consolidado, pero NO son tributos: se pagan como deuda con el personal.
+      if (!fila.conceptoPlanilla.esProvision && esConceptoMensual(fila.conceptoPlanilla)) {
         haberTributario.set(resuelto.haber, (haberTributario.get(resuelto.haber) || 0) + centimos);
       }
     }
