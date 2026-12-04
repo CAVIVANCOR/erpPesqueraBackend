@@ -865,8 +865,9 @@ const boletaMensual = async ({ empresaId, personalId, anio, mes }) => {
             entidadPension: { select: { descripcion: true } },
           },
         },
-        conceptos: { include: { conceptoPlanilla: { select: { visibleEnBoleta: true, codigoPlame: true, orden: true } } } },
+        conceptos: { include: { conceptoPlanilla: { select: { codigo: true, visibleEnBoleta: true, codigoPlame: true, orden: true } } } },
         suspensiones: { include: { tipoSuspensionLaboral: { select: { codigoPlame: true, descripcion: true } } }, orderBy: { fechaInicio: 'asc' } },
+        contratoPersonal: { select: { remuneracionBasica: true, esJornal: true } },
       },
       orderBy: { id: 'asc' },
     });
@@ -898,6 +899,34 @@ const boletaMensual = async ({ empresaId, personalId, anio, mes }) => {
       (total, b) => total + Math.max(0, diasCubiertosReales(b) - Number(b.diasNoLaborados || 0) - Number(b.diasSubsidiados || 0)),
       0,
     );
+    // VACACIONES EN EL MES (formato R08): la remuneración vacacional vale los días reales de descanso (días × sueldo / 30) y el básico es lo que falta
+    // para completar el sueldo del mes, así que básico + vacacional = sueldo del contrato aunque cada quincena se haya pagado fija. Solo cuando el mes
+    // se cubrió completo con un mismo contrato mensual; en cualquier otro caso se muestra lo pagado tal cual.
+    const CODIGO_PLAME_BASICO = '0121';
+    const CODIGO_PLAME_VACACIONAL = '0118';
+    let ajusteBasico = 0;
+    const mismoContrato = boletas.every((b) => String(b.contratoPersonalId) === String(boletas[0].contratoPersonalId));
+    const mesCompleto = boletas.every((b) => diasCubiertosReales(b) >= Number(b.planilla.periodicidadDias || 0) && Number(b.planilla.periodicidadDias || 0) > 0);
+    const contrato = boletas[0].contratoPersonal;
+    const conceptoBasico = [...porConcepto.values()].find((c) => c.naturaleza === 'INGRESO' && c.conceptoPlanilla?.codigoPlame === CODIGO_PLAME_BASICO);
+    const conceptoVacacional = [...porConcepto.values()].find((c) => c.naturaleza === 'INGRESO' && c.conceptoPlanilla?.codigoPlame === CODIGO_PLAME_VACACIONAL);
+    // El ajuste por días reales de vacaciones (negativo, de la última quincena) no se muestra como línea aparte: en la boleta del mes forma parte del básico.
+    // Los totales no cambian porque ya lo incluyen.
+    const [claveAjuste, conceptoAjuste] = [...porConcepto.entries()].find(([, c]) => c.conceptoPlanilla?.codigo === 'AJUSTE_VACACIONES_DIAS') || [];
+    if (conceptoAjuste && conceptoBasico) {
+      conceptoBasico.monto = Math.round((Number(conceptoBasico.monto) + Number(conceptoAjuste.monto)) * 100) / 100;
+      porConcepto.delete(claveAjuste);
+    }
+    if (conceptoVacacional && Number(conceptoVacacional.monto) > 0 && mismoContrato && mesCompleto && contrato && !contrato.esJornal) {
+      const sueldoMes = Number(contrato.remuneracionBasica);
+      const basicoAjustado = Math.max(0, Math.round((sueldoMes - Number(conceptoVacacional.monto)) * 100) / 100);
+      if (conceptoBasico) {
+        ajusteBasico = Math.round((basicoAjustado - Number(conceptoBasico.monto)) * 100) / 100;
+        conceptoBasico.monto = basicoAjustado;
+      } else {
+        ajusteBasico = 0;
+      }
+    }
     const horas = boletas.map((b) => b.horasJornada);
     const fechas = boletas.map((b) => b.planilla);
     return {
@@ -921,10 +950,10 @@ const boletaMensual = async ({ empresaId, personalId, anio, mes }) => {
         // Las horas solo se suman si todas las boletas las tienen (periodos mensuales); en quincenas no se calculan
         horasJornada: horas.every((h) => h !== null && h !== undefined) ? horas.reduce((t, h) => t + Number(h), 0) : null,
         remuneracionBasica: suma('remuneracionBasica'),
-        totalIngresos: suma('totalIngresos'),
+        totalIngresos: suma('totalIngresos') + ajusteBasico,
         totalDescuentos: suma('totalDescuentos'),
         totalAportesEmpleador: suma('totalAportesEmpleador'),
-        totalNeto: suma('totalNeto'),
+        totalNeto: suma('totalNeto') + ajusteBasico,
         conceptos: [...porConcepto.values()].sort((x, y) => Number(x.conceptoPlanilla?.orden || 0) - Number(y.conceptoPlanilla?.orden || 0)),
         suspensiones: boletas.flatMap((b) => b.suspensiones),
       },

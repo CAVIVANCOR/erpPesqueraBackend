@@ -354,6 +354,39 @@ export async function calcularPlanilla(tx, planilla) {
   const horasHabil = variablesLegales.HORAS_DIA_HABIL || HORAS_DIA_HABIL_POR_DEFECTO;
   const horasSabado = variablesLegales.HORAS_SABADO ?? HORAS_SABADO_POR_DEFECTO;
 
+  // AJUSTE POR DÍAS REALES DE VACACIONES (quincenas). Las quincenas se pagan sobre el mes comercial de 30 días, pero una vacación se paga por sus días
+  // REALES (hasta 31). Cuando el descanso cruza el día 31, el básico de las quincenas más la remuneración vacacional superaría el sueldo del mes.
+  // En la quincena que CIERRA el mes (fecha fin = último día) se calcula: básico objetivo = sueldo - vacaciones del mes, y el exceso sobre el básico ya pagado
+  // se descuenta en un concepto de ajuste (negativo), de modo que el mes sume exactamente el sueldo. Necesita las boletas anteriores del mes.
+  const finDeMes = new Date(Date.UTC(fechaFin.getUTCFullYear(), fechaFin.getUTCMonth() + 1, 0));
+  const cierraMesConQuincenas = !esLiquidacion && Number(planilla.periodicidadDias) > 0 && Number(planilla.periodicidadDias) < 30
+    && indiceDia(fechaFin) === indiceDia(finDeMes)
+    && fechaInicio.getUTCFullYear() === fechaFin.getUTCFullYear() && fechaInicio.getUTCMonth() === fechaFin.getUTCMonth();
+  const boletasAnterioresDelMes = new Map();
+  if (cierraMesConQuincenas) {
+    const anteriores = await tx.planillaTrabajador.findMany({
+      where: {
+        personalId: { in: [...new Set(contratos.map((c) => c.personalId))] },
+        planilla: {
+          empresaId: planilla.empresaId,
+          tipoPlanilla: 'ORDINARIA',
+          id: planilla.id ? { not: planilla.id } : undefined,
+          fechaFin: { gte: new Date(Date.UTC(fechaFin.getUTCFullYear(), fechaFin.getUTCMonth(), 1)), lt: fechaFin },
+        },
+      },
+      select: {
+        personalId: true, contratoPersonalId: true, diasTrabajados: true, diasNoLaborados: true, diasSubsidiados: true, remuneracionBasica: true,
+        planilla: { select: { periodicidadDias: true } },
+        suspensiones: { select: { dias: true, tipoSuspensionLaboral: { select: { esDescansoVacacional: true } } } },
+      },
+    });
+    for (const b of anteriores) {
+      const lista = boletasAnterioresDelMes.get(Number(b.personalId)) || [];
+      lista.push(b);
+      boletasAnterioresDelMes.set(Number(b.personalId), lista);
+    }
+  }
+
   const boletas = [];
   for (const contrato of contratos) {
     const personal = contrato.personal;
@@ -424,6 +457,24 @@ export async function calcularPlanilla(tx, planilla) {
     const remuneracionVacacional = diasVacaciones > 0 ? redondear(redondear(totalRemuneracion) - basico) : 0;
     // La movilidad se paga completa durante las vacaciones y se descuenta solo por los días de los tipos que no la pagan (faltas...)
     const movilidadDevengada = redondear((Number(contrato.movilidadFija || 0) / baseDias) * Math.max(0, diasCubiertos - diasSinMovilidad));
+    // Ajuste por días reales de vacaciones: solo en la quincena que cierra el mes, con sueldo mensual, mismo contrato en todo el mes, todos los periodos
+    // cubiertos completos y sin faltas, subsidios ni licencias sin goce (así el único desfase es el de los días reales de las vacaciones).
+    let ajusteVacacionesExceso = 0;
+    const anterioresDelTrabajador = boletasAnterioresDelMes.get(Number(personal.id)) || [];
+    if (cierraMesConQuincenas && !contrato.esJornal && !contrato.esLocacionServicios && anterioresDelTrabajador.length > 0) {
+      const periodoCompleto = diasCubiertos === Number(planilla.periodicidadDias);
+      const anterioresValidos = anterioresDelTrabajador.every((b) => String(b.contratoPersonalId) === String(contrato.id)
+        && Number(b.diasSubsidiados) === 0
+        && Number(b.diasNoLaborados) === b.suspensiones.filter((s) => s.tipoSuspensionLaboral?.esDescansoVacacional).reduce((t, s) => t + Number(s.dias), 0)
+        && Number(b.diasTrabajados) + Number(b.diasNoLaborados) >= Number(b.planilla.periodicidadDias));
+      if (periodoCompleto && anterioresValidos && diasSubsidiados === 0 && diasSinGoce === 0 && diasFaltas === 0) {
+        const diasVacacionesMes = diasVacaciones + anterioresDelTrabajador.reduce((t, b) => t + b.suspensiones.filter((s) => s.tipoSuspensionLaboral?.esDescansoVacacional).reduce((u, s) => u + Number(s.dias), 0), 0);
+        const sueldo = Number(contrato.remuneracionBasica);
+        const basicoObjetivo = Math.max(0, redondear(sueldo - (Math.min(diasVacacionesMes, baseDias) * sueldo) / baseDias));
+        const basicoPagado = anterioresDelTrabajador.reduce((t, b) => t + Number(b.remuneracionBasica), 0) + basico;
+        ajusteVacacionesExceso = Math.max(0, redondear(basicoPagado - basicoObjetivo));
+      }
+    }
     const horasJornada = mesCalendario ? calcularHorasJornada(planilla, rango, suspensiones, horasMes, horasHabil, horasSabado, asistencia?.diasFalta) : null;
     // Tardanza: solo se muestra (no se descuenta); minutos del periodo de las marcas del reloj, para boleta y reportes
     // Con la hora de ingreso y tolerancia de su horario; el horario flexible (sin hora de ingreso) no acumula tardanza
@@ -446,6 +497,8 @@ export async function calcularPlanilla(tx, planilla) {
       ...variablesLegales,
       BASICO: basico,
       REMUNERACION_VACACIONAL: remuneracionVacacional,
+      // Exceso (positivo) pagado en el básico de las quincenas del mes por los días reales de vacaciones; el concepto AJUSTE_VACACIONES_DIAS lo resta
+      AJUSTE_VAC_EXCESO: ajusteVacacionesExceso,
       DIAS: dias,
       DIAS_LABORADOS: diasBasico,
       DIAS_VACACIONES: diasVacaciones,
