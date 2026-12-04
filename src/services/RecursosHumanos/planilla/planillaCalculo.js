@@ -594,7 +594,8 @@ export async function calcularPlanilla(tx, planilla) {
         fechaFin: s.fechaFin,
         dias: s.dias,
       })),
-      remuneracionBasica: basico,
+      // Liquidación: la boleta guarda la remuneración mensual COMPLETA del contrato (RMV del documento de liquidación), no lo calculado por días
+      remuneracionBasica: esLiquidacion ? Number(contrato.remuneracionBasica) : basico,
       totalIngresos,
       totalDescuentos,
       totalAportesEmpleador: suma('APORTE'),
