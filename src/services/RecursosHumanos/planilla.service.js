@@ -455,6 +455,13 @@ const aprobarGerencia = async (id, usuarioId) => {
               filasRetencion.push(fila);
               continue;
             }
+            // Ingreso NEGATIVO (ajuste por días reales de vacaciones): es una reducción de lo que se le debe, igual que una retención. Se descuenta de la
+            // deuda principal y no de su propio tipo de deuda (el del sueldo), que puede quedar sin ingresos en la quincena (todo el periodo de vacaciones).
+            if (fila.naturaleza === 'INGRESO' && centimos < 0) {
+              retencionesCentimos += -centimos;
+              filasRetencion.push(fila);
+              continue;
+            }
             if (!tipoDeudaId || !pasivoEsDelTrabajador) continue;
             const grupo = porTipo.get(Number(tipoDeudaId)) || { centimos: 0, filas: [] };
             if (fila.naturaleza === 'INGRESO') grupo.centimos += centimos;
