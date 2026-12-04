@@ -1,5 +1,6 @@
 import prisma from '../../config/prismaClient.js';
 import { NotFoundError, DatabaseError, ValidationError, ConflictError } from '../../utils/errors.js';
+import { sincronizarDireccionEmpresa } from '../../utils/direccionFiscalEmpresa.js';
 
 /**
  * Servicio CRUD para Empresa
@@ -201,7 +202,10 @@ const crear = async (data) => {
       fechaActualizacion: new Date()
     };
     
-    return await prisma.empresa.create({ data: empresaData });
+    const creada = await prisma.empresa.create({ data: empresaData });
+    // La dirección de la empresa en los documentos es la dirección fiscal de su entidad comercial (única verdad)
+    await sincronizarDireccionEmpresa(prisma, creada.id);
+    return await prisma.empresa.findUnique({ where: { id: creada.id } });
   } catch (err) {
     if (err instanceof ValidationError) throw err;
     if (err.code && err.code.startsWith('P')) throw new DatabaseError('Error de base de datos', err.message);
@@ -225,10 +229,10 @@ const actualizar = async (id, data) => {
     };
     
     
-    const resultado = await prisma.empresa.update({ where: { id }, data: empresaData });
-    
-    
-    return resultado;
+    await prisma.empresa.update({ where: { id }, data: empresaData });
+    // Si cambió la entidad comercial o se editó la dirección a mano, vuelve a prevalecer la dirección fiscal de la entidad
+    await sincronizarDireccionEmpresa(prisma, id);
+    return await prisma.empresa.findUnique({ where: { id } });
   } catch (err) {
     // console.error("❌ BACKEND - Error al actualizar empresa:", err);
     if (err instanceof NotFoundError || err instanceof ValidationError) throw err;

@@ -1,5 +1,6 @@
 import prisma from '../../config/prismaClient.js';
 import { NotFoundError, DatabaseError, ValidationError } from '../../utils/errors.js';
+import { sincronizarEmpresasDeEntidad } from '../../utils/direccionFiscalEmpresa.js';
 
 /**
  * Servicio CRUD para DireccionEntidad
@@ -190,6 +191,8 @@ const crear = async (data) => {
     };
     
     const resultado = await prisma.direccionEntidad.create({ data: datosConAuditoria });
+    // La dirección fiscal de la entidad de una empresa es la dirección de sus documentos: se propaga a Empresa.direccion
+    await sincronizarEmpresasDeEntidad(prisma, resultado.entidadComercialId);
     return resultado;
   } catch (err) {
     // console.error('❌ [SERVICIO] Error en crear:', err);
@@ -232,6 +235,7 @@ const actualizar = async (id, data) => {
     };
     
     const resultado = await prisma.direccionEntidad.update({ where: { id }, data: datosConAuditoria });
+    await sincronizarEmpresasDeEntidad(prisma, resultado.entidadComercialId);
     return resultado;
   } catch (err) {
     // console.error('❌ [SERVICIO] Error en actualizar:', err);
@@ -249,6 +253,7 @@ const eliminar = async (id) => {
     const existente = await prisma.direccionEntidad.findUnique({ where: { id } });
     if (!existente) throw new NotFoundError('Dirección no encontrada');
     await prisma.direccionEntidad.delete({ where: { id } });
+    await sincronizarEmpresasDeEntidad(prisma, existente.entidadComercialId);
     return true;
   } catch (err) {
     // console.error('❌ [SERVICIO] Error en eliminar:', err);
