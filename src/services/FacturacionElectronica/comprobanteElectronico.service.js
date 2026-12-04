@@ -33,10 +33,23 @@ const adjuntarEstados = async (comprobantes) => {
   const ids = [...new Set(comprobantes.flatMap((c) => [c.estadoOSEId, c.estadoSUNATId]).filter(Boolean).map(String))];
   const estados = await prisma.estadoMultiFuncion.findMany({ where: { id: { in: ids.map(BigInt) } } });
   const porId = new Map(estados.map((e) => [String(e.id), e]));
+
+  // Cuentas de la empresa emisora que se imprimen al pie del comprobante (para que el cliente sepa dónde depositar): las marcadas con
+  // CuentaCorriente.mostrarEnComprobantes, activas y que no sean tarjetas de crédito.
+  const empresaIds = [...new Set(comprobantes.map((c) => c.empresaId).filter(Boolean).map(String))];
+  const cuentasDeposito = empresaIds.length
+    ? await prisma.cuentaCorriente.findMany({
+        where: { empresaId: { in: empresaIds.map(BigInt) }, mostrarEnComprobantes: true, activa: true, tipoCuentaCorriente: { esTarjetaCredito: false } },
+        include: { banco: { select: { nombre: true } }, moneda: { select: { simbolo: true, codigoSunat: true, nombreLargo: true } } },
+        orderBy: [{ monedaId: 'asc' }, { id: 'asc' }],
+      })
+    : [];
+
   return comprobantes.map((c) => ({
     ...c,
     estadoOSE: porId.get(String(c.estadoOSEId)) || null,
     estadoSUNAT: porId.get(String(c.estadoSUNATId)) || null,
+    cuentasDeposito: cuentasDeposito.filter((q) => String(q.empresaId) === String(c.empresaId)),
     // Para la representación impresa (PDF) del comprobante: es la misma leyenda 1000 del XML
     montoEnLetras: c.moneda ? montoEnLetras(c) : null,
   }));
