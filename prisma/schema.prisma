@@ -1511,7 +1511,7 @@ model CuentaCorriente {
   // 🆕 CAMPO PARA VINCULAR CON PLAN CONTABLE
   // ========================================
   cuentaContableId        BigInt?             // Vincula esta cuenta bancaria con el Plan Contable (ej: 1041)
-
+  mostrarEnComprobantes   Boolean             @default(false)   // true = esta cuenta de la empresa se imprime al pie de los comprobantes electrónicos (para que el cliente sepa dónde depositar)
   // ========================================
   // RELACIONES EXISTENTES
   // ========================================
