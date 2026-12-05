@@ -65,6 +65,30 @@ export const resolverCuentasFila = (trabajador, fila) => {
 };
 
 /**
+ * Cuentas por pagar (Haber) de los ingresos de la boleta que están afectos a AFP/ONP, con su peso en céntimos. Un ajuste negativo resta de su cuenta
+ * y una cuenta que queda en cero o negativo no recibe retención. Es la base para repartir la retención de pensión.
+ */
+const pasivosAfectosAPension = (trabajador) => {
+  const porCuenta = new Map();
+  for (const fila of trabajador.conceptos) {
+    if (fila.naturaleza !== 'INGRESO' || !fila.conceptoPlanilla?.afectaAfpOnp || esConceptoInformativo(fila.conceptoPlanilla)) continue;
+    const resuelto = resolverCuentasFila(trabajador, fila);
+    if (resuelto.faltante) continue;
+    porCuenta.set(resuelto.haber, (porCuenta.get(resuelto.haber) || 0) + Math.round(Number(fila.monto) * 100));
+  }
+  return [...porCuenta.entries()].filter(([, peso]) => peso > 0).map(([cuentaId, peso]) => ({ cuentaId, peso }));
+};
+
+/** Reparte céntimos enteros en proporción a los pesos; el resto del redondeo va a la cuenta de mayor peso para que la suma sea exacta. */
+const repartirProporcional = (centimos, pesos) => {
+  const total = pesos.reduce((s, p) => s + p.peso, 0);
+  const partes = pesos.map((p) => ({ cuentaId: p.cuentaId, peso: p.peso, centimos: Math.floor((centimos * p.peso) / total) }));
+  const resto = centimos - partes.reduce((s, p) => s + p.centimos, 0);
+  partes.sort((a, b) => b.peso - a.peso)[0].centimos += resto;
+  return partes.map(({ cuentaId, centimos: c }) => ({ cuentaId, centimos: c }));
+};
+
+/**
  * Acumula las líneas contables de las filas que cumplan `incluirFila`.
  *  - netoPorCuenta: céntimos por cuenta (Debe positivo, Haber negativo): base del asiento.
  *  - haberTributario: céntimos acreditados por cuenta SOLO por retenciones y aportes (no provisiones): base de las deudas tributarias
@@ -88,13 +112,19 @@ export const acumularLineas = (trabajadores, incluirFila) => {
         sinCuentas.add(resuelto.faltante);
         continue;
       }
-      netoPorCuenta.set(resuelto.debe, (netoPorCuenta.get(resuelto.debe) || 0) + centimos);
+      // Retención de pensión (AFP/ONP): el Debe NO va todo a la cuenta configurada del concepto (sueldos por pagar). Se reparte entre las cuentas por
+      // pagar de los ingresos afectos que la generan (criterio de la contadora): la AFP/ONP de las vacaciones reduce 411501 y la de los sueldos, 411101.
+      // El total del asiento y el neto del trabajador no cambian; solo la cuenta del pasivo contra la que se descuenta.
+      const esRetencionPension = Boolean(fila.conceptoPlanilla.esDescuento) && String(fila.conceptoPlanilla.claveMotor || '').startsWith('PENSION_');
+      const pasivosDeIngresos = esRetencionPension ? pasivosAfectosAPension(trabajador) : [];
+      const repartoDebe = pasivosDeIngresos.length > 0 ? repartirProporcional(centimos, pasivosDeIngresos) : [{ cuentaId: resuelto.debe, centimos }];
       netoPorCuenta.set(resuelto.haber, (netoPorCuenta.get(resuelto.haber) || 0) - centimos);
       const nombreTrabajador = `${trabajador.personal?.apellidos || ''} ${trabajador.personal?.nombres || ''}`.trim();
-      origenes.push(
-        { personalId: Number(trabajador.personalId), trabajador: nombreTrabajador, cuentaId: resuelto.debe, centimos },
-        { personalId: Number(trabajador.personalId), trabajador: nombreTrabajador, cuentaId: resuelto.haber, centimos: -centimos },
-      );
+      for (const parte of repartoDebe) {
+        netoPorCuenta.set(parte.cuentaId, (netoPorCuenta.get(parte.cuentaId) || 0) + parte.centimos);
+        origenes.push({ personalId: Number(trabajador.personalId), trabajador: nombreTrabajador, cuentaId: parte.cuentaId, centimos: parte.centimos });
+      }
+      origenes.push({ personalId: Number(trabajador.personalId), trabajador: nombreTrabajador, cuentaId: resuelto.haber, centimos: -centimos });
       // Deuda tributaria solo por retenciones (AFP/ONP, 5ta) y aportes del empleador. Las cuentas por pagar al trabajador (sueldos, vacaciones,
       // movilidad, gratificación, CTS) están en el asiento consolidado, pero NO son tributos: se pagan como deuda con el personal.
       if (!fila.conceptoPlanilla.esProvision && esConceptoMensual(fila.conceptoPlanilla)) {
@@ -121,7 +151,7 @@ export const incluirTrabajadoresParaContabilidad = {
       conceptoPlanilla: {
         select: {
           id: true, codigo: true, claveMotor: true, tipoDeudaId: true, pasivoEsDelTrabajador: true,
-          esDescuento: true, esAporteEmpleador: true, esProvision: true, cuentas: true,
+          esDescuento: true, esAporteEmpleador: true, esProvision: true, afectaAfpOnp: true, cuentas: true,
           cuentaParaGratificacion: true, cuentaParaCts: true, cuentaParaVacaciones: true,
         },
       },

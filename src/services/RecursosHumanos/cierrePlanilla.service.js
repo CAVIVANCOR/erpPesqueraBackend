@@ -96,8 +96,18 @@ const cargarMes = async ({ empresaId, anio, mes }) => {
   const acumulado = acumularLineas(trabajadores, () => true);
   // Los ajustes del cierre (neteo de provisiones, adelantos de vacaciones) también se anotan por trabajador para que el detalle explique el total de cada cuenta
   const nombrePersonal = new Map(trabajadores.map((t) => [Number(t.personalId), `${t.personal?.apellidos || ''} ${t.personal?.nombres || ''}`.trim()]));
-  const anotarOrigen = (personalId, cuentaId, centimos) =>
-    acumulado.origenes.push({ personalId: Number(personalId), trabajador: nombrePersonal.get(Number(personalId)) || `Personal ${personalId}`, cuentaId, centimos });
+  // Lo que cada trabajador tiene pagado con su PROVISIÓN acumulada (vacaciones gozadas y beneficios de liquidación): reduce el gasto del asiento pero no sus
+  // ingresos de boleta. Se informa para conciliar el detalle contra las boletas (ingresos + aportes - provisión aplicada = gasto del detalle).
+  acumulado.aplicadoProvision = new Map();
+  const sumarAplicadoProvision = (personalId, centimos) =>
+    acumulado.aplicadoProvision.set(Number(personalId), (acumulado.aplicadoProvision.get(Number(personalId)) || 0) + centimos);
+  // aplicada = true marca la parte del Debe del pasivo que cancela la PROVISIÓN (vacaciones gozadas, beneficios de liquidación). Esa parte se presenta
+  // en BRUTO en el asiento (Debe: provisión aplicada / Haber: la obligación con el trabajador) y no netea contra la obligación de la misma cuenta.
+  acumulado.aplicadoPorCuenta = new Map();
+  const anotarOrigen = (personalId, cuentaId, centimos, aplicada = false) => {
+    acumulado.origenes.push({ personalId: Number(personalId), trabajador: nombrePersonal.get(Number(personalId)) || `Personal ${personalId}`, cuentaId, centimos, aplicada });
+    if (aplicada) acumulado.aplicadoPorCuenta.set(cuentaId, (acumulado.aplicadoPorCuenta.get(cuentaId) || 0) + centimos);
+  };
   // Planillas aprobadas con el criterio anterior (un asiento por planilla): contabilizarlas de nuevo duplicaría el gasto
   const submoduloPlanilla = await prisma.submoduloSistema.findFirst({ where: { nombreModeloOrigen: MODELO_ORIGEN_PLANILLA, activo: true }, select: { id: true } });
   const conAsientoPropio = submoduloPlanilla && aprobadas.length
@@ -145,7 +155,8 @@ const cargarMes = async ({ empresaId, anio, mes }) => {
         acumulado.netoPorCuenta.set(cuentas.gastoId, (acumulado.netoPorCuenta.get(cuentas.gastoId) || 0) - centimos);
         acumulado.netoPorCuenta.set(cuentas.pasivoId, (acumulado.netoPorCuenta.get(cuentas.pasivoId) || 0) + centimos);
         anotarOrigen(boleta.personalId, cuentas.gastoId, -centimos);
-        anotarOrigen(boleta.personalId, cuentas.pasivoId, centimos);
+        anotarOrigen(boleta.personalId, cuentas.pasivoId, centimos, true);
+        sumarAplicadoProvision(boleta.personalId, centimos);
       }
       aplicacionesLiquidacion.push({ personalId: Number(boleta.personalId), planillaId: Number(boleta.planillaId) });
     }
@@ -178,9 +189,9 @@ const cargarMes = async ({ empresaId, anio, mes }) => {
   const faltantesVacaciones = new Set();
   const cacheVacaciones = new Map();
   let personalDelAjuste = null;
-  const ajustar = (cuentaId, centimos) => {
+  const ajustar = (cuentaId, centimos, aplicada = false) => {
     acumulado.netoPorCuenta.set(cuentaId, (acumulado.netoPorCuenta.get(cuentaId) || 0) + centimos);
-    anotarOrigen(personalDelAjuste, cuentaId, centimos);
+    anotarOrigen(personalDelAjuste, cuentaId, centimos, aplicada);
   };
   for (const personalId of idsVacaciones) {
     personalDelAjuste = personalId;
@@ -206,7 +217,8 @@ const cargarMes = async ({ empresaId, anio, mes }) => {
     }
     if (aplicado > 0) {
       ajustar(vacaciones.gastoId, -Math.round(aplicado * 100));
-      ajustar(vacaciones.pasivoId, Math.round(aplicado * 100));
+      ajustar(vacaciones.pasivoId, Math.round(aplicado * 100), true);
+      sumarAplicadoProvision(personalId, Math.round(aplicado * 100));
     }
     if (exceso > 0) {
       ajustar(vacaciones.gastoId, -Math.round(exceso * 100));
@@ -255,15 +267,17 @@ const armarResumen = async (datos, { anio, mes, empresa }) => {
     : [];
   const infoCuenta = new Map(cuentasPlan.map((c) => [Number(c.id), c]));
 
+  // Presentación de la contadora: la provisión que cancelan las vacaciones gozadas y las liquidaciones va en BRUTO. La cuenta del pasivo (ej. 411501)
+  // lleva Debe = provisión aplicada y Haber = obligación con el trabajador, en vez de netear ambas a cero. El saldo de la cuenta no cambia
+  // (Debe - Haber = neto); solo se muestra el movimiento completo, como en el asiento de provisión de planillas de la contadora.
   const lineas = [...netoPorCuenta.entries()]
-    .filter(([, neto]) => neto !== 0)
-    .map(([cuentaId, neto]) => ({
-      cuentaId,
-      codigoCuenta: infoCuenta.get(cuentaId)?.codigoCuenta,
-      nombreCuenta: infoCuenta.get(cuentaId)?.nombreCuenta,
-      debe: neto > 0 ? neto / 100 : 0,
-      haber: neto < 0 ? -neto / 100 : 0,
-    }))
+    .flatMap(([cuentaId, neto]) => {
+      const aplicado = datos.aplicadoPorCuenta?.get(cuentaId) || 0;
+      const base = { cuentaId, codigoCuenta: infoCuenta.get(cuentaId)?.codigoCuenta, nombreCuenta: infoCuenta.get(cuentaId)?.nombreCuenta };
+      if (aplicado > 0 && aplicado - neto >= 0) return [{ ...base, debe: aplicado / 100, haber: 0 }, { ...base, debe: 0, haber: (aplicado - neto) / 100 }];
+      if (neto === 0) return [];
+      return [{ ...base, debe: neto > 0 ? neto / 100 : 0, haber: neto < 0 ? -neto / 100 : 0 }];
+    })
     .sort((a, b) => Number(a.haber > 0) - Number(b.haber > 0) || String(a.codigoCuenta).localeCompare(String(b.codigoCuenta)));
 
   // Deudas tributarias: una por cuenta acreditada por retenciones y aportes
@@ -299,16 +313,29 @@ const armarResumen = async (datos, { anio, mes, empresa }) => {
     empresaId: Number(empresa.id), anio, mes,
     planillas: planillas.map((p) => ({ id: Number(p.id), descripcion: p.descripcion, estadoId: Number(p.estadoId), cierrePlanillaId: p.cierrePlanillaId ? Number(p.cierrePlanillaId) : null })),
     lineas, deudas, totalDebe, totalHaber,
+    // Conciliación por trabajador contra sus boletas del mes: ingresos, descuentos, aportes del empleador y provisión aplicada (en soles)
+    conciliacion: (() => {
+      const porPersonal = new Map();
+      for (const t of datos.trabajadores || []) {
+        const previo = porPersonal.get(Number(t.personalId)) || { personalId: Number(t.personalId), trabajador: `${t.personal?.apellidos || ''} ${t.personal?.nombres || ''}`.trim(), ingresos: 0, descuentos: 0, aportes: 0 };
+        previo.ingresos += Number(t.totalIngresos);
+        previo.descuentos += Number(t.totalDescuentos);
+        previo.aportes += Number(t.totalAportesEmpleador);
+        porPersonal.set(Number(t.personalId), previo);
+      }
+      return [...porPersonal.values()].map((p) => ({ ...p, ingresos: Math.round(p.ingresos * 100) / 100, descuentos: Math.round(p.descuentos * 100) / 100, aportes: Math.round(p.aportes * 100) / 100, provisionAplicada: (datos.aplicadoProvision?.get(p.personalId) || 0) / 100 }));
+    })(),
     // Detalle del asiento por trabajador y cuenta (matriz del Excel): la suma por cuenta coincide con la línea del asiento. Solo informativo.
     origenes: (() => {
       const agrupado = new Map();
       for (const o of datos.origenes || []) {
-        const clave = `${o.personalId}|${o.cuentaId}`;
-        const previo = agrupado.get(clave) || { personalId: o.personalId, trabajador: o.trabajador, codigoCuenta: infoCuenta.get(o.cuentaId)?.codigoCuenta, centimos: 0 };
+        // La provisión aplicada se agrupa aparte: en el asiento va en bruto (Debe) y no se mezcla con la obligación de la misma cuenta
+        const clave = `${o.personalId}|${o.cuentaId}|${o.aplicada ? 'A' : 'N'}`;
+        const previo = agrupado.get(clave) || { personalId: o.personalId, trabajador: o.trabajador, codigoCuenta: infoCuenta.get(o.cuentaId)?.codigoCuenta, aplicada: Boolean(o.aplicada), centimos: 0 };
         previo.centimos += o.centimos;
         agrupado.set(clave, previo);
       }
-      return [...agrupado.values()].filter((o) => o.centimos !== 0).map((o) => ({ personalId: o.personalId, trabajador: o.trabajador, codigoCuenta: o.codigoCuenta, monto: o.centimos / 100 }));
+      return [...agrupado.values()].filter((o) => o.centimos !== 0).map((o) => ({ personalId: o.personalId, trabajador: o.trabajador, codigoCuenta: o.codigoCuenta, aplicada: o.aplicada, monto: o.centimos / 100 }));
     })(),
     // Asientos independientes de provisión (gratificaciones, CTS y vacaciones) con su detalle por trabajador
     provisiones: { asientos: provisiones?.asientos || [], detalle: provisiones?.filas || [] },
