@@ -362,6 +362,38 @@ export async function calcularPlanilla(tx, planilla) {
   const cierraMesConQuincenas = !esLiquidacion && Number(planilla.periodicidadDias) > 0 && Number(planilla.periodicidadDias) < 30
     && indiceDia(fechaFin) === indiceDia(finDeMes)
     && fechaInicio.getUTCFullYear() === fechaFin.getUTCFullYear() && fechaInicio.getUTCMonth() === fechaFin.getUTCMonth();
+  // SUELDO DEL MES CON CAMBIO DE CONTRATO (quincenas). Si la remuneración cambió dentro del mes (ej. 2,000 la 1ra quincena y 2,500 la 2da), el día de
+  // VACACIONES se valora con el sueldo mensual promedio ÷ 30 = ((2,000 + 2,500) / 2) / 30 = 75, y no con el contrato de cada quincena. El sueldo de cada
+  // quincena se sigue pagando con su contrato. Solo para periodicidad quincenal dentro de un mes; sin cambio de remuneración no aplica (queda undefined).
+  const remuneracionMensualPromedio = new Map();
+  const quincenaDentroDeUnMes = !esLiquidacion && Number(planilla.periodicidadDias) === 15
+    && fechaInicio.getUTCFullYear() === fechaFin.getUTCFullYear() && fechaInicio.getUTCMonth() === fechaFin.getUTCMonth();
+  if (quincenaDentroDeUnMes) {
+    const inicioMes = new Date(Date.UTC(fechaInicio.getUTCFullYear(), fechaInicio.getUTCMonth(), 1));
+    const quince = new Date(Date.UTC(fechaInicio.getUTCFullYear(), fechaInicio.getUTCMonth(), 15));
+    const ultimoDia = new Date(Date.UTC(fechaInicio.getUTCFullYear(), fechaInicio.getUTCMonth() + 1, 0));
+    const contratosDelMes = await tx.contratoPersonal.findMany({
+      where: {
+        empresaId: planilla.empresaId, activo: true, esLocacionServicios: false, periodicidadDias: 15, pagaPorTemporada: false,
+        personalId: { in: [...new Set(contratos.map((c) => c.personalId))] },
+        fechaInicio: { lte: ultimoDia },
+        OR: [{ fechaFin: null }, { fechaFin: { gte: inicioMes } }],
+      },
+      select: { personalId: true, fechaInicio: true, fechaFin: true, remuneracionBasica: true },
+    });
+    const vigenteEn = (lista, dia) => lista
+      .filter((c) => indiceDia(c.fechaInicio) <= indiceDia(dia) && (!c.fechaFin || indiceDia(c.fechaFin) >= indiceDia(dia)))
+      .sort((a, b) => indiceDia(b.fechaInicio) - indiceDia(a.fechaInicio))[0];
+    for (const personalId of new Set(contratosDelMes.map((c) => Number(c.personalId)))) {
+      const lista = contratosDelMes.filter((c) => Number(c.personalId) === personalId);
+      const primera = vigenteEn(lista, quince);
+      const segunda = vigenteEn(lista, ultimoDia);
+      if (primera && segunda && Number(primera.remuneracionBasica) !== Number(segunda.remuneracionBasica)) {
+        remuneracionMensualPromedio.set(personalId, (Number(primera.remuneracionBasica) + Number(segunda.remuneracionBasica)) / 2);
+      }
+    }
+  }
+
   const boletasAnterioresDelMes = new Map();
   if (cierraMesConQuincenas) {
     const anteriores = await tx.planillaTrabajador.findMany({
@@ -377,7 +409,7 @@ export async function calcularPlanilla(tx, planilla) {
       select: {
         personalId: true, contratoPersonalId: true, diasTrabajados: true, diasNoLaborados: true, diasSubsidiados: true, remuneracionBasica: true,
         planilla: { select: { periodicidadDias: true } },
-        suspensiones: { select: { dias: true, tipoSuspensionLaboral: { select: { esDescansoVacacional: true } } } },
+        suspensiones: { select: { dias: true, tipoSuspensionLaboral: { select: { esDescansoVacacional: true, esSubsidio: true, conGoceRemuneracion: true } } } },
       },
     });
     for (const b of anteriores) {
@@ -450,7 +482,10 @@ export async function calcularPlanilla(tx, planilla) {
 
     const tarifaDia = contrato.esJornal ? Number(contrato.remuneracionBasica) : Number(contrato.remuneracionBasica) / baseDias;
     const totalBasico = tarifaDia * diasBasico;
-    const totalVacacional = tarifaDia * diasVacaciones;
+    // Con cambio de remuneración en el mes, el día de vacaciones vale el sueldo mensual promedio ÷ días base (ver remuneracionMensualPromedio)
+    const remuneracionPromedioMes = remuneracionMensualPromedio.get(Number(personal.id));
+    const tarifaDiaVacacion = remuneracionPromedioMes && !contrato.esJornal ? remuneracionPromedioMes / baseDias : tarifaDia;
+    const totalVacacional = tarifaDiaVacacion * diasVacaciones;
     const totalRemuneracion = remuneracionDelDestino(contrato, totalBasico + totalVacacional);
     const proporcionBasico = totalBasico + totalVacacional > 0 ? totalBasico / (totalBasico + totalVacacional) : 1;
     const basico = redondear(totalRemuneracion * proporcionBasico);
@@ -463,13 +498,17 @@ export async function calcularPlanilla(tx, planilla) {
     const anterioresDelTrabajador = boletasAnterioresDelMes.get(Number(personal.id)) || [];
     if (cierraMesConQuincenas && !contrato.esJornal && !contrato.esLocacionServicios && anterioresDelTrabajador.length > 0) {
       const periodoCompleto = diasCubiertos === Number(planilla.periodicidadDias);
-      const anterioresValidos = anterioresDelTrabajador.every((b) => String(b.contratoPersonalId) === String(contrato.id)
+      // Un cambio de contrato en el mes solo es válido si hay sueldo mensual promedio calculado (remuneracionPromedioMes); si no, el mismo contrato todo el mes
+      const diasSinGoceDe = (b) => b.suspensiones
+        .filter((s) => !s.tipoSuspensionLaboral?.esDescansoVacacional && !s.tipoSuspensionLaboral?.esSubsidio && !s.tipoSuspensionLaboral?.conGoceRemuneracion)
+        .reduce((t, s) => t + Number(s.dias), 0);
+      const anterioresValidos = anterioresDelTrabajador.every((b) => (remuneracionPromedioMes !== undefined || String(b.contratoPersonalId) === String(contrato.id))
         && Number(b.diasSubsidiados) === 0
-        && Number(b.diasNoLaborados) === b.suspensiones.filter((s) => s.tipoSuspensionLaboral?.esDescansoVacacional).reduce((t, s) => t + Number(s.dias), 0)
+        && diasSinGoceDe(b) === 0
         && Number(b.diasTrabajados) + Number(b.diasNoLaborados) >= Number(b.planilla.periodicidadDias));
       if (periodoCompleto && anterioresValidos && diasSubsidiados === 0 && diasSinGoce === 0 && diasFaltas === 0) {
         const diasVacacionesMes = diasVacaciones + anterioresDelTrabajador.reduce((t, b) => t + b.suspensiones.filter((s) => s.tipoSuspensionLaboral?.esDescansoVacacional).reduce((u, s) => u + Number(s.dias), 0), 0);
-        const sueldo = Number(contrato.remuneracionBasica);
+        const sueldo = remuneracionPromedioMes !== undefined ? remuneracionPromedioMes : Number(contrato.remuneracionBasica);
         const basicoObjetivo = Math.max(0, redondear(sueldo - (Math.min(diasVacacionesMes, baseDias) * sueldo) / baseDias));
         const basicoPagado = anterioresDelTrabajador.reduce((t, b) => t + Number(b.remuneracionBasica), 0) + basico;
         ajusteVacacionesExceso = Math.max(0, redondear(basicoPagado - basicoObjetivo));
