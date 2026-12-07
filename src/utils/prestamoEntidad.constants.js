@@ -25,6 +25,7 @@ export const CUENTAS_PRESTAMO_ENTIDAD = {
   },
   OTORGADO: {
     accionista: { 1: "142211", 2: "142212" },
-    tercero: { 1: "171111", 2: "171112" },
+    // Préstamo otorgado a un tercero: solo 169901 (soles), otras cuentas por cobrar diversas. No hay cuenta en dólares: la operación se rechaza con un aviso
+    tercero: { 1: "169901" },
   },
 };

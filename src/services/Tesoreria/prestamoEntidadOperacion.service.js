@@ -30,8 +30,8 @@ import prestamoEntidadService, { crearConNumero, num, r2 } from "./prestamoEntid
  *     DESEMBOLSO = INGRESO  DEBE banco / HABER 441111-2 (accionista) o 461101-2 (tercero)
  *     PAGO       = EGRESO   DEBE 441111-2 o 461101-2 / HABER banco
  *   OTORGADO (la empresa es acreedora)
- *     DESEMBOLSO = EGRESO   DEBE 142211-2 (accionista) o 171111-2 (tercero) / HABER banco
- *     COBRO      = INGRESO  DEBE banco / HABER 142211-2 o 171111-2
+ *     DESEMBOLSO = EGRESO   DEBE 142211-2 (accionista) o 169901 (tercero, solo soles) / HABER banco
+ *     COBRO      = INGRESO  DEBE banco / HABER 142211-2 o 169901
  *
  * La cuenta bancaria debe ser de la empresa del préstamo y estar en la moneda del préstamo. Si la moneda es
  * extranjera, el tipo de cambio de la fecha convierte los asientos a soles.
@@ -156,6 +156,13 @@ async function procesar(datos, operacion) {
       // ── 4. Datos contables ──
       const codigoCuentaPrestamo = CUENTAS_PRESTAMO_ENTIDAD[sentido][esAccionista ? "accionista" : "tercero"][monedaId];
       if (!codigoCuentaPrestamo) throw new ValidationError(`No hay cuenta contable de préstamos definida para la moneda ${cuenta.moneda.codigoSunat}.`);
+      // Aviso específico si la cuenta del préstamo no está creada o está inactiva (antes que el aviso genérico de obtenerCuentas)
+      const cuentaPrestamoExiste = await tx.planCuentasContable.findFirst({ where: { codigoCuenta: codigoCuentaPrestamo, activo: true }, select: { id: true } });
+      if (!cuentaPrestamoExiste) {
+        throw new ValidationError(
+          `La cuenta contable ${codigoCuentaPrestamo} (préstamo ${sentido === SENTIDO.OTORGADO ? "otorgado a" : "recibido de"} ${esAccionista ? "accionista" : "tercero"} en ${cuenta.moneda.codigoSunat}) no existe o está inactiva en el plan de cuentas. Créela o actívela en Contabilidad > Plan de Cuentas y vuelva a registrar el préstamo.`,
+        );
+      }
       const codigos = [codigoCuentaPrestamo];
       if (itf > 0) codigos.push(CODIGOS_CUENTAS_ITF_COMISION.ITF);
       if (comision > 0) codigos.push(CODIGOS_CUENTAS_ITF_COMISION.COMISIONES_BANCARIAS);
