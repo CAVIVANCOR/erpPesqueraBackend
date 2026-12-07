@@ -17,5 +17,6 @@ router.get('/:id', controller.obtenerPorId);
 router.put('/:id', controller.actualizar);
 router.post('/:id/aprobar', controller.aprobar);
 router.post('/:id/anular', controller.anular);
+router.delete('/:id', controller.eliminar);
 
 export default router;

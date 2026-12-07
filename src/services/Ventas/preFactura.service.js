@@ -2672,6 +2672,12 @@ const generarComprobanteElectronico = async (preFacturaId) => {
         }
       }
 
+      // Guía de remisión del comprobante: número SUNAT de la guía del movimiento de salida de almacén de la venta
+      const movimientoSalida = preFactura.movSalidaAlmacenId
+        ? await tx.movimientoAlmacen.findUnique({ where: { id: preFactura.movSalidaAlmacenId }, select: { numGuiaSunat: true } })
+        : null;
+      const guiaRemisionSalida = movimientoSalida?.numGuiaSunat?.trim().toUpperCase() || null;
+
       const comprobanteElectronico = await tx.comprobanteElectronico.create({
         data: {
           // Origen
@@ -2703,6 +2709,10 @@ const generarComprobanteElectronico = async (preFacturaId) => {
           razonSocialCliente: preFactura.cliente.razonSocial || "",
           direccionCliente: direccionClienteFiscal || "Sin dirección",
           emailCliente: preFactura.cliente.email,
+          // Referencias que se imprimen y viajan en el XML: la orden de compra es el "N° Dcmto Ref." de la venta y la guía de remisión es la
+          // guía SUNAT del movimiento de salida de almacén relacionado (movSalidaAlmacenId)
+          ordenCompra: preFactura.nroLiquidacionFacturacion?.trim() || null,
+          guiaRemision: guiaRemisionSalida,
           // Moneda
           monedaId: preFactura.monedaId,
           tipoCambio: preFactura.tipoCambio || 1.0,

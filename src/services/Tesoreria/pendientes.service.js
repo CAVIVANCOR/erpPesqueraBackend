@@ -1718,6 +1718,29 @@ const obtenerResumen = async (empresaId = null) => {
     });
 
     // ========================================
+    // PRÉSTAMOS AL PERSONAL: desembolsos pendientes (APROBADOS) y cuotas por cobrar (de préstamos DESEMBOLSADOS)
+    // ========================================
+    const prestamosPersonalDesembolsosAgrupados = await prisma.prestamoPersonal.groupBy({
+      by: ['monedaId'],
+      where: { ...where, estadoId: await estadoPrestamoPersonal(ESTADO_PRESTAMO_PERSONAL.APROBADO) },
+      _sum: { montoPrestamo: true },
+      _count: { id: true },
+    });
+    const cuotasPersonalResumen = await prisma.cuotaPrestamoPersonal.findMany({
+      where: { saldoPendiente: { gt: 0 }, prestamo: { ...where, estadoId: await estadoPrestamoPersonal(ESTADO_PRESTAMO_PERSONAL.DESEMBOLSADO) } },
+      select: { saldoPendiente: true, prestamo: { select: { monedaId: true } } },
+    });
+    const cuotasPersonalPorMoneda = new Map();
+    for (const c of cuotasPersonalResumen) {
+      const clave = String(c.prestamo.monedaId);
+      const acumulado = cuotasPersonalPorMoneda.get(clave) || { monedaId: c.prestamo.monedaId, total: 0, cantidad: 0 };
+      acumulado.total += Number(c.saldoPendiente);
+      acumulado.cantidad += 1;
+      cuotasPersonalPorMoneda.set(clave, acumulado);
+    }
+    const prestamosPersonalCuotasAgrupadas = [...cuotasPersonalPorMoneda.values()].map((g) => ({ ...g, total: Math.round(g.total * 100) / 100 }));
+
+    // ========================================
     // ASIGNACIONES PENDIENTES (Entregas a Rendir)
     // ========================================
     const asignacionesAgrupadas = await prisma.detMovsEntregaRendir.groupBy({
@@ -1821,6 +1844,8 @@ const obtenerResumen = async (empresaId = null) => {
         ...deudasTributariasAgrupadas.map((g) => g.monedaId),  // ✅ AGREGAR
         ...prestamosCuotasAgrupadas.map((g) => g.monedaId),
         ...prestamosDesembolsosAgrupados.map((g) => g.monedaId),
+        ...prestamosPersonalDesembolsosAgrupados.map((g) => g.monedaId),
+        ...prestamosPersonalCuotasAgrupadas.map((g) => g.monedaId),
         ...asignacionesAgrupadas.map((g) => g.monedaId),
         ...gastosDirectosAgrupados.map((g) => g.monedaId),
         ...cxcVencidas.map((g) => g.monedaId),
@@ -1880,6 +1905,16 @@ const obtenerResumen = async (empresaId = null) => {
         moneda: monedas.find((m) => m.id === g.monedaId),
         total: g._sum.montoDesembolsado,
         cantidad: g._count.id,
+      })),
+      prestamosPersonalDesembolsos: prestamosPersonalDesembolsosAgrupados.map((g) => ({
+        moneda: monedas.find((m) => m.id === g.monedaId),
+        total: g._sum.montoPrestamo,
+        cantidad: g._count.id,
+      })),
+      prestamosPersonalCuotas: prestamosPersonalCuotasAgrupadas.map((g) => ({
+        moneda: monedas.find((m) => m.id === g.monedaId),
+        total: g.total,
+        cantidad: g.cantidad,
       })),
       vencidos: {
         cobrar: cxcVencidas.map((g) => ({

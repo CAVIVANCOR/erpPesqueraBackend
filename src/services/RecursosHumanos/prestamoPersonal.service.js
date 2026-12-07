@@ -441,6 +441,28 @@ const anular = async (id, usuarioId = null) => {
 };
 
 /**
+ * Elimina un préstamo con todas sus cuotas. Solo si no dejó rastro contable ni de caja: sin desembolso en Tesorería (movimiento y asiento) y sin
+ * cobros de cuotas. Un préstamo desembolsado o con cobros primero se revierte en Tesorería; uno de saldo inicial sin cobros sí se puede eliminar.
+ */
+const eliminar = async (id) => {
+  try {
+    const prestamo = await obtenerOFallar(id);
+    if (prestamo.movimientoCajaDesembolsoId || prestamo.asientoDesembolsoId) {
+      throw new ConflictError(`El préstamo ${prestamo.numeroPrestamo} ya se desembolsó en Tesorería: revierta primero la operación del desembolso para poder eliminarlo.`);
+    }
+    const cobros = await prisma.cobroCuotaPrestamoPersonal.count({ where: { cuota: { prestamoPersonalId: prestamo.id } } });
+    if (cobros > 0) {
+      throw new ConflictError(`El préstamo ${prestamo.numeroPrestamo} tiene ${cobros} cobro(s) de cuotas registrado(s): revierta primero esos cobros para poder eliminarlo.`);
+    }
+    // Las cuotas se eliminan en cascada con el préstamo
+    await prisma.prestamoPersonal.delete({ where: { id: prestamo.id } });
+    return { eliminado: true, id: prestamo.id, numeroPrestamo: prestamo.numeroPrestamo };
+  } catch (err) {
+    manejarError(err, 'eliminar el préstamo al personal');
+  }
+};
+
+/**
  * Saldo pendiente de los préstamos desembolsados de un trabajador, por moneda. Lo usa la liquidación para descontarlo.
  */
 const saldoPendienteDePersonal = async (personalId, db = prisma) => {
@@ -452,4 +474,4 @@ const saldoPendienteDePersonal = async (personalId, db = prisma) => {
   return prestamos;
 };
 
-export default { listar, obtenerPorId, simularCronograma, crear, actualizar, aprobar, anular, saldoPendienteDePersonal, obtenerPoliticas };
+export default { listar, obtenerPorId, simularCronograma, crear, actualizar, aprobar, anular, eliminar, saldoPendienteDePersonal, obtenerPoliticas };
