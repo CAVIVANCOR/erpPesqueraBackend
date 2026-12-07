@@ -2710,7 +2710,13 @@ const generarComprobanteElectronico = async (preFacturaId) => {
           ...lineasComprobante.totales,
           // Condiciones de pago
           formaPagoId: preFactura.formaPagoId || Number(1),
-          montoPendientePago: Number(preFactura.total),
+          // Monto neto pendiente de pago (SUNAT): total menos detracción y retención. Es el que declara el XML en la forma de pago al crédito y
+          // la suma de las cuotas debe ser igual a este importe (la cuota única de abajo se calcula con la misma fórmula).
+          montoPendientePago: Math.round(
+            (Number(preFactura.total) -
+              (preFactura.aplicaDetraccion ? Number(preFactura.montoDetraccion || 0) : 0) -
+              (preFactura.aplicaRetencion ? Number(preFactura.montoRetencion || 0) : 0)) * 100,
+          ) / 100,
           // Detracción / retención / percepción
           sujetoDetraccion: Boolean(preFactura.aplicaDetraccion),
           codigoDetraccion: preFactura.aplicaDetraccion ? preFactura.tipoDetraccion?.codigo || null : null,
