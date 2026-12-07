@@ -1,6 +1,8 @@
 import { ValidationError } from '../../../utils/errors.js';
 import { CARGOS_PESCADOR_IDS } from '../../../utils/planilla.constants.js';
 import { evaluarFormula } from './evaluadorFormula.js';
+import { estadoPorDescripcion as estadoPrestamoPersonal } from '../prestamoPersonal.service.js';
+import { ESTADO_PRESTAMO_PERSONAL } from '../../../utils/prestamoPersonal.constants.js';
 import { RUTINAS_PLANILLA } from './rutinasPlanilla.js';
 import parametroLegalService from '../parametroLegal.service.js';
 import tarifaEntidadPensionService from '../tarifaEntidadPension.service.js';
@@ -394,6 +396,17 @@ export async function calcularPlanilla(tx, planilla) {
     }
   }
 
+  // Liquidación: el saldo pendiente de los préstamos al personal (en soles) se descuenta de lo que se le paga (concepto PRESTAMO_PERSONAL_LIQUIDACION)
+  const saldoPrestamoPersonal = new Map();
+  if (esLiquidacion) {
+    const desembolsado = await estadoPrestamoPersonal(ESTADO_PRESTAMO_PERSONAL.DESEMBOLSADO, tx);
+    const prestamos = await tx.prestamoPersonal.findMany({
+      where: { personalId: { in: [...new Set(contratos.map((c) => c.personalId))] }, estadoId: desembolsado, saldoPendiente: { gt: 0 }, moneda: { codigoSunat: 'PEN' } },
+      select: { personalId: true, saldoPendiente: true },
+    });
+    for (const p of prestamos) saldoPrestamoPersonal.set(Number(p.personalId), redondear((saldoPrestamoPersonal.get(Number(p.personalId)) || 0) + Number(p.saldoPendiente)));
+  }
+
   const boletasAnterioresDelMes = new Map();
   if (cierraMesConQuincenas) {
     const anteriores = await tx.planillaTrabajador.findMany({
@@ -561,6 +574,8 @@ export async function calcularPlanilla(tx, planilla) {
       ES_LOCACION: contrato.esLocacionServicios ? 1 : 0,
       // Planilla de liquidación (cese): los conceptos *_TRUNCA suman lo ya provisionado (PROV_ACUM_*) y la parte del mes que no se provisionó
       ES_LIQUIDACION: esLiquidacion ? 1 : 0,
+      // Saldo de préstamos al personal por descontar en la liquidación (soles); el concepto lo limita a lo que se le paga
+      SALDO_PRESTAMO_PERSONAL: saldoPrestamoPersonal.get(Number(personal.id)) || 0,
       PROV_ACUM_GRATIFICACION: provisionAcumulada.get(Number(personal.id))?.GRATIFICACION || 0,
       PROV_ACUM_BONIFICACION: provisionAcumulada.get(Number(personal.id))?.BONIFICACION || 0,
       PROV_ACUM_CTS: provisionAcumulada.get(Number(personal.id))?.CTS || 0,

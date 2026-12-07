@@ -10,6 +10,7 @@ import {
 } from '../../utils/planilla.constants.js';
 import periodoContableService from '../Contabilidad/periodoContable.service.js';
 import provisionBeneficioService from './provisionBeneficio.service.js';
+import { aplicarDescuentoLiquidacion } from '../Tesoreria/prestamoPersonalTesoreria.service.js';
 import { calcularPlanilla } from './planilla/planillaCalculo.js';
 import {
   acumularLineas,
@@ -527,6 +528,11 @@ const aprobarGerencia = async (id, usuarioId) => {
         if (planilla.tipoPlanilla === 'LIQUIDACION') {
           for (const trabajador of trabajadores) {
             await provisionBeneficioService.canjearDeudasInicialesPorLiquidacion(tx, { personalId: trabajador.personalId, planillaId: planilla.id }, usuarioId);
+            // El descuento del saldo de préstamos al personal cancela sus cuotas
+            const descuentoPrestamo = trabajador.conceptos.find((c) => c.conceptoPlanilla?.codigo === 'PRESTAMO_PERSONAL_LIQUIDACION');
+            if (descuentoPrestamo) {
+              await aplicarDescuentoLiquidacion(tx, { personalId: trabajador.personalId, planillaId: planilla.id, monto: Number(descuentoPrestamo.monto), fecha: planilla.fechaFin }, usuarioId);
+            }
           }
         }
 

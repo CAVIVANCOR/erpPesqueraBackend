@@ -15,6 +15,8 @@ import {
   ESTADOS_CUOTA_PRESTAMO_ABIERTAS,
 } from "../../utils/estados.constants.js";
 import { esPrestamoWarrant } from "../../utils/warrant.constants.js";
+import { estadoPorDescripcion as estadoPrestamoPersonal } from "../RecursosHumanos/prestamoPersonal.service.js";
+import { ESTADO_PRESTAMO_PERSONAL } from "../../utils/prestamoPersonal.constants.js";
 /**
  * Servicio para consulta de documentos pendientes de cobro y pago
  * Para vista de Tesorería - Pendientes
@@ -1056,6 +1058,97 @@ const listarPendientes = async (filtros = {}) => {
     }
 
     // ========================================
+    // PRÉSTAMOS AL PERSONAL: desembolsos pendientes (APROBADOS) y cuotas por cobrar (de préstamos DESEMBOLSADOS)
+    // ========================================
+    const incluirPrestamoPersonal = {
+      empresa: { select: { id: true, razonSocial: true, ruc: true } },
+      moneda: { select: { id: true, simbolo: true, codigoSunat: true } },
+      personal: { select: { id: true, nombres: true, apellidos: true, numeroDocumento: true, enlaceEntidadComercialId: true } },
+    };
+    const filtroPrestamoPersonal = {};
+    if (empresaId) filtroPrestamoPersonal.empresaId = Number(empresaId);
+    if (monedaId) filtroPrestamoPersonal.monedaId = Number(monedaId);
+    let desembolsosPersonal = [];
+    let cuotasPersonal = [];
+    if (tipoDeuda === TIPO_DEUDA_TESORERIA.PRESTAMOS_PERSONAL_DESEMBOLSOS) {
+      desembolsosPersonal = await prisma.prestamoPersonal.findMany({
+        where: { ...filtroPrestamoPersonal, estadoId: await estadoPrestamoPersonal(ESTADO_PRESTAMO_PERSONAL.APROBADO) },
+        include: { ...incluirPrestamoPersonal, cuotas: { orderBy: { numeroCuota: 'asc' }, select: { fechaVencimiento: true } } },
+        orderBy: { id: 'asc' },
+      });
+    }
+    if (tipoDeuda === TIPO_DEUDA_TESORERIA.PRESTAMOS_PERSONAL_CUOTAS) {
+      const filtroVencimientoCuota = construirFiltroVencimiento(vencimiento);
+      cuotasPersonal = await prisma.cuotaPrestamoPersonal.findMany({
+        where: {
+          saldoPendiente: { gt: 0 },
+          prestamo: { ...filtroPrestamoPersonal, estadoId: await estadoPrestamoPersonal(ESTADO_PRESTAMO_PERSONAL.DESEMBOLSADO) },
+          ...(filtroVencimientoCuota ? { fechaVencimiento: filtroVencimientoCuota } : {}),
+        },
+        include: { prestamo: { include: incluirPrestamoPersonal } },
+        orderBy: { fechaVencimiento: 'asc' },
+      });
+    }
+    const personalComoEntidad = (personal) => ({
+      id: personal?.id,
+      razonSocial: `${personal?.apellidos || ''} ${personal?.nombres || ''}`.trim(),
+      numeroDocumento: personal?.numeroDocumento,
+      tipo: 'Personal',
+    });
+    const desembolsosPersonalConsolidados = desembolsosPersonal.map((prestamo) => ({
+      id: `prestamo-personal-desembolso-${prestamo.id}`,
+      tipo: 'EGRESO',
+      tipoDocumento: 'DESEMBOLSO_PRESTAMO_PERSONAL',
+      origen: 'Préstamo Personal - Desembolso',
+      origenId: prestamo.id,
+      documentoNumero: `${prestamo.numeroPrestamo} - Desembolso`,
+      documentoTipo: 'Desembolso de Préstamo al Personal',
+      entidadComercial: personalComoEntidad(prestamo.personal),
+      personal: { id: prestamo.personal?.id, nombreCompleto: personalComoEntidad(prestamo.personal).razonSocial, enlaceEntidadComercialId: prestamo.personal?.enlaceEntidadComercialId },
+      empresa: prestamo.empresa,
+      fechaEmision: prestamo.aprobadoEn || prestamo.fechaSolicitud,
+      // Se desembolsa antes de la primera cuota; es la fecha límite razonable que se muestra como vencimiento
+      fechaVencimiento: prestamo.fechaPrimeraCuota,
+      moneda: prestamo.moneda,
+      montoTotal: prestamo.montoPrestamo,
+      montoPagado: 0,
+      saldoPendiente: prestamo.montoPrestamo,
+      estado: { id: prestamo.estadoId, descripcion: 'APROBADO', severityColor: 'info' },
+      ultimoPago: null,
+      movimientoCajaId: null,
+      esDesembolsoPrestamoPersonal: true,
+      esGerencial: false,
+      esSaldoInicial: false,
+      prestamoPersonal: { id: prestamo.id, numeroPrestamo: prestamo.numeroPrestamo, numeroCuotas: prestamo.numeroCuotas, periodicidadDias: prestamo.periodicidadDias, ultimaCuota: prestamo.cuotas?.[prestamo.cuotas.length - 1]?.fechaVencimiento || null },
+    }));
+    const cuotasPersonalConsolidadas = cuotasPersonal.map((cuota) => ({
+      id: `prestamo-personal-cuota-${cuota.id}`,
+      tipo: 'INGRESO',
+      tipoDocumento: 'CUOTA_PRESTAMO_PERSONAL',
+      origen: 'Préstamo Personal - Cuota',
+      origenId: cuota.id,
+      documentoNumero: `${cuota.prestamo.numeroPrestamo} - Cuota ${cuota.numeroCuota}/${cuota.prestamo.numeroCuotas}`,
+      documentoTipo: 'Cuota de Préstamo al Personal',
+      entidadComercial: personalComoEntidad(cuota.prestamo.personal),
+      personal: { id: cuota.prestamo.personal?.id, nombreCompleto: personalComoEntidad(cuota.prestamo.personal).razonSocial, enlaceEntidadComercialId: cuota.prestamo.personal?.enlaceEntidadComercialId },
+      empresa: cuota.prestamo.empresa,
+      fechaEmision: cuota.prestamo.fechaDesembolso,
+      fechaVencimiento: cuota.fechaVencimiento,
+      moneda: cuota.prestamo.moneda,
+      montoTotal: cuota.montoCuota,
+      montoPagado: cuota.montoCobrado,
+      saldoPendiente: cuota.saldoPendiente,
+      estado: { id: cuota.estadoId, descripcion: Number(cuota.montoCobrado) > 0 ? 'PARCIAL' : 'PENDIENTE', severityColor: Number(cuota.montoCobrado) > 0 ? 'info' : 'warning' },
+      ultimoPago: null,
+      movimientoCajaId: null,
+      esCuotaPrestamoPersonal: true,
+      esGerencial: false,
+      esSaldoInicial: false,
+      cuotaPrestamoPersonal: { id: cuota.id, numeroCuota: cuota.numeroCuota, prestamoPersonalId: cuota.prestamoPersonalId },
+      prestamoPersonal: { id: cuota.prestamo.id, numeroPrestamo: cuota.prestamo.numeroPrestamo, monedaId: cuota.prestamo.monedaId, personalId: cuota.prestamo.personalId, empresaId: cuota.prestamo.empresaId },
+    }));
+
+    // ========================================
     // TRANSFORMAR CxC A FORMATO CONSOLIDADO
     // ========================================
     // Concepto de las ventas para la glosa "Cobro de fact. {NumDoc} por venta de {Concepto}" del
@@ -1486,6 +1579,8 @@ const listarPendientes = async (filtros = {}) => {
       ...deudasTributariasConsolidadas,
       ...cuotasPrestamoConsolidadas,
       ...desembolsosPrestamoConsolidados,
+      ...desembolsosPersonalConsolidados,
+      ...cuotasPersonalConsolidadas,
     ];
     pendientes.sort((a, b) => new Date(a.fechaVencimiento) - new Date(b.fechaVencimiento));
 

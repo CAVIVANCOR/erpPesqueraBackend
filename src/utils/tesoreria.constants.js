@@ -67,6 +67,9 @@ export const TIPO_DEUDA_TESORERIA = {
   // Préstamos bancarios (operaciones de caja): desembolsos pendientes (ingreso) y cuotas pendientes (egreso)
   PRESTAMOS_DESEMBOLSOS: 'PRESTAMOS_DESEMBOLSOS',
   PRESTAMOS_CUOTAS: 'PRESTAMOS_CUOTAS',
+  // Préstamos al personal (sin interés): desembolsos pendientes (egreso) y cuotas por cobrar (ingreso)
+  PRESTAMOS_PERSONAL_DESEMBOLSOS: 'PRESTAMOS_PERSONAL_DESEMBOLSOS',
+  PRESTAMOS_PERSONAL_CUOTAS: 'PRESTAMOS_PERSONAL_CUOTAS',
 };
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -587,6 +590,16 @@ export const LABELS_TIPO_DEUDA = {
     label: 'Cuotas Préstamos',
     severity: 'danger',
     icon: 'pi pi-wallet',
+  },
+  [TIPO_DEUDA_TESORERIA.PRESTAMOS_PERSONAL_DESEMBOLSOS]: {
+    label: 'Desembolsos Préstamos Personal',
+    severity: 'warning',
+    icon: 'pi pi-user-minus',
+  },
+  [TIPO_DEUDA_TESORERIA.PRESTAMOS_PERSONAL_CUOTAS]: {
+    label: 'Cuotas Préstamos Personal',
+    severity: 'info',
+    icon: 'pi pi-user-plus',
   },
 };
 

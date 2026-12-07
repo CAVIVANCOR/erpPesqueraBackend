@@ -18,6 +18,9 @@ import prestamoRelacionadoService from "./prestamoRelacionado.service.js";
 import prestamoEntidadService from "./prestamoEntidad.service.js";
 import { recalcularLetra } from "./pagoLetraCambioEspecializado.service.js";
 import { obtenerIdTipoPorRolSinValidar } from "./tipoMovimientoSistema.service.js";
+import { recalcularPrestamo as recalcularPrestamoPersonal } from "./prestamoPersonalTesoreria.service.js";
+import { estadoPorDescripcion as estadoPrestamoPersonal } from "../RecursosHumanos/prestamoPersonal.service.js";
+import { ESTADO_PRESTAMO_PERSONAL } from "../../utils/prestamoPersonal.constants.js";
 
 /**
  * ════════════════════════════════════════════════════════════════════════════
@@ -249,6 +252,8 @@ async function cargarOperacion(db, parametros) {
     prestamosRelDesembolso,
     pagosPrestamoEnt,
     prestamosEntDesembolso,
+    prestamosPersonalDesembolso,
+    cobrosPrestamoPersonal,
     asientos,
     saldos,
     conciliaciones,
@@ -318,6 +323,9 @@ async function cargarOperacion(db, parametros) {
       include: { prestamoEntidad: true },
     }),
     db.prestamoEntidad.findMany({ where: { movimientoCajaDesembolsoId: enMovimientos } }),
+    // Préstamos al personal: el desembolso y los cobros por pago al banco (los cruces contra el sueldo no tienen caja y se revierten aparte)
+    db.prestamoPersonal.findMany({ where: { movimientoCajaDesembolsoId: enMovimientos } }),
+    db.cobroCuotaPrestamoPersonal.findMany({ where: { movimientoCajaId: enMovimientos, revertido: false }, include: { cuota: { include: { prestamo: true } } } }),
     db.asientoContable.findMany({
       where: { submoduloOrigenId: submoduloCaja?.id ?? BigInt(SUBMODULO_MOVIMIENTOS_CAJA_DEFECTO), procesoOrigenId: enMovimientos },
       include: { periodoContable: { select: { id: true, estadoId: true, nombrePeriodo: true } } },
@@ -386,6 +394,8 @@ async function cargarOperacion(db, parametros) {
     prestamosRelDesembolso,
     pagosPrestamoEnt,
     prestamosEntDesembolso,
+    prestamosPersonalDesembolso,
+    cobrosPrestamoPersonal,
     asientos,
     saldos,
     conciliaciones,
@@ -798,6 +808,36 @@ async function analizar(db, ctx) {
     });
   }
 
+  // ── Préstamos al personal ───────────────────────────────────────────────
+  const gruposCobroPersonal = new Map();
+  for (const cobro of ctx.cobrosPrestamoPersonal) {
+    const id = clave(cobro.cuota.prestamoPersonalId);
+    if (!gruposCobroPersonal.has(id)) gruposCobroPersonal.set(id, { prestamo: cobro.cuota.prestamo, aplicado: 0 });
+    gruposCobroPersonal.get(id).aplicado = r2(gruposCobroPersonal.get(id).aplicado + num(cobro.monto));
+  }
+  for (const { prestamo, aplicado } of gruposCobroPersonal.values()) {
+    prestamos.push({
+      id: prestamo.id,
+      etiqueta: "Préstamo al personal",
+      numeroPrestamo: prestamo.numeroPrestamo,
+      accion: `Se anula el cobro de ${aplicado.toFixed(2)}: las cuotas vuelven a estar pendientes y el saldo del préstamo sube en ese importe`,
+    });
+  }
+  for (const prestamo of ctx.prestamosPersonalDesembolso) {
+    const cobros = await db.cobroCuotaPrestamoPersonal.count({
+      where: { cuota: { prestamoPersonalId: prestamo.id }, revertido: false, id: { notIn: ctx.cobrosPrestamoPersonal.map((c) => c.id) } },
+    });
+    if (cobros > 0) {
+      bloqueos.push(`El préstamo al personal N° ${prestamo.numeroPrestamo} ya tiene ${cobros} cobro(s) de cuotas: primero revierta esos cobros.`);
+    }
+    prestamos.push({
+      id: prestamo.id,
+      etiqueta: "Préstamo al personal",
+      numeroPrestamo: prestamo.numeroPrestamo,
+      accion: "El préstamo vuelve a APROBADO (sin desembolso) y puede desembolsarse de nuevo",
+    });
+  }
+
   // ── Entregas a rendir (asignaciones) ────────────────────────────────────
   const asignaciones = [];
   for (const detMov of ctx.detMovs) {
@@ -1077,6 +1117,26 @@ export async function ejecutarReversion(tx, { motivo, usuarioId, ...parametros }
   }
   if (ctx.prestamosEntDesembolso.length > 0) {
     await tx.prestamoEntidad.deleteMany({ where: { id: { in: ctx.prestamosEntDesembolso.map((p) => p.id) } } });
+  }
+
+  // 5d. Préstamos al personal: se eliminan los cobros al banco y se recalculan cuotas y saldo; el desembolso devuelve el préstamo a APROBADO
+  if (ctx.cobrosPrestamoPersonal.length > 0) {
+    await tx.cobroCuotaPrestamoPersonal.deleteMany({ where: { id: { in: ctx.cobrosPrestamoPersonal.map((c) => c.id) } } });
+    for (const prestamoId of unicos(ctx.cobrosPrestamoPersonal.map((c) => c.cuota.prestamoPersonalId))) {
+      await recalcularPrestamoPersonal(tx, prestamoId);
+    }
+  }
+  for (const prestamo of ctx.prestamosPersonalDesembolso) {
+    await tx.prestamoPersonal.update({
+      where: { id: prestamo.id },
+      data: {
+        estadoId: await estadoPrestamoPersonal(ESTADO_PRESTAMO_PERSONAL.APROBADO, tx),
+        fechaDesembolso: null,
+        movimientoCajaDesembolsoId: null,
+        asientoDesembolsoId: null,
+        saldoPendiente: 0,
+      },
+    });
   }
 
   // 6. Entregas a rendir: solo se limpian los campos de validación (el monto no se toca)

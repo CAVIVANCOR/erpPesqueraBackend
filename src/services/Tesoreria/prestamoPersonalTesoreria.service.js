@@ -1,0 +1,708 @@
+import prisma from "../../config/prismaClient.js";
+import { NotFoundError, ValidationError, ConflictError, DatabaseError } from "../../utils/errors.js";
+import correlativoService from "./correlativoOperacionCaja.service.js";
+import { obtenerIdTipoPorRol } from "./tipoMovimientoSistema.service.js";
+import { TIPO_LIBRO } from "../../utils/tiposLibroContable.js";
+import { entidadDeBanco } from "../../utils/entidadBanco.js";
+import { ESTADO_ASIENTO_CONTABLE } from "../../utils/estados.constants.js";
+import { MONEDA_SOLES_ID, CODIGOS_CUENTAS_ITF_COMISION, ESTADO_MOVIMIENTO_CAJA_VALIDADO } from "../../utils/letrasCambio.constants.js";
+import { obtenerCuentas, exigirCentroCosto, obtenerPeriodoAbierto, crearAsientoLetra, TOLERANCIA, num, r2 } from "./letraCambioBase.service.js";
+import {
+  ESTADO_PRESTAMO_PERSONAL,
+  ESTADO_CUOTA_PRESTAMO_PERSONAL,
+  TIPO_COBRO_CUOTA_PERSONAL,
+  CUENTA_PRESTAMO_PERSONAL,
+  PREFIJO_CUENTA_REMUNERACIONES,
+  MODELO_ORIGEN_COBRO_CUOTA_PERSONAL,
+} from "../../utils/prestamoPersonal.constants.js";
+import { estadoPorDescripcion, obtenerPoliticas, validarPlazo, validarFrecuencia } from "../RecursosHumanos/prestamoPersonal.service.js";
+
+/**
+ * ════════════════════════════════════════════════════════════════════════════
+ * SERVICIO: TESORERÍA DE PRÉSTAMOS AL PERSONAL (sin interés)
+ * ════════════════════════════════════════════════════════════════════════════
+ *
+ *   DESEMBOLSO (egreso de caja)           DEBE 141111 / 141112 Préstamos al personal   HABER banco (cuenta contable de la cuenta corriente)
+ *   COBRO por CRUCE CONTRA EL SUELDO      DEBE 411101 / 411102 (cuenta del tipo de deuda de sueldos o salarios)   HABER 141111 / 141112
+ *     Sin movimiento de caja: reduce la deuda de remuneraciones del trabajador y Caja le paga el neto.
+ *   COBRO por PAGO ANTICIPADO AL BANCO (ingreso de caja)   DEBE banco   HABER 141111 / 141112
+ *
+ * ITF y comisión bancaria son movimientos de caja y asientos aparte (convención de Tesorería). Una sola transacción por operación.
+ */
+
+const ESTADOS_DEUDA_PERSONAL = { PENDIENTE: 114, PAGO_PARCIAL: 115, PAGADO: 116, ANULADO: 118, CANJEADO: 119 };
+const MARCA_COBRO = (cobroId) => `[PPC:${cobroId}]`;
+const aBooleano = (valor) => (typeof valor === "string" ? valor === "true" : Boolean(valor));
+
+const manejarError = (err, contexto) => {
+  if (err instanceof ValidationError || err instanceof NotFoundError || err instanceof ConflictError) throw err;
+  if (err.code && String(err.code).startsWith("P")) throw new DatabaseError(`Error de base de datos al ${contexto}`, err.message);
+  throw err;
+};
+
+/** Movimiento de caja + registro de saldo en cascada (mismo helper que los demás préstamos de Tesorería). */
+const crearMovimiento = async (tx, cuenta, { data, ingreso = false, saldoAnteriorManual = null }) => {
+  const movimiento = await tx.movimientoCaja.create({ data });
+  const ultimo = saldoAnteriorManual !== null ? null : await tx.saldoCuentaCorriente.findFirst({ where: { cuentaCorrienteId: cuenta.id }, orderBy: [{ fecha: "desc" }, { id: "desc" }] });
+  const saldoAnterior = saldoAnteriorManual !== null ? Number(saldoAnteriorManual) : ultimo ? Number(ultimo.saldoActual) : 0;
+  const registro = await tx.saldoCuentaCorriente.create({
+    data: {
+      cuentaCorrienteId: cuenta.id,
+      empresaId: cuenta.empresaId,
+      fecha: data.fechaOperacionMovCaja,
+      saldoAnterior,
+      ingresos: ingreso ? data.monto : 0,
+      egresos: ingreso ? 0 : data.monto,
+      saldoActual: ingreso ? saldoAnterior + data.monto : saldoAnterior - data.monto,
+      movimientoCajaId: movimiento.id,
+      centroCostoId: null,
+      conciliado: false,
+    },
+  });
+  return { movimiento, saldoActual: Number(registro.saldoActual) };
+};
+
+/** Datos comunes de una operación con banco: cuenta, medio de pago, tipo de movimiento y tipo de cambio. */
+const validarOperacionBancaria = async (tx, { prestamo, datos, esIngreso }) => {
+  if (!datos.cuentaCorrienteId || !datos.medioPagoId || !datos.tipoMovimientoId) {
+    throw new ValidationError("La cuenta corriente, el medio de pago y el tipo de movimiento son obligatorios.");
+  }
+  const cuenta = await tx.cuentaCorriente.findUnique({
+    where: { id: Number(datos.cuentaCorrienteId) },
+    include: { banco: { select: { id: true, nombre: true, enlaceEntidadComercialId: true } }, moneda: { select: { id: true, simbolo: true, codigoSunat: true } } },
+  });
+  if (!cuenta) throw new NotFoundError("Cuenta corriente no encontrada.");
+  if (Number(cuenta.empresaId) !== Number(prestamo.empresaId)) {
+    throw new ValidationError(`La cuenta corriente no pertenece a ${prestamo.empresa.razonSocial}, la empresa del préstamo. Elija una cuenta de esa empresa.`);
+  }
+  if (!cuenta.cuentaContableId) {
+    throw new ValidationError(`La cuenta corriente ${cuenta.numeroCuenta || cuenta.id} no tiene cuenta contable asociada. Asígnela en el mantenimiento de cuentas corrientes.`);
+  }
+  if (Number(cuenta.monedaId) !== Number(prestamo.monedaId)) {
+    throw new ValidationError(`La cuenta corriente está en ${cuenta.moneda.simbolo} y el préstamo en ${prestamo.moneda.simbolo}: elija una cuenta en la moneda del préstamo.`);
+  }
+  const medioPago = await tx.medioPago.findUnique({ where: { id: Number(datos.medioPagoId) } });
+  if (!medioPago) throw new NotFoundError("Medio de pago no encontrado.");
+  const tipoMovimiento = await tx.tipoMovEntregaRendir.findFirst({ where: { id: Number(datos.tipoMovimientoId), activo: true } });
+  if (!tipoMovimiento) throw new NotFoundError("Tipo de movimiento no encontrado o inactivo.");
+  if (Boolean(tipoMovimiento.esIngreso) !== esIngreso) {
+    throw new ValidationError(`El tipo de movimiento "${tipoMovimiento.nombre}" es ${tipoMovimiento.esIngreso ? "un ingreso" : "un egreso"}, pero esta operación es ${esIngreso ? "un ingreso" : "un egreso"} de caja. Elija otro tipo de movimiento.`);
+  }
+  const extranjera = Number(prestamo.monedaId) !== MONEDA_SOLES_ID;
+  const tcMovimiento = num(datos.tipoCambio);
+  if (!(tcMovimiento > 0)) throw new ValidationError("Ingrese el tipo de cambio (venta) de la fecha de la operación.");
+  const itf = r2(datos.itf);
+  const comision = r2(datos.comision);
+  if (itf < 0) throw new ValidationError("El ITF no puede ser negativo.");
+  if (comision < 0) throw new ValidationError("La comisión no puede ser negativa.");
+  return { cuenta, medioPago, tipoMovimiento, extranjera, tcMovimiento, tc: extranjera ? tcMovimiento : 1, itf, comision };
+};
+
+/** Cuenta del activo "Préstamos al personal" según la moneda del préstamo. */
+const codigoCuentaPrestamo = (prestamo) => {
+  const codigo = CUENTA_PRESTAMO_PERSONAL[prestamo.moneda.codigoSunat];
+  if (!codigo) throw new ValidationError(`No hay cuenta contable de préstamos al personal definida para la moneda ${prestamo.moneda.codigoSunat}.`);
+  return codigo;
+};
+
+/** Movimientos de ITF y comisión (egresos aparte) con sus asientos; devuelve lo creado. */
+const registrarGastosBancarios = async (tx, ctx) => {
+  const { cuenta, itf, comision, baseMovimiento, TIPO_ITF_COMISION, saldoActual, descripcion, cuentaPlan, aSoles, extranjera, paramsAsiento, referencia } = ctx;
+  const resultado = { itfRegistro: null, comisionRegistro: null, asientos: [] };
+  const gasto = async (registro, importe, codigo, glosa) => {
+    const c = cuentaPlan(codigo);
+    return crearAsientoLetra(tx, {
+      ...paramsAsiento,
+      glosa,
+      procesoOrigenId: registro.movimiento.id,
+      monedaId: cuenta.monedaId,
+      totalCabecera: importe,
+      lineas: [
+        { planCuentaId: c.id, debe: aSoles(importe), haber: 0, debeME: extranjera ? importe : null, centroCostoId: exigirCentroCosto(c) },
+        { planCuentaId: cuenta.cuentaContableId, debe: 0, haber: aSoles(importe), haberME: extranjera ? importe : null },
+      ],
+    });
+  };
+  if (itf > 0) {
+    resultado.itfRegistro = await crearMovimiento(tx, cuenta, {
+      saldoAnteriorManual: saldoActual,
+      data: { ...baseMovimiento, entidadComercialId: entidadDeBanco(cuenta.banco), tipoMovimientoId: TIPO_ITF_COMISION, monto: itf, cuentaCorrienteOrigenId: cuenta.id, descripcion: `ITF - ${descripcion}` },
+    });
+    resultado.asientos.push(await gasto(resultado.itfRegistro, itf, CODIGOS_CUENTAS_ITF_COMISION.ITF, `POR EL ITF - ${referencia}`));
+  }
+  if (comision > 0) {
+    resultado.comisionRegistro = await crearMovimiento(tx, cuenta, {
+      saldoAnteriorManual: resultado.itfRegistro?.saldoActual ?? saldoActual,
+      data: { ...baseMovimiento, entidadComercialId: entidadDeBanco(cuenta.banco), tipoMovimientoId: TIPO_ITF_COMISION, monto: comision, cuentaCorrienteOrigenId: cuenta.id, descripcion: `Comisión - ${descripcion}` },
+    });
+    resultado.asientos.push(await gasto(resultado.comisionRegistro, comision, CODIGOS_CUENTAS_ITF_COMISION.COMISIONES_BANCARIAS, `POR LA COMISIÓN BANCARIA - ${referencia}`));
+  }
+  return resultado;
+};
+
+const cargarPrestamo = async (tx, id) => {
+  await tx.$queryRaw`SELECT id FROM "PrestamoPersonal" WHERE id = ${BigInt(id)} FOR UPDATE`;
+  const prestamo = await tx.prestamoPersonal.findUnique({
+    where: { id: BigInt(id) },
+    include: {
+      personal: { select: { id: true, nombres: true, apellidos: true, enlaceEntidadComercialId: true } },
+      moneda: { select: { id: true, simbolo: true, codigoSunat: true } },
+      empresa: { select: { id: true, razonSocial: true } },
+      cuotas: { orderBy: { numeroCuota: "asc" } },
+    },
+  });
+  if (!prestamo) throw new NotFoundError("El préstamo al personal no existe.");
+  return prestamo;
+};
+
+/** Recalcula cuotas y préstamo desde los cobros que quedan (no revertidos): saldos, estados y cancelación. */
+export const recalcularPrestamo = async (tx, prestamoId) => {
+  const [pendiente, parcial, cobrada, desembolsado, cancelado] = await Promise.all([
+    estadoPorDescripcion(ESTADO_CUOTA_PRESTAMO_PERSONAL.PENDIENTE, tx),
+    estadoPorDescripcion(ESTADO_CUOTA_PRESTAMO_PERSONAL.PARCIAL, tx),
+    estadoPorDescripcion(ESTADO_CUOTA_PRESTAMO_PERSONAL.COBRADA, tx),
+    estadoPorDescripcion(ESTADO_PRESTAMO_PERSONAL.DESEMBOLSADO, tx),
+    estadoPorDescripcion(ESTADO_PRESTAMO_PERSONAL.CANCELADO, tx),
+  ]);
+  const cuotas = await tx.cuotaPrestamoPersonal.findMany({ where: { prestamoPersonalId: BigInt(prestamoId) }, include: { cobros: { where: { revertido: false } } } });
+  let saldoTotal = 0;
+  for (const cuota of cuotas) {
+    const cobrado = r2(cuota.cobros.reduce((s, c) => s + num(c.monto), 0));
+    const saldo = r2(num(cuota.montoCuota) - cobrado);
+    saldoTotal = r2(saldoTotal + saldo);
+    await tx.cuotaPrestamoPersonal.update({
+      where: { id: cuota.id },
+      data: { montoCobrado: cobrado, saldoPendiente: saldo, estadoId: saldo <= TOLERANCIA ? cobrada : cobrado > 0 ? parcial : pendiente },
+    });
+  }
+  const prestamo = await tx.prestamoPersonal.findUnique({ where: { id: BigInt(prestamoId) }, select: { estadoId: true } });
+  const anulado = await estadoPorDescripcion(ESTADO_PRESTAMO_PERSONAL.ANULADO, tx);
+  const estadoNuevo = prestamo.estadoId === anulado ? anulado : saldoTotal <= TOLERANCIA ? cancelado : desembolsado;
+  await tx.prestamoPersonal.update({ where: { id: BigInt(prestamoId) }, data: { saldoPendiente: saldoTotal, estadoId: estadoNuevo } });
+  return saldoTotal;
+};
+
+// ════════════════════════════════════════════════════════════
+// DESEMBOLSO
+// ════════════════════════════════════════════════════════════
+/**
+ * Desembolsa un préstamo APROBADO: egreso de caja (+ ITF + comisión), asiento Debe 1411xx / Haber banco y préstamo DESEMBOLSADO.
+ * Se valida el plazo máximo con la fecha REAL del desembolso.
+ */
+export const procesarDesembolso = async (datos) => {
+  try {
+    if (!datos.prestamoPersonalId) throw new ValidationError("Seleccione el préstamo a desembolsar.");
+    if (!datos.fechaDesembolso) throw new ValidationError("La fecha del desembolso es obligatoria.");
+    return await prisma.$transaction(async (tx) => {
+      const TIPO_ITF_COMISION = await obtenerIdTipoPorRol("ITF_COMISION", tx);
+      const prestamo = await cargarPrestamo(tx, datos.prestamoPersonalId);
+      if (prestamo.estadoId !== (await estadoPorDescripcion(ESTADO_PRESTAMO_PERSONAL.APROBADO, tx))) {
+        throw new ValidationError(`El préstamo ${prestamo.numeroPrestamo} no está APROBADO: solo se desembolsa un préstamo aprobado por el gerente.`);
+      }
+      const fechaContable = new Date(datos.fechaDesembolso);
+      if (prestamo.cuotas.some((c) => new Date(c.fechaVencimiento).getTime() <= fechaContable.getTime())) {
+        throw new ValidationError("La primera cuota vence antes o el mismo día del desembolso. Edite la fecha de la primera cuota o desembolse antes.");
+      }
+      const politicas = await obtenerPoliticas(prestamo.empresaId, fechaContable, tx);
+      validarPlazo(prestamo.cuotas, fechaContable, politicas.plazoMaxMeses, "fecha de desembolso");
+      await validarFrecuencia(tx, { personalId: prestamo.personalId, fechaReferencia: fechaContable, intervaloMeses: politicas.intervaloMeses, excluirId: prestamo.id });
+
+      const monto = r2(prestamo.montoPrestamo);
+      const banco = await validarOperacionBancaria(tx, { prestamo, datos, esIngreso: false });
+      const { cuenta, medioPago, tipoMovimiento, extranjera, tcMovimiento, itf, comision } = banco;
+      const aSoles = (importe) => (extranjera ? r2(importe * banco.tc) : r2(importe));
+
+      const codigoPrestamo = codigoCuentaPrestamo(prestamo);
+      const codigos = [codigoPrestamo];
+      if (itf > 0) codigos.push(CODIGOS_CUENTAS_ITF_COMISION.ITF);
+      if (comision > 0) codigos.push(CODIGOS_CUENTAS_ITF_COMISION.COMISIONES_BANCARIAS);
+      const cuentaPlan = await obtenerCuentas(tx, codigos);
+      const submoduloMovCaja = await tx.submoduloSistema.findFirst({ where: { nombreModeloOrigen: "MovimientoCaja", activo: true } });
+      if (!submoduloMovCaja) throw new ValidationError('No se encontró el submódulo "MovimientoCaja".');
+      const submoduloPrestamo = await tx.submoduloSistema.findFirst({ where: { ruta: "prestamoPersonal", activo: true } });
+
+      const correlativo = await correlativoService.generarCorrelativo(prestamo.empresaId, tx);
+      const periodo = await obtenerPeriodoAbierto(tx, prestamo.empresaId, fechaContable, prestamo.empresa.razonSocial);
+      const nombreTrabajador = `${prestamo.personal.apellidos} ${prestamo.personal.nombres}`.trim();
+      const numeroOperacion = datos.numeroOperacion ? String(datos.numeroOperacion).slice(0, 40) : null;
+      const descripcion =
+        (datos.descripcion && String(datos.descripcion).trim()) ||
+        `PRÉSTAMO AL PERSONAL ${nombreTrabajador} - ${prestamo.numeroPrestamo} - ${cuenta.banco?.nombre || "BANCO"} CTA. ${cuenta.numeroCuenta || cuenta.id}`;
+
+      const baseMovimiento = {
+        refOperacionEspecializadaMovCaja: correlativo,
+        empresaId: Number(prestamo.empresaId),
+        monedaId: cuenta.monedaId,
+        medioPagoId: Number(medioPago.id),
+        fechaOperacionMovCaja: fechaContable,
+        estadoId: ESTADO_MOVIMIENTO_CAJA_VALIDADO,
+        esGerencial: false,
+        tipoCambio: tcMovimiento,
+        usuarioId: datos.usuarioId ? Number(datos.usuarioId) : null,
+        moduloOrigenMotivoOperacionId: submoduloPrestamo?.id || null,
+        fechaMotivoOperacion: new Date(),
+        usuarioMotivoOperacionId: datos.usuarioId ? Number(datos.usuarioId) : null,
+      };
+      const principal = await crearMovimiento(tx, cuenta, {
+        data: {
+          ...baseMovimiento,
+          tipoMovimientoId: tipoMovimiento.id,
+          entidadComercialId: prestamo.personal.enlaceEntidadComercialId || null,
+          monto,
+          cuentaCorrienteDestinoId: cuenta.id,
+          descripcion,
+          numeroOperacionPagoBanco: numeroOperacion,
+          fechaOperacionPagoBanco: fechaContable,
+          origenMotivoOperacionId: prestamo.id,
+        },
+      });
+
+      const paramsAsiento = { empresaId: prestamo.empresaId, periodo, fecha: fechaContable, tipoLibroId: TIPO_LIBRO.CAJA_BANCOS, submodulo: submoduloMovCaja, tipoCambio: tcMovimiento, usuarioId: datos.usuarioId, esGerencial: false };
+      const referencia = `PRÉSTAMO N° ${prestamo.numeroPrestamo} - ${cuenta.banco?.nombre || "BANCO"} CTA. ${cuenta.numeroCuenta || cuenta.id} - OP. N° ${correlativo}`;
+      const asientoPrincipal = await crearAsientoLetra(tx, {
+        ...paramsAsiento,
+        glosa: descripcion,
+        procesoOrigenId: principal.movimiento.id,
+        monedaId: cuenta.monedaId,
+        totalCabecera: monto,
+        lineas: [
+          {
+            planCuentaId: cuentaPlan(codigoPrestamo).id,
+            debe: aSoles(monto),
+            haber: 0,
+            debeME: extranjera ? monto : null,
+            entidadComercialId: prestamo.personal.enlaceEntidadComercialId || null,
+            numeroDocumentoOrigen: prestamo.numeroPrestamo,
+            fechaDocumentoOrigen: fechaContable,
+          },
+          { planCuentaId: cuenta.cuentaContableId, debe: 0, haber: aSoles(monto), haberME: extranjera ? monto : null },
+        ],
+      });
+      const gastos = await registrarGastosBancarios(tx, { cuenta, itf, comision, baseMovimiento, TIPO_ITF_COMISION, saldoActual: principal.saldoActual, descripcion, cuentaPlan, aSoles, extranjera, paramsAsiento, referencia });
+
+      const movimientos = [principal.movimiento, gastos.itfRegistro?.movimiento, gastos.comisionRegistro?.movimiento].filter(Boolean);
+      await tx.movimientoCaja.updateMany({ where: { id: { in: movimientos.map((m) => m.id) } }, data: { asientosGenerados: true } });
+
+      await tx.prestamoPersonal.update({
+        where: { id: prestamo.id },
+        data: {
+          estadoId: await estadoPorDescripcion(ESTADO_PRESTAMO_PERSONAL.DESEMBOLSADO, tx),
+          fechaDesembolso: fechaContable,
+          movimientoCajaDesembolsoId: principal.movimiento.id,
+          asientoDesembolsoId: asientoPrincipal.id,
+          saldoPendiente: monto,
+          actualizadoPor: datos.usuarioId ? BigInt(datos.usuarioId) : null,
+        },
+      });
+
+      return {
+        success: true,
+        message: `Desembolso del préstamo ${prestamo.numeroPrestamo} registrado exitosamente`,
+        data: {
+          correlativo: Number(correlativo),
+          prestamoPersonalId: prestamo.id,
+          numeroPrestamo: prestamo.numeroPrestamo,
+          trabajador: nombreTrabajador,
+          monto,
+          movimientoPrincipalId: principal.movimiento.id,
+          asientosContables: [asientoPrincipal, ...gastos.asientos].map((a) => ({ id: a.id, numeroAsiento: a.numeroAsiento, glosa: a.glosa, totalDebe: Number(a.totalDebe), totalHaber: Number(a.totalHaber) })),
+        },
+      };
+    }, { timeout: 60000 });
+  } catch (err) {
+    manejarError(err, "desembolsar el préstamo al personal");
+  }
+};
+
+// ════════════════════════════════════════════════════════════
+// COBRO DE CUOTAS
+// ════════════════════════════════════════════════════════════
+/** Reparte `monto` entre las cuotas indicadas, de la más antigua a la más reciente. */
+const repartirEnCuotas = (cuotas, monto) => {
+  let resto = r2(monto);
+  const partes = [];
+  for (const cuota of cuotas) {
+    if (resto <= 0) break;
+    const aplicado = r2(Math.min(resto, num(cuota.saldoPendiente)));
+    if (aplicado > 0) partes.push({ cuota, monto: aplicado });
+    resto = r2(resto - aplicado);
+  }
+  return partes;
+};
+
+/**
+ * Cobra una o varias cuotas de UN préstamo.
+ *  - tipoCobro CRUCE_SUELDO: sin caja; reduce las deudas de sueldos/salarios del trabajador (Debe 411101/411102, Haber 1411xx).
+ *  - tipoCobro PAGO_BANCO: pago anticipado o fuera del sueldo; ingreso a un banco (Debe banco, Haber 1411xx).
+ * `monto` es opcional (por defecto el saldo de las cuotas elegidas) y permite un cobro parcial.
+ */
+export const procesarCobro = async (datos) => {
+  try {
+    if (!datos.prestamoPersonalId) throw new ValidationError("Seleccione el préstamo cuyas cuotas se cobran.");
+    if (!Array.isArray(datos.cuotaIds) || datos.cuotaIds.length === 0) throw new ValidationError("Seleccione al menos una cuota a cobrar.");
+    if (!datos.fechaCobro) throw new ValidationError("La fecha del cobro es obligatoria.");
+    if (!Object.values(TIPO_COBRO_CUOTA_PERSONAL).includes(datos.tipoCobro) || datos.tipoCobro === TIPO_COBRO_CUOTA_PERSONAL.LIQUIDACION) {
+      throw new ValidationError("Indique cómo se cobra: cruce contra el sueldo o pago al banco.");
+    }
+    return await prisma.$transaction(async (tx) => {
+      const prestamo = await cargarPrestamo(tx, datos.prestamoPersonalId);
+      if (prestamo.estadoId !== (await estadoPorDescripcion(ESTADO_PRESTAMO_PERSONAL.DESEMBOLSADO, tx))) {
+        throw new ValidationError(`El préstamo ${prestamo.numeroPrestamo} no está desembolsado o ya fue cancelado: no admite cobros.`);
+      }
+      const ids = new Set(datos.cuotaIds.map((id) => String(id)));
+      const seleccionadas = prestamo.cuotas.filter((c) => ids.has(String(c.id)) && num(c.saldoPendiente) > 0);
+      if (seleccionadas.length === 0) throw new ValidationError("Las cuotas seleccionadas no tienen saldo pendiente o no pertenecen al préstamo.");
+      const saldoSeleccion = r2(seleccionadas.reduce((s, c) => s + num(c.saldoPendiente), 0));
+      const monto = datos.monto === undefined || datos.monto === null || datos.monto === "" ? saldoSeleccion : r2(datos.monto);
+      if (!(monto > 0)) throw new ValidationError("El monto a cobrar debe ser mayor a cero.");
+      if (monto > saldoSeleccion + TOLERANCIA) {
+        throw new ValidationError(`El monto (${prestamo.moneda.simbolo} ${monto.toFixed(2)}) excede el saldo de las cuotas elegidas (${prestamo.moneda.simbolo} ${saldoSeleccion.toFixed(2)}).`);
+      }
+      const partes = repartirEnCuotas(seleccionadas, monto);
+
+      const fechaContable = new Date(datos.fechaCobro);
+      const periodo = await obtenerPeriodoAbierto(tx, prestamo.empresaId, fechaContable, prestamo.empresa.razonSocial);
+      const extranjeraPrestamo = Number(prestamo.monedaId) !== MONEDA_SOLES_ID;
+      const codigoPrestamo = codigoCuentaPrestamo(prestamo);
+      const nombreTrabajador = `${prestamo.personal.apellidos} ${prestamo.personal.nombres}`.trim();
+      const numerosCuota = partes.map((p) => p.cuota.numeroCuota).join(", ");
+      const glosaBase = `COBRO DE CUOTA(S) ${numerosCuota} DEL PRÉSTAMO ${prestamo.numeroPrestamo} - ${nombreTrabajador}`;
+      let resultado;
+      let cobrosCreados;
+
+      if (datos.tipoCobro === TIPO_COBRO_CUOTA_PERSONAL.CRUCE_SUELDO) {
+        // ── Cruce contra deudas de sueldos o salarios del trabajador (sin caja) ──
+        const tcCruce = extranjeraPrestamo ? num(datos.tipoCambio) : 1;
+        if (extranjeraPrestamo && !(tcCruce > 0)) throw new ValidationError("Ingrese el tipo de cambio (venta) de la fecha de la operación.");
+        const aSoles = (importe) => (extranjeraPrestamo ? r2(importe * tcCruce) : r2(importe));
+        const filtroDeudas = Array.isArray(datos.deudaIds) && datos.deudaIds.length > 0 ? { id: { in: datos.deudaIds.map((id) => BigInt(id)) } } : {};
+        const deudas = (await tx.deudaConPersonal.findMany({
+          where: {
+            personalId: prestamo.personalId,
+            empresaId: prestamo.empresaId,
+            monedaId: prestamo.monedaId,
+            saldoPendiente: { gt: 0 },
+            estadoId: { notIn: [ESTADOS_DEUDA_PERSONAL.ANULADO, ESTADOS_DEUDA_PERSONAL.CANJEADO, ESTADOS_DEUDA_PERSONAL.PAGADO] },
+            tipoDeuda: { cuentaContable: { codigoCuenta: { startsWith: PREFIJO_CUENTA_REMUNERACIONES } } },
+            ...filtroDeudas,
+          },
+          include: { tipoDeuda: { select: { id: true, nombre: true, cuentaContableId: true } } },
+          orderBy: [{ fechaVencimiento: "asc" }, { id: "asc" }],
+        }));
+        const disponible = r2(deudas.reduce((s, d) => s + num(d.saldoPendiente), 0));
+        if (disponible + TOLERANCIA < monto) {
+          throw new ValidationError(`${nombreTrabajador} solo tiene ${prestamo.moneda.simbolo} ${disponible.toFixed(2)} en deudas de sueldos o salarios pendientes de pago y la cuota a cruzar es de ${prestamo.moneda.simbolo} ${monto.toFixed(2)}. Cobre la diferencia con un pago al banco o espere la aprobación de su planilla.`);
+        }
+
+        // Dos punteros: cada tramo es (cuota, deuda, importe)
+        const tramos = [];
+        let iDeuda = 0;
+        let restoDeuda = r2(num(deudas[0]?.saldoPendiente));
+        for (const parte of partes) {
+          let restoCuota = parte.monto;
+          while (restoCuota > TOLERANCIA && iDeuda < deudas.length) {
+            const aplicado = r2(Math.min(restoCuota, restoDeuda));
+            tramos.push({ cuota: parte.cuota, deuda: deudas[iDeuda], monto: aplicado });
+            restoCuota = r2(restoCuota - aplicado);
+            restoDeuda = r2(restoDeuda - aplicado);
+            if (restoDeuda <= TOLERANCIA) {
+              iDeuda += 1;
+              restoDeuda = r2(num(deudas[iDeuda]?.saldoPendiente));
+            }
+          }
+        }
+
+        const codigos = [codigoPrestamo];
+        const cuentaPlan = await obtenerCuentas(tx, codigos);
+        const submodulo = await tx.submoduloSistema.findFirst({ where: { nombreModeloOrigen: MODELO_ORIGEN_COBRO_CUOTA_PERSONAL, activo: true } });
+        if (!submodulo) throw new ValidationError(`No existe el submódulo "${MODELO_ORIGEN_COBRO_CUOTA_PERSONAL}". Ejecute el script de datos de Préstamos al Personal.`);
+
+        cobrosCreados = [];
+        const aplicadoPorDeuda = new Map();
+        for (const tramo of tramos) {
+          const cobro = await tx.cobroCuotaPrestamoPersonal.create({
+            data: {
+              cuotaPrestamoPersonalId: tramo.cuota.id,
+              fechaCobro: fechaContable,
+              monto: tramo.monto,
+              tipoCobro: TIPO_COBRO_CUOTA_PERSONAL.CRUCE_SUELDO,
+              deudaConPersonalId: tramo.deuda.id,
+              creadoPor: datos.usuarioId ? BigInt(datos.usuarioId) : null,
+            },
+          });
+          cobrosCreados.push(cobro);
+          aplicadoPorDeuda.set(String(tramo.deuda.id), r2((aplicadoPorDeuda.get(String(tramo.deuda.id)) || 0) + tramo.monto));
+          // El pago de la deuda lleva la marca del cobro para poder revertirlo
+          await tx.pagoDeudaPersonal.create({
+            data: {
+              deudaConPersonalId: tramo.deuda.id,
+              fechaPago: fechaContable,
+              montoPago: tramo.monto,
+              observaciones: `CRUCE DE CUOTA ${tramo.cuota.numeroCuota} DEL PRÉSTAMO ${prestamo.numeroPrestamo} ${MARCA_COBRO(cobro.id)}`,
+              creadoPor: datos.usuarioId ? BigInt(datos.usuarioId) : null,
+              fechaContable,
+              periodoContableId: periodo.id,
+            },
+          });
+        }
+        for (const deuda of deudas) {
+          const aplicado = aplicadoPorDeuda.get(String(deuda.id));
+          if (!aplicado) continue;
+          const saldo = r2(num(deuda.saldoPendiente) - aplicado);
+          const reclamo = await tx.deudaConPersonal.updateMany({
+            where: { id: deuda.id, saldoPendiente: deuda.saldoPendiente },
+            data: { montoPagado: r2(num(deuda.montoPagado) + aplicado), saldoPendiente: saldo, estadoId: saldo <= TOLERANCIA ? ESTADOS_DEUDA_PERSONAL.PAGADO : ESTADOS_DEUDA_PERSONAL.PAGO_PARCIAL, actualizadoPor: datos.usuarioId ? BigInt(datos.usuarioId) : null },
+          });
+          if (reclamo.count !== 1) throw new ValidationError(`La deuda ${deuda.id} fue modificada por otro usuario. Recargue e intente nuevamente.`);
+        }
+
+        // Asiento: Debe por cada cuenta de remuneraciones cruzada / Haber préstamos al personal
+        const montoPorCuenta = new Map();
+        for (const tramo of tramos) {
+          const clave = String(tramo.deuda.tipoDeuda.cuentaContableId);
+          montoPorCuenta.set(clave, r2((montoPorCuenta.get(clave) || 0) + tramo.monto));
+        }
+        const lineasDebe = [...montoPorCuenta.entries()].map(([cuentaId, importe]) => ({ planCuentaId: BigInt(cuentaId), debe: aSoles(importe), haber: 0, debeME: extranjeraPrestamo ? importe : null, entidadComercialId: prestamo.personal.enlaceEntidadComercialId || null }));
+        const asiento = await crearAsientoLetra(tx, {
+          empresaId: prestamo.empresaId,
+          periodo,
+          fecha: fechaContable,
+          tipoLibroId: TIPO_LIBRO.DIARIO,
+          submodulo,
+          procesoOrigenId: cobrosCreados[0].id,
+          monedaId: prestamo.monedaId,
+          tipoCambio: tcCruce,
+          totalCabecera: monto,
+          usuarioId: datos.usuarioId,
+          glosa: `${glosaBase} (CRUCE CONTRA SU SUELDO)`,
+          lineas: [
+            ...lineasDebe,
+            { planCuentaId: cuentaPlan(codigoPrestamo).id, debe: 0, haber: aSoles(monto), haberME: extranjeraPrestamo ? monto : null, entidadComercialId: prestamo.personal.enlaceEntidadComercialId || null, numeroDocumentoOrigen: prestamo.numeroPrestamo },
+          ],
+        });
+        await tx.cobroCuotaPrestamoPersonal.updateMany({ where: { id: { in: cobrosCreados.map((c) => c.id) } }, data: { asientoContableId: asiento.id } });
+        resultado = { asientos: [asiento], correlativo: null };
+      } else {
+        // ── Pago al banco (ingreso de caja) ──
+        const TIPO_ITF_COMISION = await obtenerIdTipoPorRol("ITF_COMISION", tx);
+        const banco = await validarOperacionBancaria(tx, { prestamo, datos, esIngreso: true });
+        const { cuenta, medioPago, tipoMovimiento, extranjera, tcMovimiento, itf, comision } = banco;
+        const aSoles = (importe) => (extranjera ? r2(importe * banco.tc) : r2(importe));
+        const codigos = [codigoPrestamo];
+        if (itf > 0) codigos.push(CODIGOS_CUENTAS_ITF_COMISION.ITF);
+        if (comision > 0) codigos.push(CODIGOS_CUENTAS_ITF_COMISION.COMISIONES_BANCARIAS);
+        const cuentaPlan = await obtenerCuentas(tx, codigos);
+        const submoduloMovCaja = await tx.submoduloSistema.findFirst({ where: { nombreModeloOrigen: "MovimientoCaja", activo: true } });
+        if (!submoduloMovCaja) throw new ValidationError('No se encontró el submódulo "MovimientoCaja".');
+        const submoduloPrestamo = await tx.submoduloSistema.findFirst({ where: { ruta: "prestamoPersonal", activo: true } });
+        const correlativo = await correlativoService.generarCorrelativo(prestamo.empresaId, tx);
+        const numeroOperacion = datos.numeroOperacion ? String(datos.numeroOperacion).slice(0, 40) : null;
+        const descripcion = (datos.descripcion && String(datos.descripcion).trim()) || `${glosaBase} - ${cuenta.banco?.nombre || "BANCO"} CTA. ${cuenta.numeroCuenta || cuenta.id}`;
+        const baseMovimiento = {
+          refOperacionEspecializadaMovCaja: correlativo,
+          empresaId: Number(prestamo.empresaId),
+          monedaId: cuenta.monedaId,
+          medioPagoId: Number(medioPago.id),
+          fechaOperacionMovCaja: fechaContable,
+          estadoId: ESTADO_MOVIMIENTO_CAJA_VALIDADO,
+          esGerencial: false,
+          tipoCambio: tcMovimiento,
+          usuarioId: datos.usuarioId ? Number(datos.usuarioId) : null,
+          moduloOrigenMotivoOperacionId: submoduloPrestamo?.id || null,
+          fechaMotivoOperacion: new Date(),
+          usuarioMotivoOperacionId: datos.usuarioId ? Number(datos.usuarioId) : null,
+        };
+        const principal = await crearMovimiento(tx, cuenta, {
+          ingreso: true,
+          data: {
+            ...baseMovimiento,
+            tipoMovimientoId: tipoMovimiento.id,
+            entidadComercialId: prestamo.personal.enlaceEntidadComercialId || null,
+            monto,
+            cuentaCorrienteDestinoId: cuenta.id,
+            descripcion,
+            numeroOperacionPagoBanco: numeroOperacion,
+            fechaOperacionPagoBanco: fechaContable,
+            origenMotivoOperacionId: prestamo.id,
+          },
+        });
+        const paramsAsiento = { empresaId: prestamo.empresaId, periodo, fecha: fechaContable, tipoLibroId: TIPO_LIBRO.CAJA_BANCOS, submodulo: submoduloMovCaja, tipoCambio: tcMovimiento, usuarioId: datos.usuarioId, esGerencial: false };
+        const asiento = await crearAsientoLetra(tx, {
+          ...paramsAsiento,
+          glosa: descripcion,
+          procesoOrigenId: principal.movimiento.id,
+          monedaId: cuenta.monedaId,
+          totalCabecera: monto,
+          lineas: [
+            { planCuentaId: cuenta.cuentaContableId, debe: aSoles(monto), haber: 0, debeME: extranjera ? monto : null },
+            { planCuentaId: cuentaPlan(codigoPrestamo).id, debe: 0, haber: aSoles(monto), haberME: extranjera ? monto : null, entidadComercialId: prestamo.personal.enlaceEntidadComercialId || null, numeroDocumentoOrigen: prestamo.numeroPrestamo },
+          ],
+        });
+        const referencia = `PRÉSTAMO N° ${prestamo.numeroPrestamo} - ${cuenta.banco?.nombre || "BANCO"} CTA. ${cuenta.numeroCuenta || cuenta.id} - OP. N° ${correlativo}`;
+        const gastos = await registrarGastosBancarios(tx, { cuenta, itf, comision, baseMovimiento, TIPO_ITF_COMISION, saldoActual: principal.saldoActual, descripcion, cuentaPlan, aSoles, extranjera, paramsAsiento, referencia });
+        const movimientos = [principal.movimiento, gastos.itfRegistro?.movimiento, gastos.comisionRegistro?.movimiento].filter(Boolean);
+        await tx.movimientoCaja.updateMany({ where: { id: { in: movimientos.map((m) => m.id) } }, data: { asientosGenerados: true } });
+
+        cobrosCreados = [];
+        for (const parte of partes) {
+          cobrosCreados.push(
+            await tx.cobroCuotaPrestamoPersonal.create({
+              data: {
+                cuotaPrestamoPersonalId: parte.cuota.id,
+                fechaCobro: fechaContable,
+                monto: parte.monto,
+                tipoCobro: TIPO_COBRO_CUOTA_PERSONAL.PAGO_BANCO,
+                movimientoCajaId: principal.movimiento.id,
+                asientoContableId: asiento.id,
+                creadoPor: datos.usuarioId ? BigInt(datos.usuarioId) : null,
+              },
+            }),
+          );
+        }
+        resultado = { asientos: [asiento, ...gastos.asientos], correlativo: Number(correlativo), movimientoPrincipalId: principal.movimiento.id };
+      }
+
+      const saldoFinal = await recalcularPrestamo(tx, prestamo.id);
+      return {
+        success: true,
+        message: `Cobro de la(s) cuota(s) ${numerosCuota} del préstamo ${prestamo.numeroPrestamo} registrado exitosamente`,
+        data: {
+          prestamoPersonalId: prestamo.id,
+          numeroPrestamo: prestamo.numeroPrestamo,
+          tipoCobro: datos.tipoCobro,
+          monto,
+          saldoPrestamo: saldoFinal,
+          prestamoCancelado: saldoFinal <= TOLERANCIA,
+          correlativo: resultado.correlativo,
+          movimientoPrincipalId: resultado.movimientoPrincipalId || null,
+          cobros: cobrosCreados.map((c) => ({ id: c.id, cuotaId: c.cuotaPrestamoPersonalId, monto: Number(c.monto) })),
+          asientosContables: resultado.asientos.map((a) => ({ id: a.id, numeroAsiento: a.numeroAsiento, glosa: a.glosa, totalDebe: Number(a.totalDebe), totalHaber: Number(a.totalHaber) })),
+        },
+      };
+    }, { timeout: 60000 });
+  } catch (err) {
+    manejarError(err, "cobrar las cuotas del préstamo al personal");
+  }
+};
+
+/**
+ * Revierte un cobro por CRUCE CONTRA EL SUELDO (no tiene movimiento de caja, por eso no pasa por la reversión de operaciones de caja):
+ * se revierten todos los cobros que comparten su asiento. El asiento debe estar PENDIENTE y el período abierto.
+ */
+export const revertirCobroCruce = async (cobroId, usuarioId = null) => {
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const base = await tx.cobroCuotaPrestamoPersonal.findUnique({ where: { id: BigInt(cobroId) }, include: { cuota: true } });
+      if (!base) throw new NotFoundError("El cobro no existe.");
+      if (base.tipoCobro !== TIPO_COBRO_CUOTA_PERSONAL.CRUCE_SUELDO) {
+        throw new ValidationError("Solo se revierte aquí un cobro por cruce contra el sueldo. Los pagos al banco se revierten por operación en Tesorería.");
+      }
+      if (base.revertido) throw new ConflictError("El cobro ya fue revertido.");
+      const cobros = base.asientoContableId
+        ? await tx.cobroCuotaPrestamoPersonal.findMany({ where: { asientoContableId: base.asientoContableId, revertido: false }, include: { cuota: true } })
+        : [base];
+
+      if (base.asientoContableId) {
+        const asiento = await tx.asientoContable.findUnique({ where: { id: base.asientoContableId }, include: { periodoContable: { select: { estadoId: true, nombrePeriodo: true } } } });
+        if (asiento && Number(asiento.estadoId) !== Number(ESTADO_ASIENTO_CONTABLE.PENDIENTE)) {
+          throw new ConflictError(`No se puede revertir: el asiento ${asiento.numeroAsiento} ya no está PENDIENTE. Anúlelo primero en Contabilidad.`);
+        }
+      }
+      for (const cobro of cobros) {
+        const deuda = cobro.deudaConPersonalId ? await tx.deudaConPersonal.findUnique({ where: { id: cobro.deudaConPersonalId } }) : null;
+        if (deuda) {
+          const pagado = r2(Math.max(0, num(deuda.montoPagado) - num(cobro.monto)));
+          await tx.deudaConPersonal.update({
+            where: { id: deuda.id },
+            data: { montoPagado: pagado, saldoPendiente: r2(num(deuda.saldoPendiente) + num(cobro.monto)), estadoId: pagado > 0 ? ESTADOS_DEUDA_PERSONAL.PAGO_PARCIAL : ESTADOS_DEUDA_PERSONAL.PENDIENTE, actualizadoPor: usuarioId ? BigInt(usuarioId) : null },
+          });
+          await tx.pagoDeudaPersonal.deleteMany({ where: { deudaConPersonalId: deuda.id, observaciones: { contains: MARCA_COBRO(cobro.id) } } });
+        }
+      }
+      await tx.cobroCuotaPrestamoPersonal.deleteMany({ where: { id: { in: cobros.map((c) => c.id) } } });
+      if (base.asientoContableId) {
+        await tx.detalleAsientoContable.deleteMany({ where: { asientoContableId: base.asientoContableId } });
+        await tx.asientoContable.delete({ where: { id: base.asientoContableId } });
+      }
+      const prestamoIds = [...new Set(cobros.map((c) => String(c.cuota.prestamoPersonalId)))];
+      for (const id of prestamoIds) await recalcularPrestamo(tx, id);
+      return { revertido: true, cobrosRevertidos: cobros.length };
+    }, { timeout: 60000 });
+  } catch (err) {
+    manejarError(err, "revertir el cobro de la cuota");
+  }
+};
+
+/**
+ * Liquidación: al aprobarse, el descuento del préstamo (concepto PRESTAMO_PERSONAL_LIQUIDACION) cancela las cuotas del trabajador, de la más
+ * antigua a la más reciente. El asiento no se crea aquí: el descuento forma parte del asiento consolidado del cierre mensual (Debe pasivo / Haber 1411xx).
+ */
+export const aplicarDescuentoLiquidacion = async (tx, { personalId, planillaId, monto, fecha }, usuarioId = null) => {
+  let resto = r2(monto);
+  if (!(resto > 0)) return 0;
+  const desembolsado = await estadoPorDescripcion(ESTADO_PRESTAMO_PERSONAL.DESEMBOLSADO, tx);
+  const prestamos = await tx.prestamoPersonal.findMany({
+    where: { personalId: BigInt(personalId), estadoId: desembolsado, saldoPendiente: { gt: 0 }, moneda: { codigoSunat: "PEN" } },
+    include: { cuotas: { where: { saldoPendiente: { gt: 0 } }, orderBy: { numeroCuota: "asc" } } },
+    orderBy: { id: "asc" },
+  });
+  for (const prestamo of prestamos) {
+    for (const cuota of prestamo.cuotas) {
+      if (resto <= 0) break;
+      const aplicado = r2(Math.min(resto, num(cuota.saldoPendiente)));
+      await tx.cobroCuotaPrestamoPersonal.create({
+        data: { cuotaPrestamoPersonalId: cuota.id, fechaCobro: new Date(fecha), monto: aplicado, tipoCobro: TIPO_COBRO_CUOTA_PERSONAL.LIQUIDACION, planillaLiquidacionId: BigInt(planillaId), creadoPor: usuarioId ? BigInt(usuarioId) : null },
+      });
+      resto = r2(resto - aplicado);
+    }
+    await recalcularPrestamo(tx, prestamo.id);
+  }
+  return r2(monto - resto);
+};
+
+/**
+ * Deudas de sueldos/salarios pendientes del trabajador (candidatas al cruce de una cuota). Para el formulario de cobro.
+ */
+export const deudasParaCruce = async ({ personalId, empresaId, monedaId }) => {
+  try {
+    return await prisma.deudaConPersonal.findMany({
+      where: {
+        personalId: BigInt(personalId),
+        empresaId: BigInt(empresaId),
+        monedaId: BigInt(monedaId),
+        saldoPendiente: { gt: 0 },
+        estadoId: { notIn: [ESTADOS_DEUDA_PERSONAL.ANULADO, ESTADOS_DEUDA_PERSONAL.CANJEADO, ESTADOS_DEUDA_PERSONAL.PAGADO] },
+        tipoDeuda: { cuentaContable: { codigoCuenta: { startsWith: PREFIJO_CUENTA_REMUNERACIONES } } },
+      },
+      select: { id: true, fechaVencimiento: true, numeroDocumento: true, saldoPendiente: true, observaciones: true, tipoDeuda: { select: { id: true, nombre: true } } },
+      orderBy: [{ fechaVencimiento: "asc" }, { id: "asc" }],
+    });
+  } catch (err) {
+    manejarError(err, "consultar las deudas de sueldos del trabajador");
+  }
+};
+
+/** Los pendientes de Tesorería (desembolsos y cuotas) para integrarlos en la lista de pendientes. */
+export const pendientesDeTesoreria = async ({ empresaId } = {}) => {
+  const [aprobado, desembolsado] = await Promise.all([
+    estadoPorDescripcion(ESTADO_PRESTAMO_PERSONAL.APROBADO),
+    estadoPorDescripcion(ESTADO_PRESTAMO_PERSONAL.DESEMBOLSADO),
+  ]);
+  const incluir = {
+    personal: { select: { id: true, nombres: true, apellidos: true, numeroDocumento: true, enlaceEntidadComercialId: true } },
+    moneda: { select: { id: true, simbolo: true, codigoSunat: true } },
+    empresa: { select: { id: true, razonSocial: true } },
+  };
+  const filtroEmpresa = empresaId ? { empresaId: BigInt(empresaId) } : {};
+  const [paraDesembolsar, conCuotas] = await Promise.all([
+    prisma.prestamoPersonal.findMany({ where: { estadoId: aprobado, ...filtroEmpresa }, include: incluir, orderBy: { id: "asc" } }),
+    prisma.prestamoPersonal.findMany({
+      where: { estadoId: desembolsado, ...filtroEmpresa },
+      include: { ...incluir, cuotas: { where: { saldoPendiente: { gt: 0 } }, orderBy: { numeroCuota: "asc" } } },
+      orderBy: { id: "asc" },
+    }),
+  ]);
+  return { paraDesembolsar, conCuotas };
+};
+
+export default { procesarDesembolso, procesarCobro, revertirCobroCruce, deudasParaCruce, pendientesDeTesoreria, recalcularPrestamo };
