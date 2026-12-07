@@ -20,7 +20,7 @@ export const obtenerPorId = responder((req) => prestamoPersonalService.obtenerPo
 export const simular = responder((req) => prestamoPersonalService.simularCronograma(req.body));
 export const crear = responder((req) => prestamoPersonalService.crear(req.body, usuarioDe(req)), 201);
 export const actualizar = responder((req) => prestamoPersonalService.actualizar(Number(req.params.id), req.body, usuarioDe(req)));
-export const aprobar = responder((req) => prestamoPersonalService.aprobar(Number(req.params.id), usuarioDe(req)));
+export const aprobar = responder((req) => prestamoPersonalService.aprobar(Number(req.params.id), req.body?.claveGerente));
 export const anular = responder((req) => prestamoPersonalService.anular(Number(req.params.id), usuarioDe(req)));
 
 export const pendientesTesoreria = responder((req) => prestamoPersonalTesoreriaService.pendientesDeTesoreria({ empresaId: req.query.empresaId }));

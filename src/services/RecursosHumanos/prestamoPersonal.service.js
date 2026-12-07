@@ -1,6 +1,7 @@
 import prisma from '../../config/prismaClient.js';
 import { NotFoundError, DatabaseError, ValidationError, ConflictError } from '../../utils/errors.js';
 import parametroLegalService from './parametroLegal.service.js';
+import aprobacionGerenteService from '../Usuarios/aprobacionGerente.service.js';
 import {
   ESTADO_PRESTAMO_PERSONAL,
   ESTADO_CUOTA_PRESTAMO_PERSONAL,
@@ -351,12 +352,14 @@ const actualizar = async (id, data, usuarioId = null) => {
 };
 
 /** El gerente aprueba: se vuelven a validar las políticas con la fecha de hoy y pasa a APROBADO (queda listo para Tesorería). */
-const aprobar = async (id, usuarioId) => {
+const aprobar = async (id, claveGerente) => {
   try {
-    if (!usuarioId) throw new ValidationError('No se pudo identificar al usuario que aprueba: su usuario no está asociado a un personal.');
     const prestamo = await obtenerOFallar(id);
     const borrador = await estadoPorDescripcion(ESTADO_PRESTAMO_PERSONAL.BORRADOR);
     if (prestamo.estadoId !== borrador) throw new ConflictError('Solo se puede aprobar un préstamo en BORRADOR.');
+    // La aprobación se firma con la clave del Gerente General de la empresa; el aprobador registrado es él, no quien tiene la sesión abierta
+    const gerente = await aprobacionGerenteService.verificarClave(prestamo.empresaId, claveGerente);
+    const usuarioId = gerente.personalId;
     await validarPoliticas(prisma, {
       empresaId: prestamo.empresaId,
       personalId: prestamo.personalId,

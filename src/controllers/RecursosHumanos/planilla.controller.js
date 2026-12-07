@@ -112,7 +112,7 @@ export async function aprobarJefePersonal(req, res, next) {
 
 export async function aprobarGerencia(req, res, next) {
   try {
-    res.json(toJSONBigInt(await planillaService.aprobarGerencia(Number(req.params.id), usuarioDe(req))));
+    res.json(toJSONBigInt(await planillaService.aprobarGerencia(Number(req.params.id), usuarioDe(req), req.body?.claveGerente)));
   } catch (err) {
     next(err);
   }

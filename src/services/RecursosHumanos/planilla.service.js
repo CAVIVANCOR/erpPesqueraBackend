@@ -11,6 +11,7 @@ import {
 import periodoContableService from '../Contabilidad/periodoContable.service.js';
 import provisionBeneficioService from './provisionBeneficio.service.js';
 import { aplicarDescuentoLiquidacion } from '../Tesoreria/prestamoPersonalTesoreria.service.js';
+import aprobacionGerenteService from '../Usuarios/aprobacionGerente.service.js';
 import { calcularPlanilla } from './planilla/planillaCalculo.js';
 import {
   acumularLineas,
@@ -404,13 +405,15 @@ const reabrir = async (id, usuarioId = null) => {
  * AFP/ONP y 5ta, los aportes del empleador y las provisiones se contabilizan UNA SOLA VEZ en el cierre mensual
  * (cierrePlanilla.service.js), con todas las planillas cuya fecha fin cae en el mes. Ver planillaConceptosMensuales.js.
  */
-const aprobarGerencia = async (id, usuarioId) => {
+const aprobarGerencia = async (id, sesionUsuarioId, claveGerente) => {
   try {
-    if (!usuarioId) throw new ValidationError('No se pudo identificar al usuario que aprueba: su usuario no está asociado a un personal.');
     const planilla = await obtenerOFallar(id);
     if (Number(planilla.estadoId) !== ESTADO_PLANILLA.APROBADO_JEFE_PERSONAL) {
       throw new ConflictError('La planilla debe estar aprobada por la jefa de personal antes de la aprobación de gerencia.');
     }
+    // La aprobación se firma con la clave del Gerente General de la empresa; el aprobador registrado es él, no quien tiene la sesión abierta
+    const gerente = await aprobacionGerenteService.verificarClave(planilla.empresaId, claveGerente);
+    const usuarioId = gerente.personalId;
 
     const trabajadores = await prisma.planillaTrabajador.findMany({
       where: { planillaId: id },
