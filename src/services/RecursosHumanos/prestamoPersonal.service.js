@@ -227,11 +227,19 @@ const prepararSolicitud = async (db, data) => {
   // Montos de cuota editados por el usuario (p. ej. una cuota final mayor): las fechas siguen siendo las del cronograma y la suma debe ser el monto del préstamo
   if (Array.isArray(data.cuotas) && data.cuotas.length > 0) {
     if (data.cuotas.length !== numeroCuotas) throw new ValidationError(`El cronograma tiene ${data.cuotas.length} cuotas y el préstamo ${numeroCuotas}: vuelva a calcular el cronograma.`);
-    const montos = new Map(data.cuotas.map((c) => [Number(c.numeroCuota), redondear(c.montoCuota)]));
+    const editadas = new Map(data.cuotas.map((c) => [Number(c.numeroCuota), c]));
     for (const cuota of cuotas) {
-      const editado = montos.get(cuota.numeroCuota);
-      if (!(editado > 0)) throw new ValidationError(`El monto de la cuota ${cuota.numeroCuota} debe ser mayor a cero.`);
-      cuota.montoCuota = editado;
+      const editada = editadas.get(cuota.numeroCuota);
+      const monto = redondear(editada?.montoCuota);
+      if (!(monto > 0)) throw new ValidationError(`El monto de la cuota ${cuota.numeroCuota} debe ser mayor a cero.`);
+      cuota.montoCuota = monto;
+      // Las fechas también son editables: las quincenas reales no siempre caen en el 15 o el último día del mes
+      if (editada.fechaVencimiento) cuota.fechaVencimiento = aFecha(editada.fechaVencimiento, `La fecha de vencimiento de la cuota ${cuota.numeroCuota}`);
+    }
+    for (let i = 1; i < cuotas.length; i += 1) {
+      if (new Date(cuotas[i].fechaVencimiento).getTime() <= new Date(cuotas[i - 1].fechaVencimiento).getTime()) {
+        throw new ValidationError(`La fecha de la cuota ${cuotas[i].numeroCuota} (${formatoFecha(cuotas[i].fechaVencimiento)}) debe ser posterior a la de la cuota ${cuotas[i - 1].numeroCuota} (${formatoFecha(cuotas[i - 1].fechaVencimiento)}).`);
+      }
     }
     const suma = redondear(cuotas.reduce((s, c) => s + c.montoCuota, 0));
     if (Math.abs(suma - monto) > 0.009) {
@@ -240,7 +248,8 @@ const prepararSolicitud = async (db, data) => {
   }
   const hoy = new Date();
   await validarPoliticas(db, { empresaId, personalId, cuotas, fechaReferencia: hoy, excluirId: data.id });
-  return { empresaId, personalId, monedaId, monto, numeroCuotas, periodicidadDias, fechaPrimeraCuota, cuotas, motivo: data.motivo ? String(data.motivo).trim().slice(0, 250) : null };
+  // La primera cuota guardada es la del cronograma final (puede haberse editado)
+  return { empresaId, personalId, monedaId, monto, numeroCuotas, periodicidadDias, fechaPrimeraCuota: cuotas[0].fechaVencimiento, cuotas, motivo: data.motivo ? String(data.motivo).trim().slice(0, 250) : null };
 };
 
 const listar = async (filtros = {}) => {
@@ -249,7 +258,8 @@ const listar = async (filtros = {}) => {
     if (filtros.empresaId) where.empresaId = BigInt(filtros.empresaId);
     if (filtros.personalId) where.personalId = BigInt(filtros.personalId);
     if (filtros.estado) where.estadoId = await estadoPorDescripcion(ESTADO_PRESTAMO_PERSONAL[String(filtros.estado).toUpperCase()] || filtros.estado);
-    const prestamos = await prisma.prestamoPersonal.findMany({ where, include: incluirListado, orderBy: { id: 'desc' } });
+    // El listado incluye las cuotas: la fila expandible de la pantalla muestra el cronograma sin pedirlo aparte
+    const prestamos = await prisma.prestamoPersonal.findMany({ where, include: incluirDetalle, orderBy: { id: 'desc' } });
     return await conEstados(prestamos);
   } catch (err) {
     manejarError(err, 'listar los préstamos al personal');
