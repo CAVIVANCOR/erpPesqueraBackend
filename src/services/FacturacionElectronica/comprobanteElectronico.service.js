@@ -45,8 +45,16 @@ const adjuntarEstados = async (comprobantes) => {
       })
     : [];
 
+  // Nombre del bien o servicio sujeto a detracción (catálogo 54) para el bloque "Información de la detracción" del PDF
+  const codigosDetraccion = [...new Set(comprobantes.map((c) => String(c.codigoDetraccion || '').trim()).filter(Boolean))];
+  const tiposDetraccion = codigosDetraccion.length
+    ? await prisma.tipoDetraccion.findMany({ where: { codigo: { in: codigosDetraccion } }, select: { codigo: true, nombre: true } })
+    : [];
+  const nombrePorCodigoDetraccion = new Map(tiposDetraccion.map((t) => [t.codigo, t.nombre]));
+
   return comprobantes.map((c) => ({
     ...c,
+    detraccionNombre: nombrePorCodigoDetraccion.get(String(c.codigoDetraccion || '').trim()) || null,
     estadoOSE: porId.get(String(c.estadoOSEId)) || null,
     estadoSUNAT: porId.get(String(c.estadoSUNATId)) || null,
     cuentasDeposito: cuentasDeposito.filter((q) => String(q.empresaId) === String(c.empresaId)),
