@@ -168,6 +168,15 @@ const validarPoliticas = async (db, { empresaId, personalId, cuotas, fechaRefere
   return politicas;
 };
 
+/**
+ * Saldo inicial: el plazo máximo no aplica (ya corrió desde su desembolso original); sí se exige que no haya otra solicitud o préstamo con saldo,
+ * y que no se hayan desembolsado otros préstamos dentro del intervalo contado desde su fecha de desembolso original.
+ */
+const validarPoliticasSaldoInicial = async (db, { empresaId, personalId, fechaDesembolso, excluirId = null }) => {
+  const politicas = await obtenerPoliticas(empresaId, new Date(), db);
+  await validarFrecuencia(db, { personalId, fechaReferencia: fechaDesembolso, intervaloMeses: politicas.intervaloMeses, excluirId });
+};
+
 const generarNumero = async (db, empresaId) => {
   const anio = new Date().getUTCFullYear();
   const prefijo = `PP-${anio}-`;
@@ -190,6 +199,7 @@ const conEstados = async (prestamos, db = prisma) => {
   const resultado = lista.map((p) => ({
     ...p,
     estado: estados.get(String(p.estadoId)) || null,
+    esSaldoInicial: esPrestamoSaldoInicial(p),
     cuotas: p.cuotas?.map((c) => ({ ...c, estado: estados.get(String(c.estadoId)) || null })),
   }));
   return Array.isArray(prestamos) ? resultado : resultado[0];
@@ -201,18 +211,38 @@ const obtenerOFallar = async (id, db = prisma) => {
   return prestamo;
 };
 
+/**
+ * Préstamo de SALDO INICIAL: de años anteriores y aún vigente. Ya se desembolsó (su dinero y su asiento están en el ejercicio anterior y su saldo
+ * en el asiento de apertura), así que no pasa por Tesorería. Se reconoce porque tiene fecha de desembolso sin movimiento de caja ni asiento de
+ * desembolso: un préstamo nuevo solo los tiene después de desembolsarse en Tesorería. Está centralizado aquí para poder pasar a un campo
+ * explícito sin tocar el resto del código.
+ */
+export const esPrestamoSaldoInicial = (prestamo) => Boolean(prestamo.fechaDesembolso && !prestamo.movimientoCajaDesembolsoId && !prestamo.asientoDesembolsoId);
+
 /** Valida los datos de la solicitud y arma el cronograma. */
 const prepararSolicitud = async (db, data) => {
   const empresaId = Number(data.empresaId);
   const personalId = Number(data.personalId);
   const monedaId = Number(data.monedaId);
-  const monto = redondear(data.montoPrestamo);
+  const montoOriginal = redondear(data.montoPrestamo);
+  const esSaldoInicial = data.esSaldoInicial === true || data.esSaldoInicial === 'true';
+  const saldoInicial = esSaldoInicial ? redondear(data.saldoPendiente) : null;
+  // Base del cronograma: el monto del préstamo; en un saldo inicial, solo lo que falta pagar
+  const monto = esSaldoInicial ? saldoInicial : montoOriginal;
   const numeroCuotas = Number(data.numeroCuotas);
   const periodicidadDias = Number(data.periodicidadDias);
   if (!empresaId) throw new ValidationError('Indique la empresa del préstamo.');
   if (!personalId) throw new ValidationError('Indique el trabajador al que se le otorga el préstamo.');
   if (!monedaId) throw new ValidationError('Indique la moneda del préstamo.');
-  if (!(monto > 0)) throw new ValidationError('El monto del préstamo debe ser mayor a cero.');
+  if (!(montoOriginal > 0)) throw new ValidationError(esSaldoInicial ? 'El monto original del préstamo debe ser mayor a cero.' : 'El monto del préstamo debe ser mayor a cero.');
+  let fechaDesembolsoOriginal = null;
+  if (esSaldoInicial) {
+    if (!data.fechaDesembolso) throw new ValidationError('Indique la fecha de desembolso original del préstamo (la fecha en que se entregó el dinero).');
+    fechaDesembolsoOriginal = aFecha(data.fechaDesembolso, 'La fecha de desembolso original');
+    if (fechaDesembolsoOriginal.getTime() >= Date.now()) throw new ValidationError('La fecha de desembolso original de un préstamo de saldo inicial debe ser anterior a hoy.');
+    if (!(saldoInicial > 0)) throw new ValidationError('Indique el saldo pendiente del préstamo: debe ser mayor a cero.');
+    if (saldoInicial > montoOriginal + 0.009) throw new ValidationError(`El saldo pendiente (${saldoInicial.toFixed(2)}) no puede ser mayor al monto original del préstamo (${montoOriginal.toFixed(2)}).`);
+  }
   if (!Number.isInteger(numeroCuotas) || numeroCuotas < 1) throw new ValidationError('El número de cuotas debe ser un entero mayor a cero.');
   if (!PERIODICIDADES_PRESTAMO_PERSONAL.includes(periodicidadDias)) {
     throw new ValidationError(`La periodicidad de pago debe ser ${PERIODICIDADES_PRESTAMO_PERSONAL.join(', ')} días (semanal, quincenal o mensual).`);
@@ -244,13 +274,13 @@ const prepararSolicitud = async (db, data) => {
     }
     const suma = redondear(cuotas.reduce((s, c) => s + c.montoCuota, 0));
     if (Math.abs(suma - monto) > 0.009) {
-      throw new ValidationError(`La suma de las cuotas (${suma.toFixed(2)}) debe ser igual al monto del préstamo (${monto.toFixed(2)}): diferencia de ${redondear(suma - monto).toFixed(2)}. Ajuste los montos de las cuotas.`);
+      throw new ValidationError(`La suma de las cuotas (${suma.toFixed(2)}) debe ser igual ${esSaldoInicial ? 'al saldo pendiente' : 'al monto del préstamo'} (${monto.toFixed(2)}): diferencia de ${redondear(suma - monto).toFixed(2)}. Ajuste los montos de las cuotas.`);
     }
   }
-  const hoy = new Date();
-  await validarPoliticas(db, { empresaId, personalId, cuotas, fechaReferencia: hoy, excluirId: data.id });
+  if (esSaldoInicial) await validarPoliticasSaldoInicial(db, { empresaId, personalId, fechaDesembolso: fechaDesembolsoOriginal, excluirId: data.id });
+  else await validarPoliticas(db, { empresaId, personalId, cuotas, fechaReferencia: new Date(), excluirId: data.id });
   // La primera cuota guardada es la del cronograma final (puede haberse editado)
-  return { empresaId, personalId, monedaId, monto, numeroCuotas, periodicidadDias, fechaPrimeraCuota: cuotas[0].fechaVencimiento, cuotas, motivo: data.motivo ? String(data.motivo).trim().slice(0, 250) : null };
+  return { esSaldoInicial, saldoInicial, fechaDesembolso: fechaDesembolsoOriginal, empresaId, personalId, monedaId, monto: montoOriginal, numeroCuotas, periodicidadDias, fechaPrimeraCuota: cuotas[0].fechaVencimiento, cuotas, motivo: data.motivo ? String(data.motivo).trim().slice(0, 250) : null };
 };
 
 const listar = async (filtros = {}) => {
@@ -307,7 +337,9 @@ const crear = async (data, usuarioId = null) => {
           motivo: solicitud.motivo,
           estadoId: borrador,
           solicitadoPorPersonalId: usuarioId,
-          saldoPendiente: 0,
+          // Saldo inicial: ya tiene su desembolso original y solo debe lo que falta; uno nuevo recibe su fecha y su saldo al desembolsarse en Tesorería
+          saldoPendiente: solicitud.esSaldoInicial ? solicitud.saldoInicial : 0,
+          fechaDesembolso: solicitud.esSaldoInicial ? solicitud.fechaDesembolso : null,
           creadoPor: usuarioId,
           cuotas: { create: solicitud.cuotas.map((c) => ({ ...c, saldoPendiente: c.montoCuota, estadoId: pendiente })) },
         },
@@ -340,6 +372,8 @@ const actualizar = async (id, data, usuarioId = null) => {
           periodicidadDias: solicitud.periodicidadDias,
           fechaPrimeraCuota: solicitud.fechaPrimeraCuota,
           motivo: solicitud.motivo,
+          saldoPendiente: solicitud.esSaldoInicial ? solicitud.saldoInicial : 0,
+          fechaDesembolso: solicitud.esSaldoInicial ? solicitud.fechaDesembolso : null,
           actualizadoPor: usuarioId,
           cuotas: { create: solicitud.cuotas.map((c) => ({ ...c, saldoPendiente: c.montoCuota, estadoId: pendiente })) },
         },
@@ -360,16 +394,27 @@ const aprobar = async (id, claveGerente) => {
     // La aprobación se firma con la clave del Gerente General de la empresa; el aprobador registrado es él, no quien tiene la sesión abierta
     const gerente = await aprobacionGerenteService.verificarClave(prestamo.empresaId, claveGerente);
     const usuarioId = gerente.personalId;
-    await validarPoliticas(prisma, {
-      empresaId: prestamo.empresaId,
-      personalId: prestamo.personalId,
-      cuotas: prestamo.cuotas.map((c) => ({ ...c, fechaVencimiento: c.fechaVencimiento })),
-      fechaReferencia: new Date(),
-      excluirId: prestamo.id,
-    });
+    // Saldo inicial: el dinero ya se entregó en un ejercicio anterior, así que al aprobarse queda DESEMBOLSADO (vigente, con sus cuotas por cobrar)
+    // sin pasar por Tesorería ni crear asiento: su saldo ya está en el asiento de apertura.
+    const saldoInicial = esPrestamoSaldoInicial(prestamo);
+    if (saldoInicial) await validarPoliticasSaldoInicial(prisma, { empresaId: prestamo.empresaId, personalId: prestamo.personalId, fechaDesembolso: prestamo.fechaDesembolso, excluirId: prestamo.id });
+    else {
+      await validarPoliticas(prisma, {
+        empresaId: prestamo.empresaId,
+        personalId: prestamo.personalId,
+        cuotas: prestamo.cuotas.map((c) => ({ ...c, fechaVencimiento: c.fechaVencimiento })),
+        fechaReferencia: new Date(),
+        excluirId: prestamo.id,
+      });
+    }
     await prisma.prestamoPersonal.update({
       where: { id: prestamo.id },
-      data: { estadoId: await estadoPorDescripcion(ESTADO_PRESTAMO_PERSONAL.APROBADO), aprobadoPorPersonalId: usuarioId, aprobadoEn: new Date(), actualizadoPor: usuarioId },
+      data: {
+        estadoId: await estadoPorDescripcion(saldoInicial ? ESTADO_PRESTAMO_PERSONAL.DESEMBOLSADO : ESTADO_PRESTAMO_PERSONAL.APROBADO),
+        aprobadoPorPersonalId: usuarioId,
+        aprobadoEn: new Date(),
+        actualizadoPor: usuarioId,
+      },
     });
     return await obtenerPorId(id);
   } catch (err) {
