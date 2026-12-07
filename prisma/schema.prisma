@@ -2650,6 +2650,7 @@ model Empresa {
   asistenciasResueltas   AsistenciaResolucion[]
   cronogramasVencimiento CronogramaVencimiento[]
   provisionesBeneficio   ProvisionBeneficio[]
+  prestamosPersonal               PrestamoPersonal[]
 
   @@index([monedaCalculosLiqId])
   @@index([regimenLaboralId])
@@ -3691,7 +3692,7 @@ model Moneda {
   pagosPrestamoRelMonedaPrestamista    PagoPrestamoRelacionado[] @relation("PagoPrestamoRelMonedaPrestamista")
   prestamosEntidad                     PrestamoEntidad[] @relation("PrestamoEntidadMoneda")
   pagosPrestamoEntidad                 PagoPrestamoEntidad[] @relation("PagoPrestamoEntidadMoneda")
-
+  prestamosPersonal                    PrestamoPersonal[]
 }
 
 model MotivoAcceso {
@@ -4295,7 +4296,8 @@ model Personal {
   horariosAsignados      PersonalHorario[]
   asistenciasResueltas   AsistenciaResolucion[]
   provisionesBeneficio   ProvisionBeneficio[]
-
+  prestamosPersonal                PrestamoPersonal[]       @relation("PrestamoPersonalTrabajador")
+  
   @@index([centroCostoId])         // ⭐ NUEVO
   @@index([entidadPensionId])
 
@@ -4804,6 +4806,86 @@ model Planilla {
   @@index([empresaId, fechaInicio])
   @@index([estadoId])
 }
+
+
+
+// ============================================
+// PRÉSTAMOS AL PERSONAL (sin interés; máx. 4 meses; uno cada 6 meses)
+// Flujo: BORRADOR (solicita la jefa de personal) -> APROBADO (gerente) -> DESEMBOLSADO (Tesorería) -> CANCELADO. Se puede ANULAR antes de desembolsar.
+// ============================================
+model PrestamoPersonal {
+  id                          BigInt    @id @default(autoincrement())
+  empresaId                   BigInt
+  personalId                  BigInt
+  numeroPrestamo              String    @db.VarChar(30)               // Correlativo, ej. PP-2027-0001
+  monedaId                    BigInt
+  montoPrestamo               Decimal   @db.Decimal(18, 2)
+  numeroCuotas                Int
+  periodicidadDias            Int                                     // 15 = quincenal, 30 = mensual
+  fechaPrimeraCuota           DateTime
+  motivo                      String?   @db.VarChar(250)
+  estadoId                    BigInt                                  // EstadoMultiFuncion: BORRADOR, APROBADO, DESEMBOLSADO, CANCELADO, ANULADO
+  solicitadoPorPersonalId     BigInt?                                 // Jefa de personal
+  aprobadoPorPersonalId       BigInt?                                 // Gerente
+  aprobadoEn                  DateTime?
+  fechaDesembolso             DateTime?                               // Desde aquí se cuentan los 6 meses para otro préstamo
+  movimientoCajaDesembolsoId  BigInt?                                 // Egreso de Tesorería
+  asientoDesembolsoId         BigInt?
+  saldoPendiente              Decimal   @default(0) @db.Decimal(18, 2)
+  creadoEn                    DateTime  @default(now())
+  creadoPor                   BigInt?
+  actualizadoEn               DateTime  @updatedAt
+  actualizadoPor              BigInt?
+
+  empresa                     Empresa      @relation(fields: [empresaId], references: [id])
+  personal                    Personal     @relation("PrestamoPersonalTrabajador", fields: [personalId], references: [id])
+  moneda                      Moneda       @relation(fields: [monedaId], references: [id])
+  cuotas                      CuotaPrestamoPersonal[]
+
+  @@unique([empresaId, numeroPrestamo])
+  @@index([personalId, fechaDesembolso])
+  @@index([empresaId, estadoId])
+}
+
+model CuotaPrestamoPersonal {
+  id                  BigInt    @id @default(autoincrement())
+  prestamoPersonalId  BigInt
+  numeroCuota         Int
+  fechaVencimiento    DateTime
+  montoCuota          Decimal   @db.Decimal(18, 2)
+  montoCobrado        Decimal   @default(0) @db.Decimal(18, 2)
+  saldoPendiente      Decimal   @db.Decimal(18, 2)
+  estadoId            BigInt                                         // PENDIENTE, PARCIAL, COBRADA
+  creadoEn            DateTime  @default(now())
+  actualizadoEn       DateTime  @updatedAt
+
+  prestamo            PrestamoPersonal @relation(fields: [prestamoPersonalId], references: [id], onDelete: Cascade)
+  cobros              CobroCuotaPrestamoPersonal[]
+
+  @@unique([prestamoPersonalId, numeroCuota])
+  @@index([fechaVencimiento, estadoId])
+}
+
+// Cada cobro de una cuota (permite cobrar varias a la vez y revertir por operación)
+model CobroCuotaPrestamoPersonal {
+  id                        BigInt    @id @default(autoincrement())
+  cuotaPrestamoPersonalId   BigInt
+  fechaCobro                DateTime
+  monto                     Decimal   @db.Decimal(18, 2)
+  tipoCobro                 String    @db.VarChar(20)                // CRUCE_SUELDO | PAGO_BANCO | LIQUIDACION
+  deudaConPersonalId        BigInt?                                  // Deuda de sueldos reducida (CRUCE_SUELDO)
+  movimientoCajaId          BigInt?                                  // Ingreso al banco (PAGO_BANCO)
+  asientoContableId         BigInt?
+  planillaLiquidacionId     BigInt?                                  // Liquidación que lo descontó (LIQUIDACION)
+  revertido                 Boolean   @default(false)
+  creadoEn                  DateTime  @default(now())
+  creadoPor                 BigInt?
+
+  cuota                     CuotaPrestamoPersonal @relation(fields: [cuotaPrestamoPersonalId], references: [id], onDelete: Cascade)
+
+  @@index([cuotaPrestamoPersonalId])
+}
+
 
 
 
