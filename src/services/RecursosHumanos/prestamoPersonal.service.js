@@ -223,6 +223,21 @@ const prepararSolicitud = async (db, data) => {
   if (!personal) throw new ValidationError('El trabajador no pertenece a la empresa indicada.');
 
   const cuotas = generarCronograma({ monto, numeroCuotas, periodicidadDias, fechaPrimeraCuota });
+
+  // Montos de cuota editados por el usuario (p. ej. una cuota final mayor): las fechas siguen siendo las del cronograma y la suma debe ser el monto del préstamo
+  if (Array.isArray(data.cuotas) && data.cuotas.length > 0) {
+    if (data.cuotas.length !== numeroCuotas) throw new ValidationError(`El cronograma tiene ${data.cuotas.length} cuotas y el préstamo ${numeroCuotas}: vuelva a calcular el cronograma.`);
+    const montos = new Map(data.cuotas.map((c) => [Number(c.numeroCuota), redondear(c.montoCuota)]));
+    for (const cuota of cuotas) {
+      const editado = montos.get(cuota.numeroCuota);
+      if (!(editado > 0)) throw new ValidationError(`El monto de la cuota ${cuota.numeroCuota} debe ser mayor a cero.`);
+      cuota.montoCuota = editado;
+    }
+    const suma = redondear(cuotas.reduce((s, c) => s + c.montoCuota, 0));
+    if (Math.abs(suma - monto) > 0.009) {
+      throw new ValidationError(`La suma de las cuotas (${suma.toFixed(2)}) debe ser igual al monto del préstamo (${monto.toFixed(2)}): diferencia de ${redondear(suma - monto).toFixed(2)}. Ajuste los montos de las cuotas.`);
+    }
+  }
   const hoy = new Date();
   await validarPoliticas(db, { empresaId, personalId, cuotas, fechaReferencia: hoy, excluirId: data.id });
   return { empresaId, personalId, monedaId, monto, numeroCuotas, periodicidadDias, fechaPrimeraCuota, cuotas, motivo: data.motivo ? String(data.motivo).trim().slice(0, 250) : null };
