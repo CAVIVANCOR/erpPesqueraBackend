@@ -280,6 +280,77 @@ const consultarTicket = async (empresa, nombreArchivo) => {
   return { resultado: { enProceso: false, ...normalizarRespuesta(cuerpo) }, crudo: sinArchivos(cuerpo) };
 };
 
+/**
+ * Credenciales OAuth2 del propio RUC emisor que SUNAT exige para las guías de remisión (Smart PSE no las guarda: viajan en cada petición).
+ * `sol_user` es RUC + usuario secundario SOL; si el usuario ya viene con el RUC por delante no se repite.
+ */
+const credencialesGuia = (empresa, credenciales, { opcionales = false } = {}) => {
+  const { solUsuario, solClave, clientId, clientSecret } = credenciales || {};
+  const nombre = empresa?.razonSocial ? ` de ${empresa.razonSocial}` : '';
+  // En el entorno DEMO (beta de SUNAT) Smart PSE no exige los 4 datos: se pueden omitir para probar
+  if (opcionales && !solUsuario && !solClave && !clientId && !clientSecret) return {};
+  if (!solUsuario || !solClave || !clientId || !clientSecret) {
+    throw new ValidationError(
+      `Faltan las credenciales de guías de remisión${nombre} (usuario SOL, clave SOL, Client ID y Client Secret de la API de SUNAT). Complételas en Maestros > Empresas.`,
+    );
+  }
+  const ruc = String(empresa.ruc || '').trim();
+  const usuario = String(solUsuario).trim();
+  return {
+    sol_user: usuario.startsWith(ruc) ? usuario : `${ruc}${usuario}`,
+    sol_password: solClave,
+    client_id_sunat: clientId,
+    client_secret_sunat: clientSecret,
+  };
+};
+
+/**
+ * Firma la guía de remisión (09) y la envía a SUNAT por su API REST de guías (Flujo A). A diferencia de las facturas, la guía NO queda
+ * aceptada al enviarla: SUNAT devuelve un ticket (`pendiente: true`) y hay que consultarlo con `consultarGuia` hasta obtener el CDR.
+ *
+ * @param {object} empresa - Empresa emisora con sus credenciales de Smart PSE
+ * @param {{ nombreArchivo: string, xml: string|Buffer, credenciales: {solUsuario, solClave, clientId, clientSecret} }} guia - XML UBL SIN firmar
+ */
+const emitirGuia = async (empresa, { nombreArchivo, xml, credenciales }) => {
+  if (!nombreArchivo || !xml) throw new ValidationError('Falta el nombre del archivo o el XML de la guía para enviar a Smart PSE.');
+  const config = obtenerConfiguracion(empresa);
+  const extra = credencialesGuia(empresa, credenciales, { opcionales: config.entorno === ENTORNOS.DEMO });
+  const token = await obtenerToken(config);
+
+  const { estado, cuerpo } = await peticion(config, 'POST', '/api/v1/documents/process', {
+    token,
+    contexto: nombreArchivo,
+    cuerpo: { nombre_archivo: nombreArchivo, contenido_archivo: Buffer.from(xml).toString('base64'), environment: config.entorno, ...extra },
+  });
+  if (estado !== 200) {
+    if (estado === 401) cacheTokens.delete(`${config.url}|${config.usuario}`);
+    throw errorDeRespuesta(estado, cuerpo, nombreArchivo);
+  }
+  return { resultado: normalizarRespuesta(cuerpo), crudo: sinArchivos(cuerpo) };
+};
+
+/**
+ * Consulta el ticket de una guía de remisión. El ticket lo resuelve nuestro servidor (no Smart PSE), por eso se envían de nuevo las
+ * credenciales del RUC emisor. En la primera consulta exitosa el CDR debe guardarse: SUNAT invalida el ticket una vez resuelto.
+ */
+const consultarGuia = async (empresa, { nombreArchivo, credenciales }) => {
+  const config = obtenerConfiguracion(empresa);
+  const extra = credencialesGuia(empresa, credenciales, { opcionales: config.entorno === ENTORNOS.DEMO });
+  const token = await obtenerToken(config);
+
+  const consulta = new URLSearchParams({ environment: config.entorno, ...extra });
+  const { estado, cuerpo } = await peticion(config, 'GET', `/api/v1/documents/${encodeURIComponent(nombreArchivo)}/status?${consulta.toString()}`, {
+    token,
+    contexto: nombreArchivo,
+  });
+  if (estado === 202) return { resultado: { enProceso: true, mensaje: cuerpo?.mensaje || 'En proceso' }, crudo: cuerpo };
+  if (estado !== 200) {
+    if (estado === 401) cacheTokens.delete(`${config.url}|${config.usuario}`);
+    throw errorDeRespuesta(estado, cuerpo, nombreArchivo);
+  }
+  return { resultado: { enProceso: false, ...normalizarRespuesta(cuerpo) }, crudo: sinArchivos(cuerpo) };
+};
+
 // Para la bitácora (EnvioOSE) no se guardan los archivos en base64: ya se conservan en disco y harían crecer la tabla
 const sinArchivos = (cuerpo) => ({
   ...cuerpo,
@@ -292,6 +363,8 @@ export default {
   construirNombreArchivo,
   emitirDocumento,
   consultarTicket,
+  emitirGuia,
+  consultarGuia,
   // Expuestos para pruebas y para el orquestador (lectura de archivos recibidos)
   extraerArchivo,
   leerCdr,
