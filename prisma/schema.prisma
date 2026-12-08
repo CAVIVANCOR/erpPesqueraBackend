@@ -546,6 +546,7 @@ model ConceptoMovAlmacen {
   tipoMovimientoId      BigInt
   tipoAlmacenId         BigInt
   activo                Boolean               @default(true)
+  codigoMotivoTrasladoSunat     String?   @db.VarChar(2)     // Catálogo 20 SUNAT: 01 Venta, 02 Compra, 04 Traslado entre establecimientos de la misma empresa, ...
 
   movimientos      MovimientoAlmacen[]
   tipoConcepto     TipoConcepto  @relation(fields: [tipoConceptoId], references: [id])
@@ -2561,6 +2562,11 @@ model Empresa {
   facturacionElectronicaEntorno       String      @default("DEMO") @db.VarChar(12) // "DEMO" | "PRODUCCION"
   facturacionElectronicaBoletaModo    String      @default("INDIVIDUAL") @db.VarChar(20) // "INDIVIDUAL" | "RESUMEN_DIARIO"
 
+  greSolUsuario                 String?   @db.VarChar(40)    // Usuario secundario SOL (sin el RUC) con perfil de guías de remisión
+  greSolClave                   String?   @db.VarChar(120)   // Clave SOL de ese usuario
+  greClientId                   String?   @db.VarChar(80)    // Client ID de la API SUNAT de guías (SOL > API SUNAT > Credenciales)
+  greClientSecret               String?   @db.VarChar(120)   // Client Secret de esa credencial
+
   ultimoCorrelativoOperacionCaja      BigInt?     @default(0)
   porcentajePercepcion                Decimal?    @db.Decimal(5, 2)  // 🆕 AGREGAR ESTA LÍNEA
   porcentajeImpuestoRenta             Decimal?    @default(8.00) @db.Decimal(5, 2)  // % Impuesto a la Renta para Recibos por Honorarios
@@ -2755,6 +2761,9 @@ model EntidadComercial {
   esAgenteRetencion                          Boolean  @default(false)
   precioPorTonComisionFidelizacion           Decimal? @default(0.00) @db.Decimal(7,2)
 
+  registroMtc          String?   @db.VarChar(30)    // N° de registro MTC (transportistas)
+
+
   tipoDocumento        TiposDocIdentidad   @relation(fields: [tipoDocumentoId], references: [id])
   tipoEntidad          TipoEntidad         @relation(fields: [tipoEntidadId], references: [id])
   formaPago            FormaPago           @relation(fields: [formaPagoId], references: [id])
@@ -2894,6 +2903,7 @@ model VehiculoEntidad {
   capacidadTon       Decimal?
   numeroSerie        String?
   numeroMotor        String?
+  tuceCertificado    String?   @db.VarChar(30)    // TUCE o certificado de habilitación vehicular
   cesado             Boolean          @default(false)
   fechaCreacion        DateTime               @default(now())
   fechaActualizacion   DateTime?
@@ -2905,6 +2915,26 @@ model VehiculoEntidad {
   entidadComercial   EntidadComercial @relation(fields: [entidadComercialId], references: [id])
   tipoVehiculo       TipoVehiculo     @relation(fields: [tipoVehiculoId], references: [id])
 }
+
+// Conductores reutilizables (propios o de la empresa transportista), para las guías de remisión
+model ConductorEntidad {
+  id                    BigInt    @id @default(autoincrement())
+  entidadComercialId    BigInt                                       // Transportista o empresa a la que pertenece
+  codigoTipoDocumento   String    @default("1") @db.VarChar(1)       // 1 = DNI
+  numeroDocumento       String    @db.VarChar(15)
+  nombres               String    @db.VarChar(100)
+  apellidos             String    @db.VarChar(100)
+  numeroLicencia        String    @db.VarChar(20)
+  cesado                Boolean   @default(false)
+  creadoEn              DateTime  @default(now())
+  creadoPor             BigInt?
+  actualizadoEn         DateTime  @updatedAt
+  actualizadoPor        BigInt?
+
+  @@unique([entidadComercialId, numeroDocumento])
+}
+
+
 
 model PrecioEntidad {
   id                 BigInt           @id @default(autoincrement())
@@ -3731,6 +3761,14 @@ model MovimientoAlmacen {
   dirDestinoId             BigInt?
   numGuiaSunat             String?                    @db.VarChar(40)
   fechaGuiaSunat           DateTime?
+  conductorId              BigInt?                      // Conductor del traslado (ConductorEntidad)
+  estadoGuiaSunat          String?   @db.VarChar(40)    // PENDIENTE | ACEPTADA | RECHAZADA (vacío = sin guía electrónica)
+  ticketGuiaSunat          String?   @db.VarChar(100)    // Ticket que devuelve SUNAT; se consulta hasta obtener el CDR
+  mensajeGuiaSunat         String?   @db.VarChar(500)   // Código y mensaje de la respuesta de SUNAT
+  urlGuiaXml               String?                      // XML firmado de la guía
+  urlGuiaCdr               String?                      // Constancia de recepción (CDR)
+  urlGuiaPdf               String?                      // Representación impresa de la guía electrónica
+
   transportistaId          BigInt?
   vehiculoId               BigInt?
   agenciaEnvioId           BigInt?
