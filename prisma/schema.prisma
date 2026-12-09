@@ -1403,6 +1403,7 @@ model PreFactura {
   detraccion                  Detraccion?         // ✅ AGREGAR - Detracción asociada (1:1)
   retencion                   Retencion?          // ✅ AGREGAR - Retención asociada (1:1) - Cuando a MEGUI le retienen
   percepcion                  Percepcion?         // ✅ AGREGAR - Percepción asociada (1:1) - Futuro: cuando MEGUI percibe
+  descargasPesca              DescargaFaenaPesca[] @relation("DescargaPreFactura")
 
   // Índices
   @@index([empresaId, fechaDocumento])
@@ -1737,6 +1738,9 @@ model DescargaFaenaPesca {
   urlInformeDescargaProduce    String?
   movIngresoAlmacenId          BigInt?
   movSalidaAlmacenId           BigInt?                // ⭐ NUEVO CAMPO
+  
+  preFacturaId                 BigInt? // Prefactura (orden de servicio del cliente) que liquida esta descarga; vacío = pendiente de facturar
+
   especieId                    BigInt?
   toneladas                    Decimal?
   porcentajeJuveniles          Decimal?
@@ -1763,6 +1767,7 @@ model DescargaFaenaPesca {
   movIngresoAlmacen  MovimientoAlmacen? @relation("DescargaMovimientoIngreso", fields: [movIngresoAlmacenId], references: [id])
   movSalidaAlmacen   MovimientoAlmacen? @relation("DescargaMovimientoSalida", fields: [movSalidaAlmacenId], references: [id])  // ⭐ NUEVA RELACIÓN
   plataformaRecepcionPesca DetPlataformaRecepcionPesca? @relation(fields: [plataformaRecepcionPescaId], references: [id])
+  preFactura PreFactura? @relation("DescargaPreFactura", fields: [preFacturaId], references: [id])
 
 
   @@index([movIngresoAlmacenId])
@@ -1777,6 +1782,7 @@ model DescargaFaenaPesca {
   @@index([especieId])
   @@index([faenaPescaId])
   @@index([plataformaRecepcionPescaId])
+  @@index([preFacturaId])
 
 }
 
