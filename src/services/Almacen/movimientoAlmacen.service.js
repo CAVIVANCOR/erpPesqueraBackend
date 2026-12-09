@@ -221,6 +221,7 @@ const crear = async (data) => {
         fechaGuiaSunat: data.fechaGuiaSunat,
         transportistaId: data.transportistaId,
         vehiculoId: data.vehiculoId,
+        conductorId: data.conductorId,
         agenciaEnvioId: data.agenciaEnvioId,
         dirAgenciaEnvioId: data.dirAgenciaEnvioId,
         personalRespAlmacen: data.personalRespAlmacen,

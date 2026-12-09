@@ -135,6 +135,17 @@ async function validarEmpresa(data) {
       throw new ValidationError('El entorno de facturación electrónica debe ser DEMO o PRODUCCION');
     }
   }
+  // Guías de remisión electrónicas: credenciales OAuth2 del RUC en la API de SUNAT (usuario SOL, clave SOL, Client ID y Client Secret)
+  for (const [campo, maximo, nombre] of [
+    ['greSolUsuario', 40, 'El usuario SOL de guías'],
+    ['greSolClave', 120, 'La clave SOL de guías'],
+    ['greClientId', 80, 'El Client ID de guías'],
+    ['greClientSecret', 120, 'El Client Secret de guías'],
+  ]) {
+    if (data[campo] !== undefined && data[campo] !== null && String(data[campo]).trim().length > maximo) {
+      throw new ValidationError(`${nombre} no puede exceder ${maximo} caracteres`);
+    }
+  }
   // INDIVIDUAL: cada boleta se envía a SUNAT al emitirla. RESUMEN_DIARIO: las boletas se agrupan en un resumen diario (RC)
   if (data.facturacionElectronicaBoletaModo !== undefined && data.facturacionElectronicaBoletaModo !== null) {
     if (!['INDIVIDUAL', 'RESUMEN_DIARIO'].includes(String(data.facturacionElectronicaBoletaModo).trim().toUpperCase())) {

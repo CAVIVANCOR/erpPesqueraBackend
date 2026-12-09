@@ -167,6 +167,7 @@ const crearMovimientoAlmacenCompleto = async (
           fechaGuiaSunat: cabecera.fechaGuiaSunat || null,
           transportistaId: cabecera.transportistaId || null,
           vehiculoId: cabecera.vehiculoId || null,
+          conductorId: cabecera.conductorId || null,
           agenciaEnvioId: cabecera.agenciaEnvioId || null,
           dirAgenciaEnvioId: cabecera.dirAgenciaEnvioId || null,
           personalRespAlmacen: cabecera.personalRespAlmacen || null,
