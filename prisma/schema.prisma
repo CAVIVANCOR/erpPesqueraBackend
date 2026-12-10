@@ -4882,7 +4882,8 @@ model PrestamoPersonal {
   actualizadoEn               DateTime  @updatedAt
   actualizadoPor              BigInt?
   urlSolicitudFirmadaPdf      String?   // PDF de la solicitud firmada por el trabajador (con huella), adjuntado por la jefa de personal
-  
+  esGerencial                 Boolean  @default(false)  // true = libro gerencial (no entra al fiscal): saldos iniciales de locadores y personas sin figurar como locación
+
   empresa                     Empresa      @relation(fields: [empresaId], references: [id])
   personal                    Personal     @relation("PrestamoPersonalTrabajador", fields: [personalId], references: [id])
   moneda                      Moneda       @relation(fields: [monedaId], references: [id])
