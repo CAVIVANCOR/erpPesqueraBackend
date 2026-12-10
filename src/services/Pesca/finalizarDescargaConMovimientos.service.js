@@ -1,17 +1,15 @@
 import prisma from '../../config/prismaClient.js';
 import { ValidationError } from '../../utils/errors.js';
 import crearMovimientoAlmacenService from '../Almacen/crearMovimientoAlmacen.service.js';
-import buscarPrecioProductoService from '../Ventas/buscarPrecioProducto.service.js';
-import crearPreFacturaCompletaService from '../Ventas/crearPreFacturaCompleta.service.js';
-import { validarTipoCambio } from '../../utils/tipoCambio.util.js';
 import { calcularEgresosEntregaRendir } from './egresosEntregaRendir.service.js';
 
 /**
- * Servicio para finalizar una descarga individual y generar movimientos de almacén
+ * Servicio para finalizar una descarga individual y cargar el stock con la pesca
  * 
- * Genera DOS movimientos automáticamente:
+ * Genera UN solo movimiento automático:
  * - INGRESO (Concepto 1): De Proveedor MEGUI a Almacén
- * - SALIDA (Concepto 3): De Almacén a Cliente
+ * La salida de stock y la prefactura se generan después, desde la orden de servicio del cliente
+ * (ver prefacturaOrdenServicioPesca.service.js).
  * 
  * @param {BigInt} descargaId - ID de la descarga de faena pesca
  * @param {BigInt} temporadaPescaId - ID de la temporada de pesca
@@ -59,6 +57,12 @@ const finalizarDescargaConMovimientos = async (descargaId, temporadaPescaId, usu
       // ELIMINAR MOVIMIENTOS EXISTENTES SI LOS HAY (REGENERACIÓN)
       // ============================================
       
+      // Una descarga ya liquidada en una prefactura (orden de servicio) no se regenera: su ingreso respalda esa venta.
+      if (descarga.preFacturaId) {
+        const pf = await tx.preFactura.findUnique({ where: { id: descarga.preFacturaId }, select: { codigo: true, numeroDocumento: true } });
+        throw new ValidationError(`La descarga ya está liquidada en la prefactura ${pf?.numeroDocumento || pf?.codigo || descarga.preFacturaId}. Elimine esa prefactura para liberar la descarga antes de volver a finalizarla.`);
+      }
+
       let esRegeneracion = false;
       
       if (descarga.movIngresoAlmacenId || descarga.movSalidaAlmacenId) {
@@ -225,208 +229,22 @@ const finalizarDescargaConMovimientos = async (descargaId, temporadaPescaId, usu
         tx
       );
 
-      // ============================================
-      // PASO 6: BUSCAR SERIE PARA SALIDA
-      // ============================================
-      
-      const serieSalida = await tx.serieDoc.findFirst({
-        where: {
-          empresaId: temporada.empresaId,
-          tipoDocumentoId: BigInt(14), // SALIDA DE ALMACÉN
-          tipoAlmacenId: BigInt(2), // MATERIA PRIMA
-          activo: true
-        }
-      });
-
-      if (!serieSalida) {
-        throw new ValidationError(
-          `No se encontró una serie activa para SALIDA DE ALMACÉN (Materia Prima) en la empresa ${temporada.empresaId}. ` +
-          `Por favor, configure una serie en el módulo de Series de Documentos con Tipo Documento=SALIDA y Tipo Almacén=MATERIA PRIMA.`
-        );
-      }
 
       // ============================================
-      // PASO 7: GENERAR MOVIMIENTO DE SALIDA
+      // PASO 6: ACTUALIZAR DESCARGA CON EL MOVIMIENTO DE INGRESO
       // ============================================
-      
-      const cabeceraSalida = {
-        empresaId: temporada.empresaId,
-        tipoDocumentoId: BigInt(14),
-        conceptoMovAlmacenId: BigInt(3),
-        serieDocId: serieSalida.id,
-        fechaDocumento: new Date(),
-        entidadComercialId: descarga.clienteId,
-        estadoDocAlmacenId: BigInt(30),
-        faenaPescaId: descarga.faenaPescaId,
-        embarcacionId: descarga.faenaPesca.embarcacionId,
-        personalRespAlmacen: parametroAprobador.personalRespId,
-        esCustodia: false,
-        unidadNegocioId: temporada.unidadNegocioId,
-        observaciones: `Salida automática - Temporada ID: ${temporada.id} - Resolución: ${temporada.numeroResolucion || 'N/A'} - Fecha: ${temporada.fechaInicio ? new Date(temporada.fechaInicio).toLocaleDateString('es-PE') : 'N/A'} - Faena ID: ${descarga.faenaPescaId} - Fecha Faena: ${descarga.faenaPesca?.fechaSalida ? new Date(descarga.faenaPesca.fechaSalida).toLocaleDateString('es-PE') : 'N/A'} - Descarga ID: ${descarga.id} - Fecha Descarga: ${descarga.fechaHoraInicioDescarga ? new Date(descarga.fechaHoraInicioDescarga).toLocaleDateString('es-PE') : 'N/A'}`
-      };
-
-      const detallesSalida = [{
-        productoId: producto.id,
-        cantidad: descarga.toneladas,
-        peso: descarga.toneladas,
-        lote: temporada.numeroResolucion || '',
-        fechaProduccion: descarga.fechaHoraInicioDescarga,
-        fechaVencimiento: fechaVencimiento,
-        fechaIngreso: descarga.fechaHoraInicioDescarga,
-        nroSerie: '',
-        nroContenedor: '',
-        estadoMercaderiaId: BigInt(6),
-        estadoCalidadId: BigInt(10),
-        entidadComercialId: descarga.clienteId,
-        esCustodia: false,
-        empresaId: temporada.empresaId,
-        costoUnitario: costoUnitario,
-        observaciones: null
-      }];
-
-      const movimientoSalida = await crearMovimientoAlmacenService.crearMovimientoAlmacenCompleto(
-        cabeceraSalida,
-        detallesSalida,
-        usuarioId,
-        tx
-      );
-
-      // ============================================
-      // PASO 8: GENERAR PREFACTURA AUTOMÁTICAMENTE
-      // ============================================
-      
-      let preFacturaGenerada = null;
-      
-      try {
-        // 6.1: Buscar precio del producto (primero cliente, luego MEGUI)
-        let precioInfo = await buscarPrecioProductoService.buscarPrecioProducto(
-          descarga.clienteId,
-          producto.id,
-          tx
-        );
-
-        if (!precioInfo) {
-          precioInfo = await buscarPrecioProductoService.buscarPrecioProducto(
-            empresaMegui.entidadComercialId,
-            producto.id,
-            tx
-          );
-        }
-
-        if (!precioInfo) {
-          // console.warn(`⚠️ No se encontró precio para producto ${producto.id}. PreFactura no será generada.`);
-        } else {
-          // 6.2: Obtener tipo de cambio
-          const tipoCambio = await validarTipoCambio(null, new Date());
-
-          // 6.4: Convertir precio si es necesario
-          let precioUnitarioFinal = precioInfo.precio;
-          const monedaPreFactura = BigInt(1); // PEN por defecto
-
-          if (precioInfo.monedaId !== monedaPreFactura) {
-            if (precioInfo.monedaId === BigInt(2) && monedaPreFactura === BigInt(1)) {
-              // USD → PEN
-              precioUnitarioFinal = precioInfo.precio * Number(tipoCambio);
-            } else if (precioInfo.monedaId === BigInt(1) && monedaPreFactura === BigInt(2)) {
-              // PEN → USD
-              precioUnitarioFinal = precioInfo.precio / Number(tipoCambio);
-            }
-          }
-
-          // 6.5: Calcular montos
-          const cantidad = Number(descarga.toneladas);
-          const subtotal = cantidad * precioUnitarioFinal;
-          const exoneradoIgv = false; // Ajustar según cliente si es necesario
-          const porcentajeIgv = exoneradoIgv ? 0 : 18.00;
-          const totalIGV = exoneradoIgv ? 0 : (subtotal * 0.18);
-          const total = subtotal + totalIGV;
-
-          // 6.6: Obtener serie de PreFactura
-          const seriePreFactura = await tx.serieDoc.findFirst({
-            where: {
-              empresaId: temporada.empresaId,
-              tipoDocumentoId: BigInt(19), // PRE FACTURA
-              tipoAlmacenId: BigInt(2), // MATERIA PRIMA
-              activo: true
-            }
-          });
-
-          if (!seriePreFactura) {
-            // console.warn(`⚠️ No se encontró serie activa para PRE FACTURA (Materia Prima) en empresa ${temporada.empresaId}. PreFactura no será generada. Configure una serie con Tipo Documento=PRE FACTURA y Tipo Almacén=MATERIA PRIMA.`);
-          } else {
-            // 6.7: Preparar cabecera de PreFactura
-            const fechaDocumentoPreFactura = new Date();
-            const cabeceraPreFactura = {
-              empresaId: temporada.empresaId,
-              tipoDocumentoId: BigInt(19),
-              serieDocId: seriePreFactura.id,
-              fechaDocumento: fechaDocumentoPreFactura,
-              fechaVencimiento: fechaDocumentoPreFactura,
-              clienteId: descarga.clienteId,
-              respVentasId: parametroAprobador.personalRespId,
-              tipoProductoId: BigInt(1),
-              formaPagoId: BigInt(1),
-              monedaId: monedaPreFactura,
-              tipoCambio: Number(tipoCambio),
-              subtotal: subtotal,
-              totalDescuentos: 0,
-              totalIGV: totalIGV,
-              total: total,
-              estadoId: BigInt(45),
-              exoneradoIgv: exoneradoIgv,
-              porcentajeIgv: porcentajeIgv,
-              movSalidaAlmacenId: movimientoSalida.movimiento.id,
-              unidadNegocioId: temporada.unidadNegocioId,
-              centroCostoId: BigInt(24),
-              observaciones: `PreFactura automática - Temporada ID: ${temporada.id} - Resolución: ${temporada.numeroResolucion || 'N/A'} - Faena ID: ${descarga.faenaPescaId} - Descarga ID: ${descarga.id}`
-            };
-
-            // 8.8: Preparar detalles de PreFactura
-            const detallesPreFactura = [{
-              productoId: producto.id,
-              cantidad: cantidad,
-              precioUnitario: precioUnitarioFinal
-            }];
-
-            // 8.9: Crear PreFactura
-            preFacturaGenerada = await crearPreFacturaCompletaService.crearPreFacturaCompleta(
-              cabeceraPreFactura,
-              detallesPreFactura,
-              usuarioId,
-              tx
-            );
-
-            
-            // Actualizar movimiento de salida con pedidoVentaId
-            await tx.movimientoAlmacen.update({
-              where: { id: movimientoSalida.movimiento.id },
-              data: { pedidoVentaId: preFacturaGenerada.preFactura.id }
-            });
-          }
-        }
-      } catch (errorPreFactura) {
-        // ⚠️ Si falla la PreFactura, solo registrar el error pero NO detener el proceso
-        // console.error('⚠️ Error al generar PreFactura (no crítico):', errorPreFactura.message);
-        // console.error('Los movimientos de almacén se completaron exitosamente.');
-      }
-
-      // ============================================
-      // PASO 9: ACTUALIZAR DESCARGA CON IDs DE MOVIMIENTOS
-      // ============================================
-      
+      // Solo se carga el stock. La salida y la prefactura NO nacen aquí: el cliente liquida varias descargas en una
+      // orden de servicio con su propio precio y tonelaje, y la salida de stock se genera desde esa prefactura.
+      // Se limpian movSalidaAlmacenId (si era una regeneración) para que la descarga vuelva a figurar como pendiente de facturar.
       await tx.descargaFaenaPesca.update({
         where: { id: descargaId },
         data: {
           movIngresoAlmacenId: movimientoIngreso.movimiento.id,
-          movSalidaAlmacenId: movimientoSalida.movimiento.id,
+          movSalidaAlmacenId: null,
           actualizadoEn: new Date()
         }
       });
 
-      // ============================================
-      // PASO 10: RETORNAR RESULTADO
-      // ============================================
-      
       const resultado = {
         descarga: {
           id: descarga.id,
@@ -437,24 +255,8 @@ const finalizarDescargaConMovimientos = async (descargaId, temporadaPescaId, usu
           numeroDocumento: movimientoIngreso.movimiento.numeroDocumento,
           cantidadDetalles: movimientoIngreso.movimiento.detalles?.length || 0
         },
-        movimientoSalida: {
-          id: movimientoSalida.movimiento.id,
-          numeroDocumento: movimientoSalida.movimiento.numeroDocumento,
-          cantidadDetalles: movimientoSalida.movimiento.detalles?.length || 0
-        },
-        mensaje: 'Descarga finalizada exitosamente. Se generaron 2 movimientos de almacén con sus kardex.'
+        mensaje: 'Descarga finalizada. Se cargó el stock con el movimiento de ingreso; queda pendiente de facturar con la orden de servicio del cliente.'
       };
-
-      // Agregar información de PreFactura si se generó
-      if (preFacturaGenerada) {
-        resultado.preFactura = {
-          id: preFacturaGenerada.preFactura.id,
-          codigo: preFacturaGenerada.preFactura.codigo,
-          numeroDocumento: preFacturaGenerada.preFactura.numeroDocumento,
-          total: preFacturaGenerada.preFactura.total
-        };
-        resultado.mensaje += ' PreFactura generada exitosamente.';
-      }
 
       return resultado;
 

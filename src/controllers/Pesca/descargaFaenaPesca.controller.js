@@ -1,5 +1,6 @@
 import descargaFaenaPescaService from '../../services/Pesca/descargaFaenaPesca.service.js';
 import finalizarDescargaService from '../../services/Pesca/finalizarDescargaConMovimientos.service.js';
+import prefacturaOrdenServicioService from '../../services/Pesca/prefacturaOrdenServicioPesca.service.js';
 import toJSONBigInt from '../../utils/toJSONBigInt.js';
 
 /**
@@ -184,6 +185,49 @@ export async function obtenerPorTemporada(req, res, next) {
     res.json(toJSONBigInt(descargas));
   } catch (err) {
     console.error('Error en obtenerPorTemporada controller:', err);
+    next(err);
+  }
+}
+
+/**
+ * Descargas pendientes de facturar (sin prefactura)
+ * @param {Object} req.query.temporadaId - opcional: temporada puntual
+ * @param {Object} req.query.empresaId - opcional: todas las temporadas de la empresa
+ */
+export async function listarPendientesFacturar(req, res, next) {
+  try {
+    const descargas = await prefacturaOrdenServicioService.listarDescargasPendientesFacturar({
+      temporadaPescaId: req.query.temporadaId,
+      empresaId: req.query.empresaId
+    });
+    res.json(toJSONBigInt(descargas));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Liga las descargas a la prefactura creada desde el formulario de Pre-Factura
+ * @param {Object} req.body - preFacturaId, descargaIds
+ */
+export async function ligarDescargasPreFactura(req, res, next) {
+  try {
+    const resultado = await prefacturaOrdenServicioService.ligarDescargasPreFactura(req.body?.preFacturaId, req.body?.descargaIds);
+    res.json(toJSONBigInt(resultado));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Reporte de descargas pendientes y facturadas de una temporada, con importes en soles y dólares
+ * @param {Object} req.params.temporadaId - ID de la temporada de pesca
+ */
+export async function reporteFacturacionDescargas(req, res, next) {
+  try {
+    const filas = await prefacturaOrdenServicioService.reporteFacturacionDescargas(req.params.temporadaId);
+    res.json(toJSONBigInt(filas));
+  } catch (err) {
     next(err);
   }
 }

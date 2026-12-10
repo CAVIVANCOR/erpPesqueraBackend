@@ -25,12 +25,18 @@ const eliminarMovimientosDescarga = async (descargaId, usuarioId) => {
           id: true,
           movIngresoAlmacenId: true,
           movSalidaAlmacenId: true,
+          preFacturaId: true,
           faenaPescaId: true
         }
       });
 
       if (!descarga) {
         throw new ValidationError('Descarga de faena no encontrada');
+      }
+
+      // Una descarga liquidada en la prefactura de una orden de servicio no libera su stock: primero se elimina esa prefactura.
+      if (descarga.preFacturaId) {
+        throw new ValidationError('La descarga está liquidada en una prefactura de orden de servicio. Elimine esa prefactura para liberarla antes de eliminar sus movimientos de almacén.');
       }
 
       if (!descarga.movIngresoAlmacenId && !descarga.movSalidaAlmacenId) {

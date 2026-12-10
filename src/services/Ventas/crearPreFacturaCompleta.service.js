@@ -260,6 +260,7 @@ const crearPreFacturaCompleta = async (
               cantidad: det.cantidad,
               precioUnitario: det.precioUnitario,
               centroCostoId: det.centroCostoId || null,
+              observaciones: det.observaciones || null,
               fechaCreacion: new Date(),
               fechaActualizacion: new Date(),
               creadoPor: usuarioId,
