@@ -60,3 +60,8 @@
 - Producción crítica: no ejecutar verificaciones innecesarias; sí probar con rollback cuando se toquen flujos contables.
 - Cuando el usuario pida aplicar una corrección (o confirme "procede"), se aplica directamente en los archivos, sin volver a pedir aprobación.
 - Todo código nuevo o modificado lleva comentarios profesionales que expliquen el porqué (no el qué): reglas contables, convenciones copiadas de otros servicios, casos límite.
+
+## Componentes genéricos (estándar permanente, definido por el propietario)
+- En TODA pantalla, ficha, diálogo y lista nueva o modificada se usan SIEMPRE los componentes genéricos ya implementados (costaron mucho tiempo y dinero); nunca se reemplazan por controles sueltos ni se duplican.
+- Asientos contables: la ficha de creación/edición (`src/components/contabilidad/asientoContable/`: `AsientoContableForm`, `DetalleDialog`, `useAsientoLogic`) y su lista (`src/pages/contabilidad/AsientoContable.jsx`) usan los genéricos: `PlanCuentaContableSelector` para la cuenta contable (devuelve `onChange(id, cuenta)`), `EntidadComercialSelector`, `CentroCostoSelector`, `AuditoriaDialog`, `CrearEntidadComercialButton`, etc. Antes de agregar un campo, buscar su selector o componente genérico en `src/components/common/`.
+- Genéricos más usados: `PlanCuentaContableSelector`, `CuentaCorrienteSelector`, `TipoMovimientoSelector`, `EmpresaSelector`, `PDFDocumentManager` / `PDFGeneratedUploader` / `PDFActionButtons`, `TemporaryPDFViewer` / `TemporaryExcelViewer`, `AplicarAnticiposPanel`, `AprobacionGerenteDialog`, `IrACxCEditar` / `IrACxPEditar` / `IrAPreFacturaEditar` / `IrAOrdenCompraEditar`, `EstadoCuentaProveedorDialog`, `BooleanToggleButton`, `AuditoriaDialog`.

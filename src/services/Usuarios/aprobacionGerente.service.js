@@ -26,9 +26,24 @@ const obtenerGerente = async (empresaId) => {
   }
   const personal = await prisma.personal.findUnique({
     where: { id: empresa.representantelegalId },
-    select: { id: true, nombres: true, apellidos: true, urlFotoPersona: true, usuario: { select: { id: true, passwordHash: true } } },
+    select: { id: true, nombres: true, apellidos: true, urlFotoPersona: true, tipoDocumentoId: true, numeroDocumento: true, usuario: { select: { id: true, passwordHash: true, activo: true } } },
   });
   if (!personal) throw new NotFoundError('El Representante Legal registrado en la ficha de la empresa ya no existe en Personal.');
+
+  // Una misma persona puede tener una ficha de Personal por empresa, pero un solo usuario de acceso (el de la empresa donde más trabaja).
+  // Si la ficha del Representante Legal no tiene usuario, se usa el de su otra ficha: misma persona = mismo tipo y número de documento.
+  if (!personal.usuario && personal.numeroDocumento) {
+    const otraFicha = await prisma.personal.findFirst({
+      where: {
+        id: { not: personal.id },
+        numeroDocumento: personal.numeroDocumento,
+        ...(personal.tipoDocumentoId ? { tipoDocumentoId: personal.tipoDocumentoId } : {}),
+        usuario: { is: { activo: true } },
+      },
+      select: { usuario: { select: { id: true, passwordHash: true, activo: true } } },
+    });
+    if (otraFicha?.usuario) personal.usuario = otraFicha.usuario;
+  }
   return { empresa, personal };
 };
 
