@@ -1,5 +1,6 @@
 import prisma from '../../config/prismaClient.js';
 import { NotFoundError, DatabaseError, ValidationError, ConflictError } from '../../utils/errors.js';
+import { ESTADO_PLANILLA } from '../../utils/planilla.constants.js';
 
 /**
  * HORARIOS DE TRABAJO y su asignación a cada trabajador.
@@ -153,7 +154,18 @@ const asignar = async ({ horarioId, personalIds, vigenteDesde }, usuarioId) => {
 
     await prisma.$transaction(async (tx) => {
       for (const t of trabajadores) {
-        const vigentes = await tx.personalHorario.findMany({ where: { personalId: t.id, OR: [{ vigenteHasta: null }, { vigenteHasta: { gte: inicio } }] }, orderBy: { vigenteDesde: 'asc' } });
+        // Un horario se puede cambiar con efecto retroactivo mientras NINGUNA planilla aprobada lo haya usado: las planillas pendientes se regeneran
+        // y recalculan con el horario nuevo, pero una aprobada ya descontó tardanzas y faltas con el anterior y no debe alterarse.
+        const planillaAprobada = await tx.planillaTrabajador.findFirst({
+          where: { personalId: t.id, planilla: { fechaFin: { gte: inicio }, estadoId: { in: [ESTADO_PLANILLA.APROBADO_JEFE_PERSONAL, ESTADO_PLANILLA.APROBADO_GERENCIA] } } },
+          select: { planilla: { select: { descripcion: true, fechaFin: true } } },
+          orderBy: { planilla: { fechaFin: 'desc' } },
+        });
+        if (planillaAprobada) {
+          const aTextoPlanilla = (d) => d.toISOString().slice(0, 10).split('-').reverse().join('/');
+          throw new ConflictError(`${t.apellidos} ${t.nombres} ya tiene la planilla aprobada "${planillaAprobada.planilla.descripcion}" (hasta el ${aTextoPlanilla(planillaAprobada.planilla.fechaFin)}), que usó su horario: no se puede cambiar con efecto desde el ${aTextoPlanilla(inicio)}. Elija una fecha posterior al ${aTextoPlanilla(planillaAprobada.planilla.fechaFin)}.`);
+        }
+        const vigentes = await tx.personalHorario.findMany({ where: { personalId: t.id, OR: [{ vigenteHasta: null }, { vigenteHasta: { gte: inicio } }] }, orderBy: { vigenteDesde: 'asc' }, include: { horario: { select: { nombre: true } } } });
         let corregido = false;
         for (const v of vigentes) {
           // Mismo inicio y aún vigente: es una corrección del horario asignado (p. ej. se eligió mal al asignarlo), no un cambio posterior.
@@ -163,8 +175,10 @@ const asignar = async ({ horarioId, personalIds, vigenteDesde }, usuarioId) => {
             corregido = true;
             continue;
           }
+          // Una asignación que empieza en la fecha elegida o después y que ninguna planilla aprobada usó queda sustituida por la nueva
           if (v.vigenteDesde >= inicio) {
-            throw new ConflictError(`${t.apellidos} ${t.nombres} ya tiene un horario que empieza el ${v.vigenteDesde.toISOString().slice(0, 10)} y otro posterior, igual o posterior a ${inicio.toISOString().slice(0, 10)}. Elija una fecha posterior a la del último horario.`);
+            await tx.personalHorario.delete({ where: { id: v.id } });
+            continue;
           }
           await tx.personalHorario.update({ where: { id: v.id }, data: { vigenteHasta: new Date(inicio.getTime() - MS_DIA), actualizadoPor: usuarioId } });
         }
