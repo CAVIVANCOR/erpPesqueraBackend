@@ -10,6 +10,7 @@ import {
   INTERVALO_MESES_DEFECTO,
   PERIODICIDADES_PRESTAMO_PERSONAL,
   CODIGO_TIPO_CONTRATO_LOCACION,
+  FECHA_INICIO_FISCAL_LOCADORES_DEFECTO,
 } from '../../utils/prestamoPersonal.constants.js';
 
 /**
@@ -94,6 +95,19 @@ export const obtenerPoliticas = async (empresaId, fecha, db = prisma) => {
     plazoMaxMeses: valor(PARAMETRO_PRESTAMO_PERSONAL.PLAZO_MAX_MESES, PLAZO_MAX_MESES_DEFECTO),
     intervaloMeses: valor(PARAMETRO_PRESTAMO_PERSONAL.INTERVALO_MESES, INTERVALO_MESES_DEFECTO),
   };
+};
+
+/**
+ * Desde cuándo un desembolso nuevo a un locador de servicios va al libro FISCAL (169901): antes de esa fecha va GERENCIAL.
+ * Es el inicio de vigencia del parámetro PRESTAMO_LOCADOR_FISCAL_DESDE (editable en Parámetros Legales); sin parámetro, 01/04/2026.
+ */
+export const fechaInicioFiscalLocadores = async (db = prisma) => {
+  const parametro = await db.parametroLegal.findFirst({
+    where: { clave: PARAMETRO_PRESTAMO_PERSONAL.LOCADOR_FISCAL_DESDE, activo: true, regimenLaboralId: null },
+    orderBy: { vigenteDesde: 'desc' },
+    select: { vigenteDesde: true },
+  });
+  return new Date(parametro ? parametro.vigenteDesde : FECHA_INICIO_FISCAL_LOCADORES_DEFECTO);
 };
 
 /**
@@ -251,7 +265,7 @@ const prepararSolicitud = async (db, data) => {
   if (!data.fechaPrimeraCuota) throw new ValidationError('Indique la fecha de la primera cuota.');
   const fechaPrimeraCuota = aFecha(data.fechaPrimeraCuota, 'La fecha de la primera cuota');
 
-  const personal = await db.personal.findFirst({ where: { id: personalId, empresaId }, select: { id: true, tipoContrato: { select: { codigo: true } } } });
+  const personal = await db.personal.findFirst({ where: { id: personalId, empresaId }, select: { id: true, tipoContrato: { select: { codigo: true, esGerencial: true } } } });
   if (!personal) throw new ValidationError('El trabajador no pertenece a la empresa indicada.');
   // Un locador de servicios se controla igual que el personal, pero va a otra cuenta contable y cruza contra sus honorarios. Lo es quien tiene el tipo
   // de contrato LOCACION DE SERVICIOS (RXH) O un contrato de locación vigente hoy; si tiene ambos, también es locador.
@@ -263,6 +277,9 @@ const prepararSolicitud = async (db, data) => {
         select: { id: true },
       });
   const esLocador = personal.tipoContrato?.codigo === CODIGO_TIPO_CONTRATO_LOCACION || Boolean(contratoLocacionVigente);
+  // Libro: el personal SIN CONTRATO formal y los saldos iniciales de locadores (ya en la 169901 gerencial de apertura) van GERENCIAL. El desembolso nuevo de
+  // un locador se decide al desembolsar, con su fecha real: antes del corte fiscal es gerencial y desde él, fiscal (ver Tesorería).
+  const esGerencial = (esSaldoInicial && esLocador) || (!esLocador && Boolean(personal.tipoContrato?.esGerencial));
 
   const cuotas = generarCronograma({ monto, numeroCuotas, periodicidadDias, fechaPrimeraCuota });
 
@@ -291,7 +308,7 @@ const prepararSolicitud = async (db, data) => {
   if (esSaldoInicial) await validarPoliticasSaldoInicial(db, { empresaId, personalId, fechaDesembolso: fechaDesembolsoOriginal, excluirId: data.id });
   else await validarPoliticas(db, { empresaId, personalId, cuotas, fechaReferencia: new Date(), excluirId: data.id });
   // La primera cuota guardada es la del cronograma final (puede haberse editado)
-  return { esLocador, esSaldoInicial, saldoInicial, fechaDesembolso: fechaDesembolsoOriginal, empresaId, personalId, monedaId, monto: montoOriginal, numeroCuotas, periodicidadDias, fechaPrimeraCuota: cuotas[0].fechaVencimiento, cuotas, motivo: data.motivo ? String(data.motivo).trim().slice(0, 250) : null };
+  return { esLocador, esGerencial, esSaldoInicial, saldoInicial, fechaDesembolso: fechaDesembolsoOriginal, empresaId, personalId, monedaId, monto: montoOriginal, numeroCuotas, periodicidadDias, fechaPrimeraCuota: cuotas[0].fechaVencimiento, cuotas, motivo: data.motivo ? String(data.motivo).trim().slice(0, 250) : null };
 };
 
 const listar = async (filtros = {}) => {
@@ -348,6 +365,7 @@ const crear = async (data, usuarioId = null) => {
           fechaPrimeraCuota: solicitud.fechaPrimeraCuota,
           motivo: solicitud.motivo,
           esLocador: solicitud.esLocador,
+          esGerencial: solicitud.esGerencial,
           estadoId: borrador,
           solicitadoPorPersonalId: usuarioId,
           // Saldo inicial: ya tiene su desembolso original y solo debe lo que falta; uno nuevo recibe su fecha y su saldo al desembolsarse en Tesorería
@@ -386,6 +404,7 @@ const actualizar = async (id, data, usuarioId = null) => {
           fechaPrimeraCuota: solicitud.fechaPrimeraCuota,
           motivo: solicitud.motivo,
           esLocador: solicitud.esLocador,
+          esGerencial: solicitud.esGerencial,
           saldoPendiente: solicitud.esSaldoInicial ? solicitud.saldoInicial : 0,
           fechaDesembolso: solicitud.esSaldoInicial ? solicitud.fechaDesembolso : null,
           actualizadoPor: usuarioId,

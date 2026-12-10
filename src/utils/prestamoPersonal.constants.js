@@ -23,7 +23,11 @@ export const ESTADO_CUOTA_PRESTAMO_PERSONAL = {
 export const PARAMETRO_PRESTAMO_PERSONAL = {
   PLAZO_MAX_MESES: 'PRESTAMO_PERSONAL_PLAZO_MAX_MESES',
   INTERVALO_MESES: 'PRESTAMO_PERSONAL_INTERVALO_MESES',
+  // La fecha de inicio del parámetro (vigenteDesde) es desde cuándo los desembolsos nuevos a locadores de servicios van al libro FISCAL
+  LOCADOR_FISCAL_DESDE: 'PRESTAMO_LOCADOR_FISCAL_DESDE',
 };
+// Si la contadora aún no cargó el parámetro, rige el corte acordado: 01/04/2026 (medianoche de Lima)
+export const FECHA_INICIO_FISCAL_LOCADORES_DEFECTO = '2026-04-01T05:00:00.000Z';
 export const PLAZO_MAX_MESES_DEFECTO = 4;
 export const INTERVALO_MESES_DEFECTO = 6;
 

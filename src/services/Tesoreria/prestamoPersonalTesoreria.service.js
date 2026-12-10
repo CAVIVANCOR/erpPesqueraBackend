@@ -21,7 +21,7 @@ import {
 import { TIPO_DOC_ID } from "../../utils/tiposDocumento.constants.js";
 import { ESTADO_CUENTA_POR_PAGAR } from "../../utils/estados.constants.js";
 import { calcularEstadoCxP } from "../CuentasPorCobrarPagar/cuentaPorPagar.service.js";
-import { estadoPorDescripcion, obtenerPoliticas, validarPlazo, validarFrecuencia } from "../RecursosHumanos/prestamoPersonal.service.js";
+import { estadoPorDescripcion, obtenerPoliticas, validarPlazo, validarFrecuencia, fechaInicioFiscalLocadores } from "../RecursosHumanos/prestamoPersonal.service.js";
 
 /**
  * ════════════════════════════════════════════════════════════════════════════
@@ -106,11 +106,11 @@ const validarOperacionBancaria = async (tx, { prestamo, datos, esIngreso }) => {
 
 /** Cuenta del activo "Préstamos al personal" según la moneda del préstamo. */
 const codigoCuentaPrestamo = (prestamo) => {
-  // Locador de servicios: no es trabajador en planilla, su préstamo va a "Préstamos a terceros" (169901, solo soles)
-  if (prestamo.esLocador) {
+  // Locador de servicios y personal sin contrato formal (gerencial): no son trabajadores en planilla, su préstamo va a "Préstamos a terceros" (169901, solo soles)
+  if (prestamo.esLocador || prestamo.esGerencial) {
     const codigoLocador = CUENTA_PRESTAMO_LOCADOR[prestamo.moneda.codigoSunat];
     if (!codigoLocador) {
-      throw new ValidationError(`Los préstamos a locadores de servicios solo se otorgan en soles (cuenta ${CUENTA_PRESTAMO_LOCADOR.PEN}); este préstamo está en ${prestamo.moneda.codigoSunat}.`);
+      throw new ValidationError(`Los préstamos a locadores de servicios y al personal sin contrato formal solo se otorgan en soles (cuenta ${CUENTA_PRESTAMO_LOCADOR.PEN}); este préstamo está en ${prestamo.moneda.codigoSunat}.`);
     }
     return codigoLocador;
   }
@@ -222,6 +222,10 @@ export const procesarDesembolso = async (datos) => {
       await validarFrecuencia(tx, { personalId: prestamo.personalId, fechaReferencia: fechaContable, intervaloMeses: politicas.intervaloMeses, excluirId: prestamo.id });
 
       const monto = r2(prestamo.montoPrestamo);
+      // Libro: un desembolso nuevo a un locador de servicios va FISCAL desde el corte (parámetro editable, 01/04/2026) y GERENCIAL antes; el personal
+      // sin contrato formal ya nació gerencial. Todas las operaciones del préstamo (desembolso, cobros y gastos bancarios) heredan este libro.
+      const esGerencial = prestamo.esGerencial || (prestamo.esLocador && fechaContable.getTime() < (await fechaInicioFiscalLocadores(tx)).getTime());
+      prestamo.esGerencial = esGerencial;
       const banco = await validarOperacionBancaria(tx, { prestamo, datos, esIngreso: false });
       const { cuenta, medioPago, tipoMovimiento, extranjera, tcMovimiento, itf, comision } = banco;
       const aSoles = (importe) => (extranjera ? r2(importe * banco.tc) : r2(importe));
@@ -250,7 +254,7 @@ export const procesarDesembolso = async (datos) => {
         medioPagoId: Number(medioPago.id),
         fechaOperacionMovCaja: fechaContable,
         estadoId: ESTADO_MOVIMIENTO_CAJA_VALIDADO,
-        esGerencial: false,
+        esGerencial,
         tipoCambio: tcMovimiento,
         usuarioId: datos.usuarioId ? Number(datos.usuarioId) : null,
         moduloOrigenMotivoOperacionId: submoduloPrestamo?.id || null,
@@ -271,7 +275,7 @@ export const procesarDesembolso = async (datos) => {
         },
       });
 
-      const paramsAsiento = { empresaId: prestamo.empresaId, periodo, fecha: fechaContable, tipoLibroId: TIPO_LIBRO.CAJA_BANCOS, submodulo: submoduloMovCaja, tipoCambio: tcMovimiento, usuarioId: datos.usuarioId, esGerencial: false };
+      const paramsAsiento = { empresaId: prestamo.empresaId, periodo, fecha: fechaContable, tipoLibroId: TIPO_LIBRO.CAJA_BANCOS, submodulo: submoduloMovCaja, tipoCambio: tcMovimiento, usuarioId: datos.usuarioId, esGerencial };
       const referencia = `PRÉSTAMO N° ${prestamo.numeroPrestamo} - ${cuenta.banco?.nombre || "BANCO"} CTA. ${cuenta.numeroCuenta || cuenta.id} - OP. N° ${correlativo}`;
       const asientoPrincipal = await crearAsientoLetra(tx, {
         ...paramsAsiento,
@@ -304,6 +308,7 @@ export const procesarDesembolso = async (datos) => {
           fechaDesembolso: fechaContable,
           movimientoCajaDesembolsoId: principal.movimiento.id,
           asientoDesembolsoId: asientoPrincipal.id,
+          esGerencial,
           saldoPendiente: monto,
           actualizadoPor: datos.usuarioId ? BigInt(datos.usuarioId) : null,
         },
@@ -311,7 +316,7 @@ export const procesarDesembolso = async (datos) => {
 
       return {
         success: true,
-        message: `Desembolso del préstamo ${prestamo.numeroPrestamo} registrado exitosamente`,
+        message: `Desembolso del préstamo ${prestamo.numeroPrestamo} registrado exitosamente${prestamo.esLocador || esGerencial ? ` en el libro ${esGerencial ? "GERENCIAL" : "FISCAL"} (cuenta ${codigoPrestamo})` : ""}`,
         data: {
           correlativo: Number(correlativo),
           prestamoPersonalId: prestamo.id,
@@ -364,6 +369,10 @@ export const procesarCobro = async (datos) => {
         throw new ValidationError(`El préstamo ${prestamo.numeroPrestamo} no está desembolsado o ya fue cancelado: no admite cobros.`);
       }
       // Cada tipo de beneficiario cruza contra lo que la empresa le debe: sueldos (planilla) u honorarios (locador de servicios)
+      const esGerencial = Boolean(prestamo.esGerencial);
+      if (esGerencial && !prestamo.esLocador && datos.tipoCobro !== TIPO_COBRO_CUOTA_PERSONAL.PAGO_BANCO) {
+        throw new ValidationError("Este préstamo es gerencial (trabajador sin contrato formal): sus cuotas solo se cobran con un pago al banco.");
+      }
       if (prestamo.esLocador && datos.tipoCobro === TIPO_COBRO_CUOTA_PERSONAL.CRUCE_SUELDO) {
         throw new ValidationError("Un locador de servicios no tiene sueldo: cruce la cuota contra su recibo por honorarios o cóbrela con un pago al banco.");
       }
@@ -520,6 +529,8 @@ export const procesarCobro = async (datos) => {
               saldoPendiente: { gt: 0 },
               estadoId: { notIn: [ESTADO_CUENTA_POR_PAGAR.ANULADO, ESTADO_CUENTA_POR_PAGAR.CANJEADO, ESTADO_CUENTA_POR_PAGAR.PAGADO] },
               ordenCompra: { tipoDocumentoFinalId: TIPO_DOC_ID.RECIBO_HONORARIOS },
+              // Un asiento no mezcla libros: un préstamo gerencial solo se cruza contra recibos gerenciales y uno fiscal contra fiscales
+              esGerencial,
               ...filtroCxP,
             },
             include: { ordenCompra: { select: { numeroDocumento: true, numeroDocumentoFinal: true, aplicaDetraccion: true, detraccion: { select: { saldoPendiente: true } } } } },
@@ -625,6 +636,7 @@ export const procesarCobro = async (datos) => {
           tipoCambio: 1,
           totalCabecera: monto,
           usuarioId: datos.usuarioId,
+          esGerencial,
           glosa: `${glosaBase} (CRUCE CONTRA SU RECIBO POR HONORARIOS ${etiquetas})`,
           lineas: [
             { planCuentaId: cuentaPlan(codigoHonorarios).id, debe: monto, haber: 0, entidadComercialId: proveedorId, numeroDocumentoOrigen: etiquetas },
@@ -656,7 +668,7 @@ export const procesarCobro = async (datos) => {
           medioPagoId: Number(medioPago.id),
           fechaOperacionMovCaja: fechaContable,
           estadoId: ESTADO_MOVIMIENTO_CAJA_VALIDADO,
-          esGerencial: false,
+          esGerencial,
           tipoCambio: tcMovimiento,
           usuarioId: datos.usuarioId ? Number(datos.usuarioId) : null,
           moduloOrigenMotivoOperacionId: submoduloPrestamo?.id || null,
@@ -677,7 +689,7 @@ export const procesarCobro = async (datos) => {
             origenMotivoOperacionId: prestamo.id,
           },
         });
-        const paramsAsiento = { empresaId: prestamo.empresaId, periodo, fecha: fechaContable, tipoLibroId: TIPO_LIBRO.CAJA_BANCOS, submodulo: submoduloMovCaja, tipoCambio: tcMovimiento, usuarioId: datos.usuarioId, esGerencial: false };
+        const paramsAsiento = { empresaId: prestamo.empresaId, periodo, fecha: fechaContable, tipoLibroId: TIPO_LIBRO.CAJA_BANCOS, submodulo: submoduloMovCaja, tipoCambio: tcMovimiento, usuarioId: datos.usuarioId, esGerencial };
         const asiento = await crearAsientoLetra(tx, {
           ...paramsAsiento,
           glosa: descripcion,
@@ -848,7 +860,7 @@ export const deudasParaCruce = async ({ personalId, empresaId, monedaId }) => {
 };
 
 /** Recibos por honorarios pendientes de pago del locador (neto pagable = saldo - detracción pendiente), contra los que se puede cruzar una cuota. */
-export const honorariosParaCruce = async ({ personalId, empresaId, monedaId }) => {
+export const honorariosParaCruce = async ({ personalId, empresaId, monedaId, esGerencial = false }) => {
   try {
     const personal = await prisma.personal.findUnique({ where: { id: BigInt(personalId) }, select: { enlaceEntidadComercialId: true } });
     if (!personal?.enlaceEntidadComercialId) return [];
@@ -860,6 +872,7 @@ export const honorariosParaCruce = async ({ personalId, empresaId, monedaId }) =
         saldoPendiente: { gt: 0 },
         estadoId: { notIn: [ESTADO_CUENTA_POR_PAGAR.ANULADO, ESTADO_CUENTA_POR_PAGAR.CANJEADO, ESTADO_CUENTA_POR_PAGAR.PAGADO] },
         ordenCompra: { tipoDocumentoFinalId: TIPO_DOC_ID.RECIBO_HONORARIOS },
+        esGerencial: esGerencial === true || esGerencial === "true",
       },
       select: { id: true, fechaVencimiento: true, saldoPendiente: true, numeroOrdenCompra: true, ordenCompra: { select: { numeroDocumento: true, numeroDocumentoFinal: true, aplicaDetraccion: true, detraccion: { select: { saldoPendiente: true } } } } },
       orderBy: [{ fechaVencimiento: "asc" }, { id: "asc" }],

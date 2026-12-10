@@ -1125,7 +1125,7 @@ const listarPendientes = async (filtros = {}) => {
       esDesembolsoPrestamoPersonal: true,
       // Locador de servicios: misma operación, otra cuenta (169901) y cruce contra honorarios; la lista lo etiqueta y filtra
       esLocador: Boolean(prestamo.esLocador),
-      esGerencial: false,
+      esGerencial: Boolean(prestamo.esGerencial),
       esSaldoInicial: false,
       prestamoPersonal: { id: prestamo.id, numeroPrestamo: prestamo.numeroPrestamo, numeroCuotas: prestamo.numeroCuotas, periodicidadDias: prestamo.periodicidadDias, ultimaCuota: prestamo.cuotas?.[prestamo.cuotas.length - 1]?.fechaVencimiento || null },
     }));
@@ -1151,7 +1151,7 @@ const listarPendientes = async (filtros = {}) => {
       movimientoCajaId: null,
       esCuotaPrestamoPersonal: true,
       esLocador: Boolean(cuota.prestamo.esLocador),
-      esGerencial: false,
+      esGerencial: Boolean(cuota.prestamo.esGerencial),
       esSaldoInicial: false,
       cuotaPrestamoPersonal: { id: cuota.id, numeroCuota: cuota.numeroCuota, prestamoPersonalId: cuota.prestamoPersonalId },
       prestamoPersonal: { id: cuota.prestamo.id, numeroPrestamo: cuota.prestamo.numeroPrestamo, monedaId: cuota.prestamo.monedaId, personalId: cuota.prestamo.personalId, empresaId: cuota.prestamo.empresaId },
