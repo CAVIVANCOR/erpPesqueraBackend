@@ -4880,7 +4880,8 @@ model PrestamoPersonal {
   creadoPor                   BigInt?
   actualizadoEn               DateTime  @updatedAt
   actualizadoPor              BigInt?
-
+  urlSolicitudFirmadaPdf      String?   // PDF de la solicitud firmada por el trabajador (con huella), adjuntado por la jefa de personal
+  
   empresa                     Empresa      @relation(fields: [empresaId], references: [id])
   personal                    Personal     @relation("PrestamoPersonalTrabajador", fields: [personalId], references: [id])
   moneda                      Moneda       @relation(fields: [monedaId], references: [id])
