@@ -6,15 +6,21 @@ import { TIPO_LIBRO } from "../../utils/tiposLibroContable.js";
 import { entidadDeBanco } from "../../utils/entidadBanco.js";
 import { ESTADO_ASIENTO_CONTABLE } from "../../utils/estados.constants.js";
 import { MONEDA_SOLES_ID, CODIGOS_CUENTAS_ITF_COMISION, ESTADO_MOVIMIENTO_CAJA_VALIDADO } from "../../utils/letrasCambio.constants.js";
-import { obtenerCuentas, exigirCentroCosto, obtenerPeriodoAbierto, crearAsientoLetra, TOLERANCIA, num, r2 } from "./letraCambioBase.service.js";
+import { obtenerCuentas, exigirCentroCosto, obtenerPeriodoAbierto, crearAsientoLetra, obtenerMedioPagoCanje, obtenerPersonalDeUsuario, TOLERANCIA, num, r2 } from "./letraCambioBase.service.js";
 import {
   ESTADO_PRESTAMO_PERSONAL,
   ESTADO_CUOTA_PRESTAMO_PERSONAL,
   TIPO_COBRO_CUOTA_PERSONAL,
   CUENTA_PRESTAMO_PERSONAL,
+  CUENTA_PRESTAMO_LOCADOR,
+  CUENTA_HONORARIOS_POR_PAGAR,
+  MEDIO_PAGO_CRUCE_PRESTAMO,
   PREFIJO_CUENTA_REMUNERACIONES,
   MODELO_ORIGEN_COBRO_CUOTA_PERSONAL,
 } from "../../utils/prestamoPersonal.constants.js";
+import { TIPO_DOC_ID } from "../../utils/tiposDocumento.constants.js";
+import { ESTADO_CUENTA_POR_PAGAR } from "../../utils/estados.constants.js";
+import { calcularEstadoCxP } from "../CuentasPorCobrarPagar/cuentaPorPagar.service.js";
 import { estadoPorDescripcion, obtenerPoliticas, validarPlazo, validarFrecuencia } from "../RecursosHumanos/prestamoPersonal.service.js";
 
 /**
@@ -100,6 +106,14 @@ const validarOperacionBancaria = async (tx, { prestamo, datos, esIngreso }) => {
 
 /** Cuenta del activo "Préstamos al personal" según la moneda del préstamo. */
 const codigoCuentaPrestamo = (prestamo) => {
+  // Locador de servicios: no es trabajador en planilla, su préstamo va a "Préstamos a terceros" (169901, solo soles)
+  if (prestamo.esLocador) {
+    const codigoLocador = CUENTA_PRESTAMO_LOCADOR[prestamo.moneda.codigoSunat];
+    if (!codigoLocador) {
+      throw new ValidationError(`Los préstamos a locadores de servicios solo se otorgan en soles (cuenta ${CUENTA_PRESTAMO_LOCADOR.PEN}); este préstamo está en ${prestamo.moneda.codigoSunat}.`);
+    }
+    return codigoLocador;
+  }
   const codigo = CUENTA_PRESTAMO_PERSONAL[prestamo.moneda.codigoSunat];
   if (!codigo) throw new ValidationError(`No hay cuenta contable de préstamos al personal definida para la moneda ${prestamo.moneda.codigoSunat}.`);
   return codigo;
@@ -342,12 +356,19 @@ export const procesarCobro = async (datos) => {
     if (!Array.isArray(datos.cuotaIds) || datos.cuotaIds.length === 0) throw new ValidationError("Seleccione al menos una cuota a cobrar.");
     if (!datos.fechaCobro) throw new ValidationError("La fecha del cobro es obligatoria.");
     if (!Object.values(TIPO_COBRO_CUOTA_PERSONAL).includes(datos.tipoCobro) || datos.tipoCobro === TIPO_COBRO_CUOTA_PERSONAL.LIQUIDACION) {
-      throw new ValidationError("Indique cómo se cobra: cruce contra el sueldo o pago al banco.");
+      throw new ValidationError("Indique cómo se cobra: cruce contra el sueldo (personal en planilla), cruce contra honorarios (locadores) o pago al banco.");
     }
     return await prisma.$transaction(async (tx) => {
       const prestamo = await cargarPrestamo(tx, datos.prestamoPersonalId);
       if (prestamo.estadoId !== (await estadoPorDescripcion(ESTADO_PRESTAMO_PERSONAL.DESEMBOLSADO, tx))) {
         throw new ValidationError(`El préstamo ${prestamo.numeroPrestamo} no está desembolsado o ya fue cancelado: no admite cobros.`);
+      }
+      // Cada tipo de beneficiario cruza contra lo que la empresa le debe: sueldos (planilla) u honorarios (locador de servicios)
+      if (prestamo.esLocador && datos.tipoCobro === TIPO_COBRO_CUOTA_PERSONAL.CRUCE_SUELDO) {
+        throw new ValidationError("Un locador de servicios no tiene sueldo: cruce la cuota contra su recibo por honorarios o cóbrela con un pago al banco.");
+      }
+      if (!prestamo.esLocador && datos.tipoCobro === TIPO_COBRO_CUOTA_PERSONAL.CRUCE_HONORARIOS) {
+        throw new ValidationError("El cruce contra honorarios es solo para préstamos a locadores de servicios. Este trabajador está en planilla: cruce contra su sueldo.");
       }
       const ids = new Set(datos.cuotaIds.map((id) => String(id)));
       const seleccionadas = prestamo.cuotas.filter((c) => ids.has(String(c.id)) && num(c.saldoPendiente) > 0);
@@ -482,6 +503,136 @@ export const procesarCobro = async (datos) => {
         });
         await tx.cobroCuotaPrestamoPersonal.updateMany({ where: { id: { in: cobrosCreados.map((c) => c.id) } }, data: { asientoContableId: asiento.id } });
         resultado = { asientos: [asiento], correlativo: null };
+      } else if (datos.tipoCobro === TIPO_COBRO_CUOTA_PERSONAL.CRUCE_HONORARIOS) {
+        // ── Cruce contra los recibos por honorarios del locador (sin caja): la cuota se descuenta de su neto a pagar ──
+        const proveedorId = prestamo.personal.enlaceEntidadComercialId;
+        if (!proveedorId) {
+          throw new ValidationError(`${nombreTrabajador} no está vinculado a una entidad comercial (proveedor): vincúlelo en el maestro de Personal para poder cruzar sus cuotas contra sus recibos por honorarios.`);
+        }
+        if (extranjeraPrestamo) throw new ValidationError("El cruce contra honorarios solo se hace en soles.");
+        const filtroCxP = Array.isArray(datos.cuentaPorPagarIds) && datos.cuentaPorPagarIds.length > 0 ? { id: { in: datos.cuentaPorPagarIds.map((id) => BigInt(id)) } } : {};
+        const cuentas = (
+          await tx.cuentaPorPagar.findMany({
+            where: {
+              proveedorId,
+              empresaId: prestamo.empresaId,
+              monedaId: prestamo.monedaId,
+              saldoPendiente: { gt: 0 },
+              estadoId: { notIn: [ESTADO_CUENTA_POR_PAGAR.ANULADO, ESTADO_CUENTA_POR_PAGAR.CANJEADO, ESTADO_CUENTA_POR_PAGAR.PAGADO] },
+              ordenCompra: { tipoDocumentoFinalId: TIPO_DOC_ID.RECIBO_HONORARIOS },
+              ...filtroCxP,
+            },
+            include: { ordenCompra: { select: { numeroDocumento: true, numeroDocumentoFinal: true, aplicaDetraccion: true, detraccion: { select: { saldoPendiente: true } } } } },
+            orderBy: [{ fechaVencimiento: "asc" }, { id: "asc" }],
+          })
+        ).map((c) => ({ ...c, neto: r2(Math.max(0, num(c.saldoPendiente) - (c.ordenCompra?.aplicaDetraccion ? num(c.ordenCompra.detraccion?.saldoPendiente) : 0))) }));
+        const disponible = r2(cuentas.reduce((s, c) => s + c.neto, 0));
+        if (disponible + TOLERANCIA < monto) {
+          throw new ValidationError(`${nombreTrabajador} solo tiene ${prestamo.moneda.simbolo} ${disponible.toFixed(2)} pagables en recibos por honorarios pendientes y la cuota a cruzar es de ${prestamo.moneda.simbolo} ${monto.toFixed(2)}. Cobre la diferencia con un pago al banco o espere su próximo recibo por honorarios.`);
+        }
+
+        // Dos punteros: cada tramo es (cuota, recibo por honorarios, importe)
+        const tramos = [];
+        let iCuenta = 0;
+        let restoCuenta = cuentas[0]?.neto ?? 0;
+        for (const parte of partes) {
+          let restoCuota = parte.monto;
+          while (restoCuota > TOLERANCIA && iCuenta < cuentas.length) {
+            const aplicado = r2(Math.min(restoCuota, restoCuenta));
+            tramos.push({ cuota: parte.cuota, cuenta: cuentas[iCuenta], monto: aplicado });
+            restoCuota = r2(restoCuota - aplicado);
+            restoCuenta = r2(restoCuenta - aplicado);
+            if (restoCuenta <= TOLERANCIA) {
+              iCuenta += 1;
+              restoCuenta = cuentas[iCuenta]?.neto ?? 0;
+            }
+          }
+        }
+
+        const etiquetaRecibo = (c) => c.ordenCompra?.numeroDocumentoFinal || c.ordenCompra?.numeroDocumento || c.numeroOrdenCompra;
+        const medio = await obtenerMedioPagoCanje(tx, MEDIO_PAGO_CRUCE_PRESTAMO);
+        const personalId = await obtenerPersonalDeUsuario(tx, datos.usuarioId);
+        const codigoHonorarios = CUENTA_HONORARIOS_POR_PAGAR.PEN;
+        const cuentaPlan = await obtenerCuentas(tx, [codigoPrestamo, codigoHonorarios]);
+        const submodulo = await tx.submoduloSistema.findFirst({ where: { nombreModeloOrigen: MODELO_ORIGEN_COBRO_CUOTA_PERSONAL, activo: true } });
+        if (!submodulo) throw new ValidationError(`No existe el submódulo "${MODELO_ORIGEN_COBRO_CUOTA_PERSONAL}". Ejecute el script de datos de Préstamos al Personal.`);
+
+        cobrosCreados = [];
+        const aplicadoPorCuenta = new Map();
+        for (const tramo of tramos) {
+          // Pago SIN caja del recibo por honorarios (igual que el canje de factoring): reduce su saldo y lo que queda lo paga el flujo normal de cuentas por pagar
+          const pago = await tx.pagoCuentaPorPagar.create({
+            data: {
+              cuentaPorPagarId: tramo.cuenta.id,
+              empresaId: tramo.cuenta.empresaId,
+              fechaPago: fechaContable,
+              montoPagado: 0,
+              monedaPagoId: tramo.cuenta.monedaId,
+              tipoCambio: 1,
+              montoAplicadoDeuda: tramo.monto,
+              monedaDeudaId: tramo.cuenta.monedaId,
+              medioPagoId: medio.id,
+              numeroOperacion: `CRUCE ${prestamo.numeroPrestamo}`.slice(0, 50),
+              movimientoCajaId: null,
+              observaciones: `CRUCE DE CUOTA ${tramo.cuota.numeroCuota} DEL PRÉSTAMO ${prestamo.numeroPrestamo} CONTRA EL RECIBO POR HONORARIOS ${etiquetaRecibo(tramo.cuenta)}`,
+              fechaContable,
+              periodoContableId: periodo.id,
+              creadoPor: personalId,
+            },
+          });
+          cobrosCreados.push(
+            await tx.cobroCuotaPrestamoPersonal.create({
+              data: {
+                cuotaPrestamoPersonalId: tramo.cuota.id,
+                fechaCobro: fechaContable,
+                monto: tramo.monto,
+                tipoCobro: TIPO_COBRO_CUOTA_PERSONAL.CRUCE_HONORARIOS,
+                pagoCuentaPorPagarId: pago.id,
+                creadoPor: datos.usuarioId ? BigInt(datos.usuarioId) : null,
+              },
+            }),
+          );
+          aplicadoPorCuenta.set(String(tramo.cuenta.id), r2((aplicadoPorCuenta.get(String(tramo.cuenta.id)) || 0) + tramo.monto));
+        }
+        for (const cuenta of cuentas) {
+          const aplicado = aplicadoPorCuenta.get(String(cuenta.id));
+          if (!aplicado) continue;
+          const pagado = r2(num(cuenta.montoPagado) + aplicado);
+          const saldo = r2(num(cuenta.saldoPendiente) - aplicado);
+          const reclamo = await tx.cuentaPorPagar.updateMany({
+            where: { id: cuenta.id, saldoPendiente: cuenta.saldoPendiente },
+            data: {
+              montoPagado: pagado,
+              saldoPendiente: saldo,
+              estadoId: saldo <= TOLERANCIA ? ESTADO_CUENTA_POR_PAGAR.PAGADO : calcularEstadoCxP(cuenta.montoTotal, pagado, saldo, cuenta.fechaVencimiento, cuenta.estadoId),
+              actualizadoPor: personalId,
+              fechaActualizacion: new Date(),
+            },
+          });
+          if (reclamo.count !== 1) throw new ValidationError(`El recibo por honorarios ${etiquetaRecibo(cuenta)} fue modificado por otro usuario. Recargue e intente nuevamente.`);
+        }
+
+        // Asiento: Debe honorarios por pagar (cuenta del proveedor) / Haber préstamos a terceros 169901
+        const etiquetas = [...new Set(tramos.map((x) => etiquetaRecibo(x.cuenta)))].join(", ");
+        const asiento = await crearAsientoLetra(tx, {
+          empresaId: prestamo.empresaId,
+          periodo,
+          fecha: fechaContable,
+          tipoLibroId: TIPO_LIBRO.DIARIO,
+          submodulo,
+          procesoOrigenId: cobrosCreados[0].id,
+          monedaId: prestamo.monedaId,
+          tipoCambio: 1,
+          totalCabecera: monto,
+          usuarioId: datos.usuarioId,
+          glosa: `${glosaBase} (CRUCE CONTRA SU RECIBO POR HONORARIOS ${etiquetas})`,
+          lineas: [
+            { planCuentaId: cuentaPlan(codigoHonorarios).id, debe: monto, haber: 0, entidadComercialId: proveedorId, numeroDocumentoOrigen: etiquetas },
+            { planCuentaId: cuentaPlan(codigoPrestamo).id, debe: 0, haber: monto, entidadComercialId: proveedorId, numeroDocumentoOrigen: prestamo.numeroPrestamo },
+          ],
+        });
+        await tx.cobroCuotaPrestamoPersonal.updateMany({ where: { id: { in: cobrosCreados.map((c) => c.id) } }, data: { asientoContableId: asiento.id } });
+        resultado = { asientos: [asiento], correlativo: null };
       } else {
         // ── Pago al banco (ingreso de caja) ──
         const TIPO_ITF_COMISION = await obtenerIdTipoPorRol("ITF_COMISION", tx);
@@ -594,8 +745,8 @@ export const revertirCobroCruce = async (cobroId, usuarioId = null) => {
     return await prisma.$transaction(async (tx) => {
       const base = await tx.cobroCuotaPrestamoPersonal.findUnique({ where: { id: BigInt(cobroId) }, include: { cuota: true } });
       if (!base) throw new NotFoundError("El cobro no existe.");
-      if (base.tipoCobro !== TIPO_COBRO_CUOTA_PERSONAL.CRUCE_SUELDO) {
-        throw new ValidationError("Solo se revierte aquí un cobro por cruce contra el sueldo. Los pagos al banco se revierten por operación en Tesorería.");
+      if (![TIPO_COBRO_CUOTA_PERSONAL.CRUCE_SUELDO, TIPO_COBRO_CUOTA_PERSONAL.CRUCE_HONORARIOS].includes(base.tipoCobro)) {
+        throw new ValidationError("Solo se revierte aquí un cobro por cruce (contra el sueldo o contra honorarios). Los pagos al banco se revierten por operación en Tesorería.");
       }
       if (base.revertido) throw new ConflictError("El cobro ya fue revertido.");
       const cobros = base.asientoContableId
@@ -618,6 +769,20 @@ export const revertirCobroCruce = async (cobroId, usuarioId = null) => {
           });
           await tx.pagoDeudaPersonal.deleteMany({ where: { deudaConPersonalId: deuda.id, observaciones: { contains: MARCA_COBRO(cobro.id) } } });
         }
+      }
+      // Cruce contra honorarios: se devuelve el saldo al recibo por honorarios y se elimina su pago sin caja
+      for (const cobro of cobros) {
+        if (!cobro.pagoCuentaPorPagarId) continue;
+        const pago = await tx.pagoCuentaPorPagar.findUnique({ where: { id: cobro.pagoCuentaPorPagarId }, include: { cuentaPorPagar: true } });
+        if (!pago) continue;
+        const cuenta = pago.cuentaPorPagar;
+        const pagado = r2(Math.max(0, num(cuenta.montoPagado) - num(cobro.monto)));
+        const saldo = r2(num(cuenta.saldoPendiente) + num(cobro.monto));
+        await tx.cuentaPorPagar.update({
+          where: { id: cuenta.id },
+          data: { montoPagado: pagado, saldoPendiente: saldo, estadoId: calcularEstadoCxP(cuenta.montoTotal, pagado, saldo, cuenta.fechaVencimiento, ESTADO_CUENTA_POR_PAGAR.PENDIENTE), fechaActualizacion: new Date() },
+        });
+        await tx.pagoCuentaPorPagar.delete({ where: { id: pago.id } });
       }
       await tx.cobroCuotaPrestamoPersonal.deleteMany({ where: { id: { in: cobros.map((c) => c.id) } } });
       if (base.asientoContableId) {
@@ -682,6 +847,35 @@ export const deudasParaCruce = async ({ personalId, empresaId, monedaId }) => {
   }
 };
 
+/** Recibos por honorarios pendientes de pago del locador (neto pagable = saldo - detracción pendiente), contra los que se puede cruzar una cuota. */
+export const honorariosParaCruce = async ({ personalId, empresaId, monedaId }) => {
+  try {
+    const personal = await prisma.personal.findUnique({ where: { id: BigInt(personalId) }, select: { enlaceEntidadComercialId: true } });
+    if (!personal?.enlaceEntidadComercialId) return [];
+    const cuentas = await prisma.cuentaPorPagar.findMany({
+      where: {
+        proveedorId: personal.enlaceEntidadComercialId,
+        empresaId: BigInt(empresaId),
+        monedaId: BigInt(monedaId),
+        saldoPendiente: { gt: 0 },
+        estadoId: { notIn: [ESTADO_CUENTA_POR_PAGAR.ANULADO, ESTADO_CUENTA_POR_PAGAR.CANJEADO, ESTADO_CUENTA_POR_PAGAR.PAGADO] },
+        ordenCompra: { tipoDocumentoFinalId: TIPO_DOC_ID.RECIBO_HONORARIOS },
+      },
+      select: { id: true, fechaVencimiento: true, saldoPendiente: true, numeroOrdenCompra: true, ordenCompra: { select: { numeroDocumento: true, numeroDocumentoFinal: true, aplicaDetraccion: true, detraccion: { select: { saldoPendiente: true } } } } },
+      orderBy: [{ fechaVencimiento: "asc" }, { id: "asc" }],
+    });
+    return cuentas.map((c) => ({
+      id: c.id,
+      fechaVencimiento: c.fechaVencimiento,
+      documento: c.ordenCompra?.numeroDocumentoFinal || c.ordenCompra?.numeroDocumento || c.numeroOrdenCompra,
+      saldoPendiente: c.saldoPendiente,
+      netoPagable: r2(Math.max(0, num(c.saldoPendiente) - (c.ordenCompra?.aplicaDetraccion ? num(c.ordenCompra.detraccion?.saldoPendiente) : 0))),
+    }));
+  } catch (err) {
+    manejarError(err, "consultar los recibos por honorarios del locador");
+  }
+};
+
 /** Los pendientes de Tesorería (desembolsos y cuotas) para integrarlos en la lista de pendientes. */
 export const pendientesDeTesoreria = async ({ empresaId } = {}) => {
   const [aprobado, desembolsado] = await Promise.all([
@@ -705,4 +899,4 @@ export const pendientesDeTesoreria = async ({ empresaId } = {}) => {
   return { paraDesembolsar, conCuotas };
 };
 
-export default { procesarDesembolso, procesarCobro, revertirCobroCruce, deudasParaCruce, pendientesDeTesoreria, recalcularPrestamo };
+export default { procesarDesembolso, procesarCobro, revertirCobroCruce, deudasParaCruce, honorariosParaCruce, pendientesDeTesoreria, recalcularPrestamo };

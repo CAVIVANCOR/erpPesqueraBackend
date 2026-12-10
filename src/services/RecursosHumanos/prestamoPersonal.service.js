@@ -9,6 +9,7 @@ import {
   PLAZO_MAX_MESES_DEFECTO,
   INTERVALO_MESES_DEFECTO,
   PERIODICIDADES_PRESTAMO_PERSONAL,
+  CODIGO_TIPO_CONTRATO_LOCACION,
 } from '../../utils/prestamoPersonal.constants.js';
 
 /**
@@ -250,8 +251,18 @@ const prepararSolicitud = async (db, data) => {
   if (!data.fechaPrimeraCuota) throw new ValidationError('Indique la fecha de la primera cuota.');
   const fechaPrimeraCuota = aFecha(data.fechaPrimeraCuota, 'La fecha de la primera cuota');
 
-  const personal = await db.personal.findFirst({ where: { id: personalId, empresaId }, select: { id: true } });
+  const personal = await db.personal.findFirst({ where: { id: personalId, empresaId }, select: { id: true, tipoContrato: { select: { codigo: true } } } });
   if (!personal) throw new ValidationError('El trabajador no pertenece a la empresa indicada.');
+  // Un locador de servicios se controla igual que el personal, pero va a otra cuenta contable y cruza contra sus honorarios. Lo es quien tiene el tipo
+  // de contrato LOCACION DE SERVICIOS (RXH) O un contrato de locación vigente hoy; si tiene ambos, también es locador.
+  const hoy = new Date();
+  const contratoLocacionVigente = personal.tipoContrato?.codigo === CODIGO_TIPO_CONTRATO_LOCACION
+    ? null
+    : await db.contratoPersonal.findFirst({
+        where: { empresaId, personalId, esLocacionServicios: true, activo: true, fechaInicio: { lte: hoy }, OR: [{ fechaFin: null }, { fechaFin: { gte: hoy } }] },
+        select: { id: true },
+      });
+  const esLocador = personal.tipoContrato?.codigo === CODIGO_TIPO_CONTRATO_LOCACION || Boolean(contratoLocacionVigente);
 
   const cuotas = generarCronograma({ monto, numeroCuotas, periodicidadDias, fechaPrimeraCuota });
 
@@ -280,7 +291,7 @@ const prepararSolicitud = async (db, data) => {
   if (esSaldoInicial) await validarPoliticasSaldoInicial(db, { empresaId, personalId, fechaDesembolso: fechaDesembolsoOriginal, excluirId: data.id });
   else await validarPoliticas(db, { empresaId, personalId, cuotas, fechaReferencia: new Date(), excluirId: data.id });
   // La primera cuota guardada es la del cronograma final (puede haberse editado)
-  return { esSaldoInicial, saldoInicial, fechaDesembolso: fechaDesembolsoOriginal, empresaId, personalId, monedaId, monto: montoOriginal, numeroCuotas, periodicidadDias, fechaPrimeraCuota: cuotas[0].fechaVencimiento, cuotas, motivo: data.motivo ? String(data.motivo).trim().slice(0, 250) : null };
+  return { esLocador, esSaldoInicial, saldoInicial, fechaDesembolso: fechaDesembolsoOriginal, empresaId, personalId, monedaId, monto: montoOriginal, numeroCuotas, periodicidadDias, fechaPrimeraCuota: cuotas[0].fechaVencimiento, cuotas, motivo: data.motivo ? String(data.motivo).trim().slice(0, 250) : null };
 };
 
 const listar = async (filtros = {}) => {
@@ -288,6 +299,7 @@ const listar = async (filtros = {}) => {
     const where = {};
     if (filtros.empresaId) where.empresaId = BigInt(filtros.empresaId);
     if (filtros.personalId) where.personalId = BigInt(filtros.personalId);
+    if (filtros.esLocador !== undefined && filtros.esLocador !== '') where.esLocador = filtros.esLocador === true || filtros.esLocador === 'true';
     if (filtros.estado) where.estadoId = await estadoPorDescripcion(ESTADO_PRESTAMO_PERSONAL[String(filtros.estado).toUpperCase()] || filtros.estado);
     // El listado incluye las cuotas: la fila expandible de la pantalla muestra el cronograma sin pedirlo aparte
     const prestamos = await prisma.prestamoPersonal.findMany({ where, include: incluirDetalle, orderBy: { id: 'desc' } });
@@ -335,6 +347,7 @@ const crear = async (data, usuarioId = null) => {
           periodicidadDias: solicitud.periodicidadDias,
           fechaPrimeraCuota: solicitud.fechaPrimeraCuota,
           motivo: solicitud.motivo,
+          esLocador: solicitud.esLocador,
           estadoId: borrador,
           solicitadoPorPersonalId: usuarioId,
           // Saldo inicial: ya tiene su desembolso original y solo debe lo que falta; uno nuevo recibe su fecha y su saldo al desembolsarse en Tesorería
@@ -372,6 +385,7 @@ const actualizar = async (id, data, usuarioId = null) => {
           periodicidadDias: solicitud.periodicidadDias,
           fechaPrimeraCuota: solicitud.fechaPrimeraCuota,
           motivo: solicitud.motivo,
+          esLocador: solicitud.esLocador,
           saldoPendiente: solicitud.esSaldoInicial ? solicitud.saldoInicial : 0,
           fechaDesembolso: solicitud.esSaldoInicial ? solicitud.fechaDesembolso : null,
           actualizadoPor: usuarioId,

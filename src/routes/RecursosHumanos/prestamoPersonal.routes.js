@@ -6,6 +6,7 @@ const router = Router();
 // Rutas fijas primero: "/:id" las capturaría
 router.get('/pendientes-tesoreria', controller.pendientesTesoreria);
 router.get('/deudas-cruce', controller.deudasParaCruce);
+router.get('/honorarios-cruce', controller.honorariosParaCruce);
 router.post('/simular', controller.simular);
 router.post('/desembolsar', controller.desembolsar);
 router.post('/cobrar', controller.cobrar);

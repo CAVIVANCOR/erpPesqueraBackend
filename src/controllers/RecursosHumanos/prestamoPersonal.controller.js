@@ -26,6 +26,7 @@ export const anular = responder((req) => prestamoPersonalService.anular(Number(r
 
 export const pendientesTesoreria = responder((req) => prestamoPersonalTesoreriaService.pendientesDeTesoreria({ empresaId: req.query.empresaId }));
 export const deudasParaCruce = responder((req) => prestamoPersonalTesoreriaService.deudasParaCruce(req.query));
+export const honorariosParaCruce = responder((req) => prestamoPersonalTesoreriaService.honorariosParaCruce(req.query));
 export const desembolsar = responder((req) => prestamoPersonalTesoreriaService.procesarDesembolso({ ...req.body, usuarioId: usuarioAccesoDe(req) }), 201);
 export const cobrar = responder((req) => prestamoPersonalTesoreriaService.procesarCobro({ ...req.body, usuarioId: usuarioAccesoDe(req) }), 201);
 export const revertirCobroCruce = responder((req) => prestamoPersonalTesoreriaService.revertirCobroCruce(Number(req.params.cobroId), usuarioAccesoDe(req)));
