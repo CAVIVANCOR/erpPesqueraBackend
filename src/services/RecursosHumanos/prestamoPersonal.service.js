@@ -186,7 +186,7 @@ const generarNumero = async (db, empresaId) => {
 };
 
 const incluirListado = {
-  personal: { select: { id: true, nombres: true, apellidos: true, numeroDocumento: true } },
+  personal: { select: { id: true, nombres: true, apellidos: true, numeroDocumento: true, fechaIngreso: true } },
   moneda: { select: { id: true, codigoSunat: true, simbolo: true } },
   empresa: { select: { id: true, razonSocial: true } },
 };
