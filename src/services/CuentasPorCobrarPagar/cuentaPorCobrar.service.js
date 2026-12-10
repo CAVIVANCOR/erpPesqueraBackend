@@ -128,7 +128,7 @@ async function validarCuentaPorCobrar(data) {
  * Estados automáticos: 100, 101, 102, 103
  * Estados manuales (se respetan): 104 (ANULADO), 105 (CANJEADO)
  */
-const calcularEstadoCxC = (
+export const calcularEstadoCxC = (
   montoTotal,
   montoPagado,
   saldoPendiente,
@@ -168,9 +168,16 @@ const calcularEstadoCxC = (
   return BigInt(100);
 };
 
+/**
+ * Etiqueta del documento de una CxC a partir de su pre-factura: "{tipo documento final} - {número final}".
+ * Es el mismo formato con el que se genera la CxC (preFactura.service.js), para que ambas coincidan.
+ */
+export const etiquetaDocumentoCxC = (preFactura) =>
+  `${preFactura?.tipoDocumentoFinal?.codigo || ""} - ${preFactura?.numeroDocumentoFinal || ""}`;
+
 const listar = async () => {
   try {
-    return await prisma.cuentaPorCobrar.findMany({
+    const cuentas = await prisma.cuentaPorCobrar.findMany({
       include: {
         empresa: true,
         cliente: true,
@@ -182,11 +189,16 @@ const listar = async () => {
         preFactura: {
           include: {
             tipoDocumento: true,
+            tipoDocumentoFinal: { select: { codigo: true } },
           },
         },
       },
       orderBy: { fechaEmision: "desc" },
     });
+    // La pre-factura es la fuente de verdad: si su número final cambió después de generar la CxC, se muestra el vigente
+    return cuentas.map((c) =>
+      c.preFactura?.numeroDocumentoFinal ? { ...c, numeroPreFactura: etiquetaDocumentoCxC(c.preFactura) } : c,
+    );
   } catch (err) {
     if (err.code && err.code.startsWith("P")) {
       throw new DatabaseError("Error de base de datos", err.message);
@@ -210,6 +222,7 @@ const obtenerPorId = async (id) => {
           include: {
             tipoDocumento: true,
             tipoProducto: true,
+            tipoDocumentoFinal: { select: { codigo: true } },
             // ✅ AGREGAR: Incluir registros de impuestos tributarios
             detraccion: {
               include: {
@@ -265,6 +278,8 @@ const obtenerPorId = async (id) => {
     });
     
     if (!cuenta) throw new NotFoundError("Cuenta por cobrar no encontrada");
+    // La pre-factura es la fuente de verdad del documento: se muestra su número vigente
+    if (cuenta.preFactura?.numeroDocumentoFinal) cuenta.numeroPreFactura = etiquetaDocumentoCxC(cuenta.preFactura);
     // Cargar datos del personal que creó/actualizó los impuestos
     if (cuenta.preFactura?.detraccion?.creadoPor) {
       const personalCreador = await prisma.personal.findUnique({
@@ -446,9 +461,28 @@ const actualizar = async (id, data) => {
       fechaActualizacion: new Date(),
     };
 
-    return await prisma.cuentaPorCobrar.update({
-      where: { id },
-      data: cuentaData,
+    // Con pre-factura de origen, la pre-factura manda: el número y la emisión no se editan desde la CxC y el vencimiento se refleja en ella
+    if (existente.preFacturaId) {
+      delete cuentaData.numeroPreFactura;
+      delete cuentaData.fechaEmision;
+    }
+
+    return await prisma.$transaction(async (tx) => {
+      const actualizada = await tx.cuentaPorCobrar.update({
+        where: { id },
+        data: cuentaData,
+      });
+      if (
+        existente.preFacturaId &&
+        data.fechaVencimiento !== undefined &&
+        new Date(data.fechaVencimiento).getTime() !== new Date(existente.fechaVencimiento).getTime()
+      ) {
+        await tx.preFactura.update({
+          where: { id: existente.preFacturaId },
+          data: { fechaVencimiento: data.fechaVencimiento },
+        });
+      }
+      return actualizada;
     });
   } catch (err) {
     if (err instanceof NotFoundError || err instanceof ValidationError)
@@ -486,9 +520,26 @@ const eliminar = async (id) => {
   }
 };
 
+/**
+ * Lista CxC con el número de documento vigente de su pre-factura (fuente de verdad), no la copia guardada en la CxC.
+ * Se agrega el dato mínimo de la pre-factura sobre el include que pida cada listado.
+ */
+const listarConDocumentoVigente = async (args) => {
+  const cuentas = await prisma.cuentaPorCobrar.findMany({
+    ...args,
+    include: {
+      ...args.include,
+      preFactura: { select: { numeroDocumentoFinal: true, tipoDocumentoFinal: { select: { codigo: true } } } },
+    },
+  });
+  return cuentas.map((cuenta) =>
+    cuenta.preFactura?.numeroDocumentoFinal ? { ...cuenta, numeroPreFactura: etiquetaDocumentoCxC(cuenta.preFactura) } : cuenta,
+  );
+};
+
 const listarPorEmpresa = async (empresaId) => {
   try {
-    return await prisma.cuentaPorCobrar.findMany({
+    return await listarConDocumentoVigente({
       where: { empresaId },
       include: {
         cliente: true,
@@ -509,7 +560,7 @@ const listarPorEmpresa = async (empresaId) => {
 
 const listarPorCliente = async (clienteId) => {
   try {
-    return await prisma.cuentaPorCobrar.findMany({
+    return await listarConDocumentoVigente({
       where: { clienteId },
       include: {
         empresa: true,
@@ -530,7 +581,7 @@ const listarPorCliente = async (clienteId) => {
 
 const listarPendientes = async (empresaId) => {
   try {
-    return await prisma.cuentaPorCobrar.findMany({
+    return await listarConDocumentoVigente({
       where: {
         empresaId,
         saldoPendiente: { gt: 0 },
@@ -554,7 +605,7 @@ const listarPendientes = async (empresaId) => {
 const listarVencidas = async (empresaId) => {
   try {
     const hoy = new Date();
-    return await prisma.cuentaPorCobrar.findMany({
+    return await listarConDocumentoVigente({
       where: {
         empresaId,
         fechaVencimiento: { lt: hoy },
@@ -591,6 +642,7 @@ const obtenerPorPreFacturaId = async (preFacturaId) => {
           include: {
             tipoDocumento: true,
             tipoProducto: true,
+            tipoDocumentoFinal: { select: { codigo: true } },
             // ✅ AGREGAR: Incluir registros de impuestos tributarios
             detraccion: {
               include: {
@@ -650,6 +702,8 @@ const obtenerPorPreFacturaId = async (preFacturaId) => {
         `No se encontró una Cuenta por Cobrar asociada a la PreFactura con ID ${preFacturaId}`,
       );
     }
+    // La pre-factura es la fuente de verdad del documento: se muestra su número vigente
+    if (cuenta.preFactura?.numeroDocumentoFinal) cuenta.numeroPreFactura = etiquetaDocumentoCxC(cuenta.preFactura);
     // Cargar datos del personal que creó/actualizó los impuestos
     if (cuenta.preFactura?.detraccion?.creadoPor) {
       const personalCreador = await prisma.personal.findUnique({

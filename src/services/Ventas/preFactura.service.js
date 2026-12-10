@@ -16,6 +16,7 @@ import {
   recalcularSaldosAfectados,
 } from '../Almacen/kardexGenerico.service.js';
 import { ESTADO_PERIODO_CONTABLE, ESTADO_PREFACTURA, ESTADO_ASIENTO_CONTABLE, ESTADO_CUENTA_POR_COBRAR } from "../../utils/estados.constants.js";
+import { sincronizarCxCDesdePreFactura } from "../CuentasPorCobrarPagar/sincronizarCxCConPreFactura.service.js";
 import { aplicarSignoMonto, TIPO_DOC_ID } from '../../utils/tiposDocumento.constants.js';
 import { TIPO_LIBRO } from "../../utils/tiposLibroContable.js";
 
@@ -956,6 +957,9 @@ const actualizar = async (id, data) => {
         where: { id },
         data: totales,
       });
+
+      // La pre-factura es la fuente de verdad: si cambió el número final o las fechas, se refleja en su CxC
+      await sincronizarCxCDesdePreFactura(tx, id);
 
       return await tx.preFactura.findUnique({
         where: { id },

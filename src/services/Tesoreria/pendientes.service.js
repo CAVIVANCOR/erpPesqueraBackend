@@ -1,4 +1,5 @@
 import prisma from "../../config/prismaClient.js";
+import { etiquetaDocumentoCxC } from "../CuentasPorCobrarPagar/cuentaPorCobrar.service.js";
 import { obtenerIdCategoriaPorRol } from "./tipoMovimientoSistema.service.js";
 import {
   NotFoundError,
@@ -475,6 +476,11 @@ const listarPendientes = async (filtros = {}) => {
               numeroDocumento: true,
               // Número del comprobante emitido (para la glosa del cobro múltiple)
               numeroDocumentoFinal: true,
+              // Documento y fechas vigentes de la venta: son la fuente de verdad de lo que se muestra en la lista
+              tipoDocumentoFinal: { select: { codigo: true } },
+              fechaFacturacion: true,
+              fechaDocumento: true,
+              fechaVencimiento: true,
               // Neto cobrable del cobro múltiple = saldo - detracción pendiente
               aplicaDetraccion: true,
               detraccion: { select: { tasaDetraccion: true, saldoPendiente: true } },
@@ -1179,7 +1185,8 @@ const listarPendientes = async (filtros = {}) => {
       tipoDocumento: 'CXC',
       origen: 'Cuentas por Cobrar',
       origenId: cxc.id,
-           documentoNumero: cxc.numeroPreFactura,
+      // La pre-factura es la fuente de verdad; la copia de la CxC solo es respaldo si no hay número final
+      documentoNumero: cxc.preFactura?.numeroDocumentoFinal ? etiquetaDocumentoCxC(cxc.preFactura) : cxc.numeroPreFactura,
       documentoTipo: 'Pre-Factura',
       entidadComercial: {
         id: cxc.cliente?.id,
@@ -1188,8 +1195,8 @@ const listarPendientes = async (filtros = {}) => {
         tipo: cxc.cliente?.tipoEntidad?.nombre || 'Cliente',
       },
       empresa: cxc.empresa,
-      fechaEmision: cxc.fechaEmision,
-      fechaVencimiento: cxc.fechaVencimiento,
+      fechaEmision: cxc.preFactura?.fechaFacturacion || cxc.preFactura?.fechaDocumento || cxc.fechaEmision,
+      fechaVencimiento: cxc.preFactura?.fechaVencimiento || cxc.fechaVencimiento,
       moneda: cxc.moneda,
       montoTotal: cxc.montoTotal,
       montoPagado: cxc.montoPagado,
