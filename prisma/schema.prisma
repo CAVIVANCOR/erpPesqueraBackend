@@ -4868,6 +4868,7 @@ model PrestamoPersonal {
   periodicidadDias            Int                                     // 15 = quincenal, 30 = mensual
   fechaPrimeraCuota           DateTime
   motivo                      String?   @db.VarChar(250)
+  esLocador                   Boolean  @default(false)  // true = préstamo a un locador de servicios (recibos por honorarios, cuenta 169901)
   estadoId                    BigInt                                  // EstadoMultiFuncion: BORRADOR, APROBADO, DESEMBOLSADO, CANCELADO, ANULADO
   solicitadoPorPersonalId     BigInt?                                 // Jefa de personal
   aprobadoPorPersonalId       BigInt?                                 // Gerente
@@ -4919,6 +4920,7 @@ model CobroCuotaPrestamoPersonal {
   monto                     Decimal   @db.Decimal(18, 2)
   tipoCobro                 String    @db.VarChar(20)                // CRUCE_SUELDO | PAGO_BANCO | LIQUIDACION
   deudaConPersonalId        BigInt?                                  // Deuda de sueldos reducida (CRUCE_SUELDO)
+  pagoCuentaPorPagarId      BigInt?  // Pago del recibo por honorarios que descontó esta cuota (CRUCE_HONORARIOS)
   movimientoCajaId          BigInt?                                  // Ingreso al banco (PAGO_BANCO)
   asientoContableId         BigInt?
   planillaLiquidacionId     BigInt?                                  // Liquidación que lo descontó (LIQUIDACION)
