@@ -93,7 +93,7 @@ async function validarCuentaPorPagar(data) {
  * @param {BigInt|null} estadoActual - Estado actual (para respetar manuales)
  * @returns {BigInt} Estado calculado
  */
-const calcularEstadoCxP = (
+export const calcularEstadoCxP = (
   montoTotal,
   montoPagado,
   saldoPendiente,
@@ -137,7 +137,7 @@ const calcularEstadoCxP = (
 
 const listar = async () => {
   try {
-    return await prisma.cuentaPorPagar.findMany({
+    const cuentas = await prisma.cuentaPorPagar.findMany({
       include: {
         empresa: true,
         proveedor: true,
@@ -153,6 +153,8 @@ const listar = async () => {
       },
       orderBy: { fechaEmision: 'desc' }
     });
+    // La orden de compra es la fuente de verdad: se muestra su número vigente, no la copia de la CxP
+    return cuentas.map((c) => (c.ordenCompra?.numeroDocumento ? { ...c, numeroOrdenCompra: c.ordenCompra.numeroDocumento } : c));
   } catch (err) {
     if (err.code && err.code.startsWith('P')) {
       throw new DatabaseError('Error de base de datos', err.message);
@@ -225,6 +227,8 @@ const obtenerPorId = async (id) => {
       }
     });
     if (!cuenta) throw new NotFoundError('Cuenta por pagar no encontrada');
+    // La orden de compra es la fuente de verdad del documento: se muestra su número vigente
+    if (cuenta.ordenCompra?.numeroDocumento) cuenta.numeroOrdenCompra = cuenta.ordenCompra.numeroDocumento;
     return cuenta;
   } catch (err) {
     if (err instanceof NotFoundError) throw err;
@@ -339,9 +343,28 @@ const actualizar = async (id, data) => {
       fechaActualizacion: new Date()
     };
 
-    return await prisma.cuentaPorPagar.update({
-      where: { id },
-      data: cuentaData
+    // Con orden de compra de origen, la orden manda: el número y la emisión no se editan desde la CxP y el vencimiento se refleja en ella
+    if (existente.ordenCompraId) {
+      delete cuentaData.numeroOrdenCompra;
+      delete cuentaData.fechaEmision;
+    }
+
+    return await prisma.$transaction(async (tx) => {
+      const actualizada = await tx.cuentaPorPagar.update({
+        where: { id },
+        data: cuentaData
+      });
+      if (
+        existente.ordenCompraId &&
+        data.fechaVencimiento !== undefined &&
+        new Date(data.fechaVencimiento).getTime() !== new Date(existente.fechaVencimiento).getTime()
+      ) {
+        await tx.ordenCompra.update({
+          where: { id: existente.ordenCompraId },
+          data: { fechaVencimiento: data.fechaVencimiento }
+        });
+      }
+      return actualizada;
     });
   } catch (err) {
     if (err instanceof NotFoundError || err instanceof ValidationError) throw err;
@@ -376,9 +399,20 @@ const eliminar = async (id) => {
   }
 };
 
+/**
+ * Lista CxP con el número de documento vigente de su orden de compra (fuente de verdad), no la copia guardada en la CxP.
+ */
+const listarConDocumentoVigente = async (args) => {
+  const cuentas = await prisma.cuentaPorPagar.findMany({
+    ...args,
+    include: { ...args.include, ordenCompra: { select: { numeroDocumento: true } } },
+  });
+  return cuentas.map((c) => (c.ordenCompra?.numeroDocumento ? { ...c, numeroOrdenCompra: c.ordenCompra.numeroDocumento } : c));
+};
+
 const listarPorEmpresa = async (empresaId) => {
   try {
-    return await prisma.cuentaPorPagar.findMany({
+    return await listarConDocumentoVigente({
       where: { empresaId },
       include: {
         proveedor: true,
@@ -398,7 +432,7 @@ const listarPorEmpresa = async (empresaId) => {
 
 const listarPorProveedor = async (proveedorId) => {
   try {
-    return await prisma.cuentaPorPagar.findMany({
+    return await listarConDocumentoVigente({
       where: { proveedorId },
       include: {
         empresa: true,
@@ -418,7 +452,7 @@ const listarPorProveedor = async (proveedorId) => {
 
 const listarPendientes = async (empresaId) => {
   try {
-    return await prisma.cuentaPorPagar.findMany({
+    return await listarConDocumentoVigente({
       where: {
         empresaId,
         saldoPendiente: { gt: 0 }
@@ -441,7 +475,7 @@ const listarPendientes = async (empresaId) => {
 const listarVencidas = async (empresaId) => {
   try {
     const hoy = new Date();
-    return await prisma.cuentaPorPagar.findMany({
+    return await listarConDocumentoVigente({
       where: {
         empresaId,
         fechaVencimiento: { lt: hoy },
@@ -458,6 +492,68 @@ const listarVencidas = async (empresaId) => {
     if (err.code && err.code.startsWith('P')) {
       throw new DatabaseError('Error de base de datos', err.message);
     }
+    throw err;
+  }
+};
+
+/**
+ * Estado de cuenta de un proveedor: TODAS sus cuentas por pagar (pendientes, vencidas, pagadas, anuladas) con el detalle de
+ * cada pago, listas para que la pantalla filtre y totalice por moneda. El documento que se muestra es el vigente de la
+ * orden de compra (comprobante del proveedor si ya lo tiene), no la copia guardada en la CxP.
+ *
+ * @param {number|BigInt} proveedorId
+ * @param {number|BigInt|null} empresaId - Opcional: solo las deudas de esa empresa
+ */
+const estadoCuentaProveedor = async (proveedorId, empresaId = null) => {
+  try {
+    if (!proveedorId) throw new ValidationError('proveedorId es obligatorio para consultar el estado de cuenta.');
+    const proveedor = await prisma.entidadComercial.findUnique({
+      where: { id: BigInt(proveedorId) },
+      select: { id: true, razonSocial: true, numeroDocumento: true },
+    });
+    if (!proveedor) throw new NotFoundError('Proveedor no encontrado.');
+
+    const cuentas = await prisma.cuentaPorPagar.findMany({
+      where: { proveedorId: BigInt(proveedorId), ...(empresaId ? { empresaId: BigInt(empresaId) } : {}) },
+      include: {
+        empresa: { select: { id: true, razonSocial: true } },
+        moneda: true,
+        estado: true,
+        ordenCompra: {
+          select: {
+            id: true,
+            numeroDocumento: true,
+            numeroDocumentoFinal: true,
+            fechaFacturacion: true,
+            tipoDocumentoFinal: { select: { codigo: true } },
+          },
+        },
+        pagos: {
+          include: {
+            medioPago: true,
+            monedaPago: true,
+            banco: true,
+            cuentaBancaria: { include: { banco: true, moneda: true } },
+          },
+          orderBy: { fechaPago: 'asc' },
+        },
+      },
+      orderBy: [{ fechaEmision: 'asc' }, { id: 'asc' }],
+    });
+
+    return {
+      proveedor,
+      cuentas: cuentas.map((c) => {
+        const oc = c.ordenCompra;
+        const documento = oc?.numeroDocumentoFinal
+          ? `${oc.tipoDocumentoFinal?.codigo ? oc.tipoDocumentoFinal.codigo + ' - ' : ''}${oc.numeroDocumentoFinal}`
+          : oc?.numeroDocumento || c.numeroOrdenCompra;
+        return { ...c, documento };
+      }),
+    };
+  } catch (err) {
+    if (err instanceof NotFoundError || err instanceof ValidationError) throw err;
+    if (err.code && err.code.startsWith('P')) throw new DatabaseError('Error de base de datos', err.message);
     throw err;
   }
 };
@@ -492,6 +588,8 @@ const obtenerPorOrdenCompraId = async (ordenCompraId) => {
       },
     });
 
+    // La orden de compra es la fuente de verdad del documento: se muestra su número vigente
+    if (cuenta?.ordenCompra?.numeroDocumento) cuenta.numeroOrdenCompra = cuenta.ordenCompra.numeroDocumento;
     return cuenta;
   } catch (err) {
     console.error('❌ [obtenerPorOrdenCompraId] Error completo:', {
@@ -510,6 +608,7 @@ const obtenerPorOrdenCompraId = async (ordenCompraId) => {
 };
 
 export default {
+  estadoCuentaProveedor,
   listar,
   obtenerPorId,
   crear,

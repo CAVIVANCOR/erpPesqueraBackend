@@ -98,3 +98,16 @@ export async function obtenerPorOrdenCompraId(req, res, next) {
     next(err);
   }
 }
+/**
+ * Estado de cuenta del proveedor (todas sus CxP con sus pagos)
+ * @param {Object} req.params.proveedorId - ID del proveedor
+ * @param {Object} req.query.empresaId - opcional: solo las deudas de esa empresa
+ */
+export async function estadoCuentaProveedor(req, res, next) {
+  try {
+    const resultado = await cuentaPorPagarService.estadoCuentaProveedor(req.params.proveedorId, req.query.empresaId || null);
+    res.json(toJSONBigInt(resultado));
+  } catch (err) {
+    next(err);
+  }
+}

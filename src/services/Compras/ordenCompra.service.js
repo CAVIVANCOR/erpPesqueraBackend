@@ -17,6 +17,7 @@ import {
 import { aplicarSignoMonto, TIPO_DOC_ID } from '../../utils/tiposDocumento.constants.js';
 import { TIPO_LIBRO } from "../../utils/tiposLibroContable.js";
 import { SUBMODULO_ORIGEN } from "../../utils/submodulos.constants.js";
+import { sincronizarCxPDesdeOrdenCompra } from "../CuentasPorCobrarPagar/sincronizarCxPConOrdenCompra.service.js";
 import { detraccionesDeProductos } from "../../utils/detraccionLinea.js";
 import { observacionImprimible } from "../../utils/observacionLinea.js";
 
@@ -732,6 +733,9 @@ const actualizar = async (id, data) => {
         where: { id },
         data: totales,
       });
+
+      // La orden de compra es la fuente de verdad: si cambió su número o fechas, se refleja en su CxP
+      await sincronizarCxPDesdeOrdenCompra(tx, id);
 
       // ✅ Retornar orden actualizada con relaciones
       return await tx.ordenCompra.findUnique({
