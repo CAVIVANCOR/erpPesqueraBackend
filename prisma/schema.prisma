@@ -1692,7 +1692,7 @@ model DescargaFaenaConsumo {
   movSalidaAlmacen   MovimientoAlmacen? @relation("DescargaConsumoMovimientoSalida", fields: [movSalidaAlmacenId], references: [id])  // ⭐ NUEVA RELACIÓN
   katanaTripulacion  KatanaTripulacion? @relation("DescargaFaenaConsumo_KatanaTripulacion", fields: [katanaTripulacionId], references: [id])
   plataformaRecepcionPesca DetPlataformaRecepcionPesca? @relation("DescargaConsumo_PlataformaRecepcion", fields: [plataformaRecepcionPescaId], references: [id])
-
+  lineasLiquidacion  LiquidacionPescaConsumoLinea[]
 
   @@index([movIngresoAlmacenId])
   @@index([movSalidaAlmacenId])          // ⭐ NUEVO ÍNDICE
@@ -2525,7 +2525,7 @@ model Embarcacion {
   calasFaenaConsumo             CalaFaenaConsumo[] @relation("CalaFaenaConsumo_Embarcacion")
   detMovsEntregaRendir          DetMovsEntregaRendir[]
   detMovsEntRendirPescaConsumo  DetMovsEntRendirPescaConsumo[]
-
+  liquidacionesPescaConsumo     LiquidacionPescaConsumo[]
 }
 
 model Empresa {
@@ -4106,7 +4106,7 @@ model NovedadPescaConsumo {
   entregasARendir                 EntregaARendirPescaConsumo[]
   unidadNegocio     UnidadNegocio? @relation(fields: [unidadNegocioId], references: [id])
   diasSinFaena             DetalleDiaSinFaena[]  @relation("DiaSinFaenaNovedadConsumo")
-
+  liquidaciones                   LiquidacionPescaConsumo[]
  
   // Índices para performance
   @@index([empresaId])
@@ -4117,7 +4117,49 @@ model NovedadPescaConsumo {
 
 }
 
+model LiquidacionPescaConsumo {
+  id                                 BigInt    @id @default(autoincrement())
+  novedadPescaConsumoId              BigInt
+  embarcacionId                      BigInt
+  numeroLiquidacion                  String?   @db.VarChar(30)    // Manual, ej. "004-2026 FM"
+  fechaLiquidacion                   DateTime?
+  // Valores del calculo de ESTA liquidacion: se copian de la novedad al crearla y se pueden editar
+  porcentajeBaseLiqPesca             Decimal?  @db.Decimal(7, 2)
+  cantPersonalCalcComisionMotorista  Decimal?  @db.Decimal(7, 2)
+  cantDivisoriaCalcComisionMotorista Decimal?  @db.Decimal(7, 2)
+  precioxKgCalculoComisionPatron     Decimal?  @db.Decimal(10, 2)
+  precioKatanaPorKg                  Decimal?  @db.Decimal(10, 2)
+  precioGalonPetroleo                Decimal?  @db.Decimal(10, 2) // Vacio = el de cada faena
+  urlLiquidacionPdf                  String?                      // PDF guardado de la liquidacion de esta embarcacion
+  observaciones                      String?   @db.VarChar(250)
+  creadoEn                           DateTime  @default(now())
+  creadoPor                          BigInt?
+  actualizadoEn                      DateTime  @updatedAt
+  actualizadoPor                     BigInt?
 
+  novedadPescaConsumo  NovedadPescaConsumo           @relation(fields: [novedadPescaConsumoId], references: [id])
+  embarcacion          Embarcacion                   @relation(fields: [embarcacionId], references: [id])
+  lineas               LiquidacionPescaConsumoLinea[]
+
+  @@unique([novedadPescaConsumoId, embarcacionId])
+  @@index([embarcacionId])
+}
+
+// Valores de una fila de ingresos (una descarga) para ESTA liquidacion: solo lo que el usuario edito; vacio = el valor de la descarga o de la especie
+model LiquidacionPescaConsumoLinea {
+  id                         BigInt    @id @default(autoincrement())
+  liquidacionPescaConsumoId  BigInt
+  descargaFaenaConsumoId     BigInt
+  nroCubetas                 Decimal?  @db.Decimal(10, 2)
+  kgPorCubeta                Decimal?  @db.Decimal(10, 3)
+  precioPorKg                Decimal?  @db.Decimal(10, 2)
+
+  liquidacion           LiquidacionPescaConsumo @relation(fields: [liquidacionPescaConsumoId], references: [id], onDelete: Cascade)
+  descargaFaenaConsumo  DescargaFaenaConsumo    @relation(fields: [descargaFaenaConsumoId], references: [id])
+
+  @@unique([liquidacionPescaConsumoId, descargaFaenaConsumoId])
+  @@index([descargaFaenaConsumoId])
+}
 
 model Pais {
   id           BigInt         @id @default(autoincrement())
