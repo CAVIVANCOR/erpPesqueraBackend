@@ -39,6 +39,8 @@ const BOOLEANOS = [
   'afectaAfpOnp', 'afectaEssalud', 'afectaQuintaCategoria', 'afectaSctr',
   'cuentaParaGratificacion', 'cuentaParaCts', 'cuentaParaVacaciones',
   'esRecurrente', 'pasivoEsDelTrabajador', 'visibleEnBoleta', 'esDelSistema',
+  // Solo los conceptos ACTIVOS entran al cálculo de la planilla; uno inactivo (borrador) se puede activar desde la pantalla
+  'activo',
 ];
 
 const textoOpcional = (valor) => (valor === null || valor === undefined || String(valor).trim() === '' ? null : String(valor).trim());
@@ -206,7 +208,7 @@ const crear = async (data) => {
         });
       }
       return await tx.conceptoPlanilla.create({
-        data: { ...campos, activo: true, creadoPor: data.creadoPor || null, cuentas: { create: cuentas } },
+        data: { activo: true, ...campos, creadoPor: data.creadoPor || null, cuentas: { create: cuentas } },
         include: incluirRelaciones,
       });
     });
