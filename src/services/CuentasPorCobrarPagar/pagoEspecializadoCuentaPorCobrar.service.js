@@ -1615,6 +1615,267 @@ const ejecutarPagoSoloDetraccion = async (tx, data) => {
 };
 
 // ════════════════════════════════════════════════════════════
+// AUTODETRACCIÓN DIFERIDA (el cliente pagó el total; la empresa deposita la detracción después)
+// ════════════════════════════════════════════════════════════
+/**
+ * Registra el depósito de la detracción que la empresa hace de su cuenta al Banco de la Nación cuando el cobro ya se registró
+ * con diferirAutodetraccion. Genera los MISMOS dos movimientos y asientos de la autodetracción inmediata (egreso de la cuenta
+ * de la empresa e ingreso al Banco de la Nación), pero con la fecha y el número de operación reales. No cambia la cuenta por
+ * cobrar: ya está cobrada. Se reconoce por CxC con saldo 0 y detracción con saldo pendiente. Se revierte por operación.
+ */
+const registrarAutodetraccionDiferida = async (data) => {
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const TIPOS_MOVIMIENTO = await cargarTiposMovimiento(tx, true);
+      const redondear2 = (valor) => Math.round(Number(valor) * 100) / 100;
+      const formatearFecha = (fecha) => {
+        const f = new Date(fecha);
+        return `${String(f.getDate()).padStart(2, '0')}/${String(f.getMonth() + 1).padStart(2, '0')}/${f.getFullYear()}`;
+      };
+
+      // ── Validaciones de entrada ──
+      const faltantes = ['cuentaPorCobrarId', 'empresaId', 'fechaPago', 'cuentaBancariaOrigenId', 'usuarioId'].filter((c) => !data[c]);
+      if (faltantes.length > 0) throw new ValidationError(`Faltan campos obligatorios: ${faltantes.join(', ')}`);
+      if (!data.numeroOperacionBN) {
+        throw new ValidationError('Debe ingresar el número de operación o de constancia del depósito en el Banco de la Nación.');
+      }
+
+      // ── Cuenta por cobrar y detracción ──
+      const cuentaPorCobrar = await tx.cuentaPorCobrar.findUnique({
+        where: { id: Number(data.cuentaPorCobrarId) },
+        include: { cliente: { include: { tipoDocumento: true } }, empresa: true, moneda: true, preFactura: { include: { tipoDocumento: true } } }
+      });
+      if (!cuentaPorCobrar) throw new NotFoundError('Cuenta por cobrar no encontrada.');
+      if (Number(cuentaPorCobrar.empresaId) !== Number(data.empresaId)) {
+        throw new ValidationError('La cuenta por cobrar no pertenece a la empresa indicada.');
+      }
+      if (cuentaPorCobrar.estadoId === ESTADOS_CXC.ANULADO || cuentaPorCobrar.estadoId === ESTADOS_CXC.CANJEADO) {
+        throw new ValidationError('No se puede registrar la autodetracción de una cuenta por cobrar anulada o canjeada.');
+      }
+      if (Number(cuentaPorCobrar.saldoPendiente) > 0) {
+        throw new ValidationError(
+          `El documento aún tiene un saldo por cobrar de ${redondear2(cuentaPorCobrar.saldoPendiente)}: la autodetracción se registra cuando el cliente ya pagó el total. ` +
+            'Si el cliente depositará la detracción en su cuenta, use el cobro de solo detracción.'
+        );
+      }
+      if (!cuentaPorCobrar.preFacturaId) throw new ValidationError('El documento no tiene detracción asociada.');
+
+      const detraccionActual = await tx.detraccion.findUnique({ where: { preFacturaId: cuentaPorCobrar.preFacturaId } });
+      if (!detraccionActual) throw new ValidationError('No se encontró la detracción del documento.');
+      if (Number(detraccionActual.saldoPendiente) <= 0) throw new ValidationError('La detracción de este documento ya está cancelada.');
+
+      const cuentaBN = detraccionActual.cuentaBNSunatPropiaId ? Number(detraccionActual.cuentaBNSunatPropiaId) : null;
+      if (!cuentaBN) throw new ValidationError('La detracción no tiene una cuenta del Banco de la Nación asociada.');
+
+      // La autodetracción se deposita por el saldo completo de la detracción y en soles
+      const montoDetraccion = redondear2(detraccionActual.saldoPendiente);
+
+      // La fecha del depósito no puede ser anterior al cobro: la detracción se deposita después de recibir el pago
+      const ultimoPago = await tx.pagoCuentaPorCobrar.findFirst({
+        where: { cuentaPorCobrarId: cuentaPorCobrar.id, montoPagado: { gt: 0 } },
+        orderBy: { fechaPago: 'desc' },
+        select: { fechaPago: true }
+      });
+      if (ultimoPago && new Date(data.fechaPago) < new Date(ultimoPago.fechaPago)) {
+        throw new ValidationError(
+          `La fecha de la autodetracción (${formatearFecha(data.fechaPago)}) no puede ser anterior a la fecha del cobro (${formatearFecha(ultimoPago.fechaPago)}).`
+        );
+      }
+
+      // ── Cuenta de origen: de la empresa y en soles ──
+      const cuentaOrigen = await tx.cuentaCorriente.findUnique({
+        where: { id: Number(data.cuentaBancariaOrigenId) },
+        select: { id: true, empresaId: true, monedaId: true }
+      });
+      if (!cuentaOrigen) throw new NotFoundError('La cuenta de origen de la autodetracción no existe.');
+      if (Number(cuentaOrigen.empresaId) !== Number(data.empresaId)) {
+        throw new ValidationError('La cuenta de origen no pertenece a la empresa del documento.');
+      }
+      if (Number(cuentaOrigen.monedaId) !== MONEDA_PEN) {
+        throw new ValidationError('La detracción se deposita en soles: seleccione una cuenta de origen en soles.');
+      }
+
+      // ── Glosa ──
+      const cliente = cuentaPorCobrar.cliente;
+      const glosa =
+        `Autodetracción de Dcmto: ${cuentaPorCobrar.numeroPreFactura || ''} ${formatearFecha(cuentaPorCobrar.fechaEmision)} ` +
+        `Cliente: ${cliente?.tipoDocumento?.codigo || ''} ${cliente?.numeroDocumento || ''} ${cliente?.razonSocial || ''} ` +
+        `Detracción: S/ ${montoDetraccion.toLocaleString('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ` +
+        `${formatearFecha(data.fechaPago)}`;
+
+      // ── Correlativo y período contable (con la fecha real del depósito) ──
+      const correlativo = await correlativoService.generarCorrelativo(data.empresaId, tx);
+      const fechaContable = new Date(data.fechaPago);
+      const periodoContable = await periodoContableService.obtenerPeriodoPorFecha(Number(data.empresaId), fechaContable);
+
+      // ── Pago de la CxC sin ingreso ni monto aplicado: solo ancla la operación (la deuda ya estaba cobrada) ──
+      const pagoCuentaPorCobrar = await tx.pagoCuentaPorCobrar.create({
+        data: {
+          cuentaPorCobrarId: Number(data.cuentaPorCobrarId),
+          empresaId: Number(data.empresaId),
+          fechaPago: new Date(data.fechaPago),
+          montoPagado: 0,
+          monedaPagoId: MONEDA_PEN,
+          tipoCambio: 1,
+          montoAplicadoDeuda: 0,
+          monedaDeudaId: Number(cuentaPorCobrar.monedaId),
+          tieneRetencion: false,
+          montoRetencion: 0,
+          porcentajeRetencion: null,
+          numeroComprobanteRetencion: null,
+          fechaRetencion: null,
+          tienePercepcion: false,
+          montoPercepcion: 0,
+          porcentajePercepcion: null,
+          numeroComprobantePercepcion: null,
+          fechaPercepcion: null,
+          medioPagoId: MEDIO_PAGO_DEPOSITO_EN_CUENTA,
+          numeroOperacion: data.numeroOperacionBN,
+          bancoId: null,
+          cuentaBancariaId: Number(cuentaOrigen.id),
+          movimientoCajaId: null,
+          observaciones: data.observaciones || null,
+          fechaContable: fechaContable,
+          periodoContableId: Number(periodoContable.id),
+          refOperacionEspecializadaMovCaja: correlativo,
+          detraccionId: null,
+          creadoPor: data.creadoPor || null
+        }
+      });
+
+      // ── Detracción: queda cancelada ──
+      const detraccionActualizada = await tx.detraccion.update({
+        where: { id: detraccionActual.id },
+        data: {
+          importePagado: redondear2(Number(detraccionActual.importePagado) + montoDetraccion),
+          saldoPendiente: 0,
+          estadoPagoId: ESTADOS_DETRACCION.VALIDADO,
+          numeroDocumento: data.numeroOperacionBN,
+          fechaEmision: new Date(data.fechaPago)
+        }
+      });
+
+      // ── Movimiento 1: EGRESO de la cuenta de la empresa (descripción reconocida por el generador de asientos) ──
+      const movimientoEgreso = await tx.movimientoCaja.create({
+        data: {
+          refOperacionEspecializadaMovCaja: correlativo,
+          tipoMovimientoId: TIPOS_MOVIMIENTO.DETRACCION_SALIDA,
+          empresaId: Number(data.empresaId),
+          entidadComercialId: Number(cuentaPorCobrar.clienteId),
+          monto: montoDetraccion,
+          monedaId: MONEDA_PEN,
+          medioPagoId: MEDIO_PAGO_DEPOSITO_EN_CUENTA,
+          cuentaCorrienteOrigenId: Number(cuentaOrigen.id),
+          cuentaCorrienteDestinoId: null,
+          fechaOperacionMovCaja: new Date(data.fechaPago),
+          descripcion: `Autodetracción Egreso - ${glosa}`,
+          numeroOperacionPagoBancoImpuesto: data.numeroOperacionBN,
+          fechaOperacionPagoBancoImpuesto: new Date(data.fechaPago),
+          estadoId: ESTADOS_MOVIMIENTO_CAJA.VALIDADO,
+          esGerencial: cuentaPorCobrar.esGerencial || false,
+          tipoCambio: 1,
+          usuarioId: Number(data.usuarioId),
+          moduloOrigenMotivoOperacionId: 116,
+          origenMotivoOperacionId: pagoCuentaPorCobrar.id,
+          cuentaPorCobrarId: cuentaPorCobrar.id,
+          detraccionId: detraccionActualizada.id
+        }
+      });
+      await actualizarSaldoCuentaCorriente({
+        tx,
+        cuentaCorrienteId: Number(cuentaOrigen.id),
+        empresaId: data.empresaId,
+        fecha: pagoCuentaPorCobrar.fechaContable,
+        ingresos: 0,
+        egresos: montoDetraccion,
+        monedaMovimientoId: MONEDA_PEN,
+        tipoCambio: 1,
+        movimientoCajaId: movimientoEgreso.id
+      });
+
+      // ── Movimiento 2: INGRESO a la cuenta del Banco de la Nación ──
+      const movimientoIngreso = await tx.movimientoCaja.create({
+        data: {
+          refOperacionEspecializadaMovCaja: correlativo,
+          tipoMovimientoId: TIPOS_MOVIMIENTO.DETRACCION_INGRESO,
+          empresaId: Number(data.empresaId),
+          entidadComercialId: Number(cuentaPorCobrar.clienteId),
+          monto: montoDetraccion,
+          monedaId: MONEDA_PEN,
+          medioPagoId: MEDIO_PAGO_DEPOSITO_EN_CUENTA,
+          cuentaCorrienteOrigenId: null,
+          cuentaCorrienteDestinoId: cuentaBN,
+          fechaOperacionMovCaja: new Date(data.fechaPago),
+          descripcion: `Autodetracción (Ingreso BN) - ${glosa}`,
+          numeroOperacionPagoBancoImpuesto: data.numeroOperacionBN,
+          fechaOperacionPagoBancoImpuesto: new Date(data.fechaPago),
+          estadoId: ESTADOS_MOVIMIENTO_CAJA.VALIDADO,
+          esGerencial: cuentaPorCobrar.esGerencial || false,
+          tipoCambio: 1,
+          usuarioId: Number(data.usuarioId),
+          moduloOrigenMotivoOperacionId: 116,
+          origenMotivoOperacionId: pagoCuentaPorCobrar.id,
+          cuentaPorCobrarId: cuentaPorCobrar.id,
+          detraccionId: detraccionActualizada.id
+        }
+      });
+      await actualizarSaldoCuentaCorriente({
+        tx,
+        cuentaCorrienteId: cuentaBN,
+        empresaId: data.empresaId,
+        fecha: pagoCuentaPorCobrar.fechaContable,
+        ingresos: montoDetraccion,
+        egresos: 0,
+        monedaMovimientoId: MONEDA_PEN,
+        tipoCambio: 1,
+        movimientoCajaId: movimientoIngreso.id
+      });
+
+      // ── Vincular el pago con su movimiento y su detracción ──
+      const pagoActualizado = await tx.pagoCuentaPorCobrar.update({
+        where: { id: pagoCuentaPorCobrar.id },
+        data: { movimientoCajaId: movimientoEgreso.id, detraccionId: detraccionActualizada.id }
+      });
+
+      // ── Asientos (mismo tratamiento que la autodetracción inmediata) ──
+      let asientosGenerados = [];
+      try {
+        asientosGenerados = await generarAsientosContablesPagoCxC(
+          pagoCuentaPorCobrar,
+          [movimientoEgreso, movimientoIngreso],
+          periodoContable,
+          data.empresaId,
+          data.creadoPor,
+          tx
+        );
+        if (asientosGenerados && asientosGenerados.length > 0) {
+          for (const movimiento of [movimientoEgreso, movimientoIngreso]) {
+            await tx.movimientoCaja.update({ where: { id: movimiento.id }, data: { asientosGenerados: true } });
+          }
+        }
+      } catch (error) {
+        // Igual que el flujo normal: un fallo del asiento no revierte la operación
+      }
+
+      return {
+        success: true,
+        correlativo,
+        pagoCuentaPorCobrar: pagoActualizado,
+        movimientos: { autodetraccionEgreso: movimientoEgreso, autodetraccionIngreso: movimientoIngreso },
+        conceptosSunat: { detraccion: detraccionActualizada },
+        asientosContables: asientosGenerados || []
+      };
+    });
+  } catch (err) {
+    if (err instanceof ValidationError || err instanceof NotFoundError) throw err;
+    if (err.code && err.code.startsWith('P')) {
+      throw new DatabaseError('Error de base de datos al registrar la autodetracción', err.message);
+    }
+    throw err;
+  }
+};
+
+// ════════════════════════════════════════════════════════════
 // FUNCIÓN PRINCIPAL: PROCESAR PAGO ESPECIALIZADO
 // ════════════════════════════════════════════════════════════
 
@@ -1891,7 +2152,9 @@ const procesarPagoEspecializado = async (data) => {
       let detraccionActualizada = null;
       let cuentaBN = null;
       
-      if (cuentaPorCobrar.preFacturaId && data.montoDetraccionIngresado && Number(data.montoDetraccionIngresado) > 0) {
+      // diferirAutodetraccion: el cliente pagó el total y la empresa depositará la detracción después (con su fecha y número
+      // reales): el cobro no toca la detracción, queda PENDIENTE y se cancela con registrarAutodetraccionDiferida.
+      if (!data.diferirAutodetraccion && cuentaPorCobrar.preFacturaId && data.montoDetraccionIngresado && Number(data.montoDetraccionIngresado) > 0) {
         // Buscar la detracción por preFacturaId
         const detraccionActual = await tx.detraccion.findUnique({
           where: { preFacturaId: cuentaPorCobrar.preFacturaId }
@@ -2939,6 +3202,7 @@ const actualizarUrlComprobanteImpuesto = async (pagoId, urlPdf) => {
 
 export default {
   procesarPagoEspecializado,
+  registrarAutodetraccionDiferida,
   obtenerDetallePago,
   obtenerPagosPorCorrelativo,
   listarPagosEspecializados,

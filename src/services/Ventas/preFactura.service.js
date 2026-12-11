@@ -19,6 +19,7 @@ import { ESTADO_PERIODO_CONTABLE, ESTADO_PREFACTURA, ESTADO_ASIENTO_CONTABLE, ES
 import { sincronizarCxCDesdePreFactura } from "../CuentasPorCobrarPagar/sincronizarCxCConPreFactura.service.js";
 import { aplicarSignoMonto, TIPO_DOC_ID } from '../../utils/tiposDocumento.constants.js';
 import { TIPO_LIBRO } from "../../utils/tiposLibroContable.js";
+import { adjuntarControlDetraccion } from "../CuentasPorCobrarPagar/autodetraccionPendiente.service.js";
 
 // ========================================
 // CONSTANTES DE ESTADOS PREFACTURA
@@ -319,6 +320,8 @@ const listar = async (filtros = {}) => {
     });
 
     await adjuntarMovimientosSalida(preFacturas);
+    // Control de la detracción pendiente (autodetracción por registrar o depósito del cliente), para la alerta y el filtro de Ventas
+    await adjuntarControlDetraccion(preFacturas);
 
     return filtrada ? preFacturas : agregarMontosPEN(preFacturas);
   } catch (err) {

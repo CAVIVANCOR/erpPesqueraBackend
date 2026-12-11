@@ -1,4 +1,5 @@
 import pagoEspecializadoService from '../../services/CuentasPorCobrarPagar/pagoEspecializadoCuentaPorCobrar.service.js';
+import * as autodetraccionPendienteService from '../../services/CuentasPorCobrarPagar/autodetraccionPendiente.service.js';
 import cobroMultipleService from '../../services/CuentasPorCobrarPagar/cobroCuentaPorCobrarMultiple.service.js';
 import { ValidationError } from '../../utils/errors.js';
 import toJSONBigInt from '../../utils/toJSONBigInt.js';
@@ -331,6 +332,37 @@ export const sincronizarVoucherOperacion = async (req, res, next) => {
     const pagoId = Number(req.params.pagoId);
     const resultado = await cobroMultipleService.sincronizarVoucherOperacion(pagoId);
     res.json(toJSONBigInt(resultado));
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Registrar la autodetracción diferida: el depósito de la detracción al Banco de la Nación que la empresa hace después de
+ * cobrar el total al cliente (con la fecha y el número de operación reales)
+ */
+export const registrarAutodetraccionDiferida = async (req, res, next) => {
+  try {
+    const data = { ...req.body, creadoPor: req.user?.id || null };
+    const resultado = await pagoEspecializadoService.registrarAutodetraccionDiferida(data);
+    res.status(201).json(toJSONBigInt({
+      success: true,
+      message: `Autodetracción registrada exitosamente. Operación #${resultado.correlativo}`,
+      data: resultado
+    }));
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Autodetracciones por registrar de la empresa (cobros ya hechos con la detracción pendiente), con su plazo en días hábiles
+ */
+export const listarAutodetraccionesPendientes = async (req, res, next) => {
+  try {
+    const { empresaId } = req.params;
+    if (!empresaId) throw new ValidationError('El ID de la empresa es obligatorio.');
+    res.json(toJSONBigInt(await autodetraccionPendienteService.listarAutodetraccionesPendientes(empresaId)));
   } catch (error) {
     next(error);
   }

@@ -22,6 +22,13 @@ const router = express.Router();
 router.post('/', autenticarJWT, pagoEspecializadoController.procesarPagoEspecializado);
 
 // ════════════════════════════════════════════════════════════
+// POST: AUTODETRACCIÓN DIFERIDA (depósito de la detracción después del cobro del total)
+// GET: AUTODETRACCIONES PENDIENTES DE LA EMPRESA (alerta en Tesorería)
+// ════════════════════════════════════════════════════════════
+router.post('/autodetraccion-diferida', autenticarJWT, pagoEspecializadoController.registrarAutodetraccionDiferida);
+router.get('/autodetracciones-pendientes/:empresaId', autenticarJWT, pagoEspecializadoController.listarAutodetraccionesPendientes);
+
+// ════════════════════════════════════════════════════════════
 // GET: OBTENER DETALLE DE PAGO
 // ════════════════════════════════════════════════════════════
 router.get('/:id', autenticarJWT, pagoEspecializadoController.obtenerDetallePago);

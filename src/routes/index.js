@@ -191,6 +191,7 @@ import detAccionesPreviasFaenaRoutes from '../routes/Pesca/detAccionesPreviasFae
 import puertoPescaRoutes from '../routes/Pesca/puertoPesca.routes.js';
 import geolocalizacionRoutes from '../routes/Pesca/geolocalizacion.routes.js';
 import novedadPescaConsumoRoutes from '../routes/Pesca/novedadPescaConsumo.routes.js';
+import liquidacionPescaConsumoRoutes from '../routes/Pesca/liquidacionPescaConsumo.routes.js';
 import faenaPescaConsumoRoutes from '../routes/Pesca/faenaPescaConsumo.routes.js';
 import detAccionesPreviasFaenaConsumoRoutes from '../routes/Pesca/detAccionesPreviasFaenaConsumo.routes.js';
 import detDocTripulantesFaenaConsumoRoutes from '../routes/Pesca/detDocTripulantesFaenaConsumo.routes.js';
@@ -663,6 +664,7 @@ router.use('/pesca/puertos-pesca', puertoPescaRoutes);
 router.use('/pesca/geolocalizacion', geolocalizacionRoutes);
 // Rutas para NovedadPescaConsumo
 router.use('/pesca/novedades-pesca-consumo', novedadPescaConsumoRoutes);
+router.use('/pesca/liquidaciones-pesca-consumo', liquidacionPescaConsumoRoutes);
 // Rutas para FaenaPescaConsumo
 router.use('/pesca/faenas-pesca-consumo', faenaPescaConsumoRoutes);
 // Rutas para DetAccionesPreviasFaenaConsumo
