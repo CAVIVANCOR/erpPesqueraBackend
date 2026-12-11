@@ -576,6 +576,8 @@ export async function calcularPlanilla(tx, planilla) {
       MOVILIDAD_FIJA: Number(contrato.movilidadFija || 0),
       MOVILIDAD_PROPORCIONAL: movilidadDevengada,
       MOVILIDAD_DEVENGADA: movilidadDevengada,
+      // Valor de un día de movilidad (movilidad fija ÷ días base del periodo, igual que la proporcional): la movilidad también se paga doble en un feriado trabajado
+      MOVILIDAD_DIA: Number(contrato.movilidadFija || 0) / baseDias,
       ES_LOCACION: contrato.esLocacionServicios ? 1 : 0,
       // Planilla de liquidación (cese): los conceptos *_TRUNCA suman lo ya provisionado (PROV_ACUM_*) y la parte del mes que no se provisionó
       ES_LIQUIDACION: esLiquidacion ? 1 : 0,
