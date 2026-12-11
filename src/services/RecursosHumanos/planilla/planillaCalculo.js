@@ -564,6 +564,11 @@ export async function calcularPlanilla(tx, planilla) {
       HORAS_EXTRA_25: horasExtra25,
       HORAS_EXTRA_35: horasExtra35,
       HORAS_POR_COMPENSAR: pendienteCompensar,
+      // Feriados del calendario trabajados (día completo) en un horario que labora en feriados, menos los compensados con descanso sustitutorio
+      DIAS_FERIADO_TRABAJADO: Math.max(0, (asistencia?.feriadosTrabajados || 0) - (asistencia?.descansosSustitutorios || 0)),
+      // Valor de un día del trabajador (jornal, o remuneración básica entre los días base del mes) y empresa de la planilla (para conceptos de una sola empresa)
+      TARIFA_DIA: tarifaDia,
+      EMPRESA_ID: Number(planilla.empresaId),
       PAGA_HORAS_EXTRAS: parametroPagaHorasExtras,
       DIAS_MES: diasCalendarioDelPeriodo(planilla),
       REMUNERACION_CONTRATO: Number(contrato.remuneracionBasica),

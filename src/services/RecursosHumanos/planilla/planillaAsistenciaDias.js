@@ -13,8 +13,12 @@ import { cargarHorariosPeriodo, horarioDelDia } from '../horarioTrabajo.service.
  *      COMPENSADA_HORAS          → se paga completo; las horas se recuperan después (el saldo se arrastra de mes en mes hasta agotarse).
  *      COMPENSADA_VACACIONES     → se registra como vacación (suspensión) y se paga como tal.
  *      VIAJE_COMISION            → asistido: cuenta como día laborado.
+ *      DESCANSO_SUSTITUTORIO     → día libre pagado que compensa un feriado trabajado (ese feriado no se paga doble).
  *    Mientras haya días sin resolver la planilla no se genera.
  *  - Los feriados solo se trabajan si el horario "labora en feriados"; trabajar un día de descanso son HORAS EXTRA.
+ *  - FERIADO TRABAJADO: un feriado del calendario (no los días no laborables) trabajado por quien tiene un horario que "labora en feriados" se cuenta
+ *    como feriado trabajado (día completo). El concepto de planilla que lo paga doble usa DIAS_FERIADO_TRABAJADO. Si la jefa de personal da un
+ *    DESCANSO_SUSTITUTORIO en otro día del mismo periodo, ese feriado ya no se paga doble (se compensó con descanso).
  *  - JORNALEROS: se pagan por día laborado más los días de descanso (si laboraron), vacaciones y licencias con goce.
  *  - TARDANZA: según la hora de ingreso y tolerancia del horario del día; solo se muestra (no se descuenta). Solo marcas del reloj.
  *  - HORAS EXTRA: horas del reloj sobre las del horario, o todas las de un día de descanso. Hoy no se pagan (se compensan); el pago se
@@ -153,7 +157,7 @@ export function clasificarDiasConHorario(rango, suspensiones, personalId, datos)
 
   const r = {
     laborados: 0, descansos: 0, faltas: 0, diasFalta: new Set(), sinResolver: [], sinHorario: [],
-    comision: 0, compensadasHoras: 0, minutosTardanza: 0, diasTarde: 0, horasExtra25: 0, horasExtra35: 0, horasExtra: 0, extraPorDia: [],
+    feriadosTrabajados: 0, descansosSustitutorios: 0, comision: 0, compensadasHoras: 0, minutosTardanza: 0, diasTarde: 0, horasExtra25: 0, horasExtra35: 0, horasExtra: 0, extraPorDia: [],
   };
   for (let d = rango.inicio; d <= rango.fin; d++) {
     if (suspendidos.has(d)) continue;
@@ -172,6 +176,8 @@ export function clasificarDiasConHorario(rango, suspensiones, personalId, datos)
     if (trabajo) {
       if (laborable) r.laborados += 1;
       else r.descansos += 1;
+      // Feriado del calendario trabajado en un horario que labora en feriados: candidato al pago doble (días completos, sin importar las horas)
+      if (laborable && datos.calendario.get(texto)?.tipoDia === 'FERIADO') r.feriadosTrabajados += 1;
       // Horas extra (solo reloj): las que exceden la jornada del horario o todas las de un día de descanso
       const extra = laborable ? Math.max(0, horas - Number(horario.dia.horasJornada)) : horas;
       if (extra > 0) {
@@ -193,6 +199,10 @@ export function clasificarDiasConHorario(rango, suspensiones, personalId, datos)
     } else if (resolucion?.resolucion === 'VIAJE_COMISION') {
       r.laborados += 1;
       r.comision += 1;
+    } else if (resolucion?.resolucion === 'DESCANSO_SUSTITUTORIO') {
+      // Día libre dado en compensación de un feriado trabajado: se paga completo y le quita el pago doble a un feriado trabajado del periodo
+      r.laborados += 1;
+      r.descansosSustitutorios += 1;
     } else if (resolucion?.resolucion === 'COMPENSADA_HORAS') {
       r.laborados += 1;
       r.compensadasHoras += 1;

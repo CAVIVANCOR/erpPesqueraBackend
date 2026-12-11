@@ -15,11 +15,12 @@ import { prepararAsistencia, clasificarDiasConHorario, indiceDeTexto, textoDeInd
  *                            También sirve para un PERMISO POR HORAS en un día asistido (unas horas por recuperar).
  *   COMPENSADA_VACACIONES  → se registra una vacación de ese día (consume el saldo del periodo vacacional) y se paga como tal.
  *   VIAJE_COMISION         → asistido: cuenta como día laborado (el trabajador está en provincia por asuntos de la empresa).
+ *   DESCANSO_SUSTITUTORIO  → día libre pagado que compensa un feriado trabajado: ese feriado no se paga doble en la misma planilla.
  * La planilla no se genera mientras haya días laborables sin resolver (planillaCalculo.js).
  */
 
 const MS_DIA = 86400000;
-export const RESOLUCIONES = ['INJUSTIFICADA', 'COMPENSADA_HORAS', 'COMPENSADA_VACACIONES', 'VIAJE_COMISION'];
+export const RESOLUCIONES = ['INJUSTIFICADA', 'COMPENSADA_HORAS', 'COMPENSADA_VACACIONES', 'VIAJE_COMISION', 'DESCANSO_SUSTITUTORIO'];
 
 const manejarError = (err, contexto) => {
   if (err instanceof NotFoundError || err instanceof ValidationError || err instanceof ConflictError) throw err;
