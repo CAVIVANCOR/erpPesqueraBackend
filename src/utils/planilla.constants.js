@@ -27,6 +27,12 @@ export const CODIGOS_AJUSTE_PAGO = [CODIGO_AJUSTE_PAGO_DE_MAS, CODIGO_AJUSTE_PAG
 /** Tope por trabajador y planilla: el ajuste es una diferencia de pocos soles, no una forma de pagar remuneración sin planilla. */
 export const MAXIMO_AJUSTE_PAGO_PLANILLA = 50;
 
+/**
+ * Cuenta de cargas imputables (Haber) del asiento de DESTINO de la planilla: traslada el gasto por naturaleza (62/63) a la cuenta del centro de costo
+ * del trabajador (clase 9). Misma cuenta que el asiento de destino de compras.
+ */
+export const CUENTA_CARGAS_IMPUTABLES = '791101';
+
 /** Estado PENDIENTE de las deudas con el personal (EstadoMultiFuncion, tipo "DEUDAS CON EL PERSONAL"). */
 export const ESTADO_DEUDA_PERSONAL_PENDIENTE = 114;
 

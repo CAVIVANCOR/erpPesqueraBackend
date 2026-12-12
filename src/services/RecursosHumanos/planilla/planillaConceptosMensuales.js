@@ -122,9 +122,9 @@ export const acumularLineas = (trabajadores, incluirFila) => {
       const nombreTrabajador = `${trabajador.personal?.apellidos || ''} ${trabajador.personal?.nombres || ''}`.trim();
       for (const parte of repartoDebe) {
         netoPorCuenta.set(parte.cuentaId, (netoPorCuenta.get(parte.cuentaId) || 0) + parte.centimos);
-        origenes.push({ personalId: Number(trabajador.personalId), trabajador: nombreTrabajador, cuentaId: parte.cuentaId, centimos: parte.centimos });
+        origenes.push({ personalId: Number(trabajador.personalId), trabajador: nombreTrabajador, cuentaId: parte.cuentaId, centimos: parte.centimos, conceptoCodigo: fila.conceptoPlanilla.codigo });
       }
-      origenes.push({ personalId: Number(trabajador.personalId), trabajador: nombreTrabajador, cuentaId: resuelto.haber, centimos: -centimos });
+      origenes.push({ personalId: Number(trabajador.personalId), trabajador: nombreTrabajador, cuentaId: resuelto.haber, centimos: -centimos, conceptoCodigo: fila.conceptoPlanilla.codigo });
       // Deuda tributaria solo por retenciones (AFP/ONP, 5ta) y aportes del empleador. Las cuentas por pagar al trabajador (sueldos, vacaciones,
       // movilidad, gratificación, CTS) están en el asiento consolidado, pero NO son tributos: se pagan como deuda con el personal.
       if (!fila.conceptoPlanilla.esProvision && esConceptoMensual(fila.conceptoPlanilla)) {
@@ -140,6 +140,8 @@ export const incluirTrabajadoresParaContabilidad = {
   personal: {
     select: {
       id: true, nombres: true, apellidos: true,
+      // Centro de costo del trabajador (ficha de Personal): su cuenta es el Debe del asiento de destino del cierre mensual
+      centroCosto: { select: { id: true, Codigo: true, Nombre: true, cuentaContableId: true } },
       entidadPension: { select: { descripcion: true, cuentaPasivoEmpleadoId: true, cuentaPasivoObreroId: true } },
       // Las provisiones de beneficios no alcanzan a quien se liquida en cada boleta
       tipoContrato: { select: { liquidaBeneficiosEnCadaPago: true } },
