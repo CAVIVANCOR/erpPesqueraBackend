@@ -10,6 +10,7 @@ router.get('/honorarios-cruce', controller.honorariosParaCruce);
 router.post('/simular', controller.simular);
 router.post('/desembolsar', controller.desembolsar);
 router.post('/cobrar', controller.cobrar);
+router.get('/cobros/:cobroId/plan', controller.planReversionCobroCruce);
 router.post('/cobros/:cobroId/revertir', controller.revertirCobroCruce);
 
 router.get('/', controller.listar);

@@ -882,6 +882,122 @@ export const revertirCobroCruce = async (cobroId, usuarioId = null) => {
  * Liquidación: al aprobarse, el descuento del préstamo (concepto PRESTAMO_PERSONAL_LIQUIDACION) cancela las cuotas del trabajador, de la más
  * antigua a la más reciente. El asiento no se crea aquí: el descuento forma parte del asiento consolidado del cierre mensual (Debe pasivo / Haber 1411xx).
  */
+/**
+ * Cobros por cruce (contra el sueldo o contra honorarios) vigentes, agrupados por su asiento: alimenta la lista de "Revertir operación"
+ * de Tesorería. Un cruce no tiene movimiento de caja, por eso no sale del listado de operaciones de caja.
+ */
+export const listarCobrosCruce = async ({ empresaId, rango = {}, texto = "" } = {}) => {
+  const prestamoFiltro = {};
+  if (empresaId) prestamoFiltro.empresaId = BigInt(empresaId);
+  // Un texto numérico es un número de operación de caja: no aplica a un cruce. Un texto libre busca por préstamo o trabajador
+  if (texto && !/^\d+$/.test(texto)) {
+    prestamoFiltro.OR = [
+      { numeroPrestamo: { contains: texto, mode: "insensitive" } },
+      { personal: { OR: [{ nombres: { contains: texto, mode: "insensitive" } }, { apellidos: { contains: texto, mode: "insensitive" } }] } },
+    ];
+  } else if (texto) {
+    return [];
+  }
+  const cobros = await prisma.cobroCuotaPrestamoPersonal.findMany({
+    where: {
+      revertido: false,
+      tipoCobro: { in: [TIPO_COBRO_CUOTA_PERSONAL.CRUCE_SUELDO, TIPO_COBRO_CUOTA_PERSONAL.CRUCE_HONORARIOS] },
+      ...(Object.keys(rango).length > 0 ? { fechaCobro: rango } : {}),
+      ...(Object.keys(prestamoFiltro).length > 0 ? { cuota: { prestamo: prestamoFiltro } } : {}),
+    },
+    include: {
+      cuota: { include: { prestamo: { include: { empresa: { select: { razonSocial: true } }, moneda: { select: { simbolo: true } }, personal: { select: { nombres: true, apellidos: true } } } } } },
+    },
+    orderBy: { id: "desc" },
+    take: 1000,
+  });
+  const grupos = new Map();
+  for (const cobro of cobros) {
+    const llave = cobro.asientoContableId ? `asiento-${cobro.asientoContableId}` : `cobro-${cobro.id}`;
+    if (!grupos.has(llave)) grupos.set(llave, []);
+    grupos.get(llave).push(cobro);
+  }
+  return [...grupos.values()].map((lista) => {
+    const base = lista[0];
+    const prestamo = base.cuota.prestamo;
+    const trabajador = `${prestamo.personal?.apellidos || ""} ${prestamo.personal?.nombres || ""}`.trim();
+    const cuotas = [...new Set(lista.map((c) => c.cuota.numeroCuota))].sort((a, b) => a - b).join(", ");
+    return {
+      claveFila: `cruce-${base.id}`,
+      empresaId: Number(prestamo.empresaId),
+      empresa: prestamo.empresa?.razonSocial || "",
+      correlativo: null,
+      cobroId: base.id,
+      fecha: new Date(Math.max(...lista.map((c) => new Date(c.fechaCobro).getTime()))),
+      tipo: base.tipoCobro === TIPO_COBRO_CUOTA_PERSONAL.CRUCE_HONORARIOS ? "Cobro de préstamo al personal (cruce contra honorarios)" : "Cobro de préstamo al personal (cruce contra sueldo)",
+      detalle: `${prestamo.numeroPrestamo} - ${trabajador} · cuota(s) ${cuotas}`,
+      monto: r2(lista.reduce((suma, c) => suma + num(c.monto), 0)),
+      simbolo: prestamo.moneda?.simbolo || "",
+      movimientos: 0,
+    };
+  });
+};
+
+/**
+ * Simulación de solo lectura de la reversión de un cobro por cruce: lo que se elimina (cobro y asiento) y lo que se restaura
+ * (saldo de las cuotas, deudas de sueldos o recibos por honorarios). Los bloqueos impiden revertirlo.
+ */
+export const planReversionCobroCruce = async (cobroId) => {
+  try {
+    const base = await prisma.cobroCuotaPrestamoPersonal.findUnique({ where: { id: BigInt(cobroId) }, select: { id: true, tipoCobro: true, revertido: true, asientoContableId: true } });
+    if (!base) throw new NotFoundError("El cobro no existe.");
+    if (![TIPO_COBRO_CUOTA_PERSONAL.CRUCE_SUELDO, TIPO_COBRO_CUOTA_PERSONAL.CRUCE_HONORARIOS].includes(base.tipoCobro)) {
+      throw new ValidationError("Solo se revierte aquí un cobro por cruce (contra el sueldo o contra honorarios). Los pagos al banco se revierten por operación en Tesorería.");
+    }
+    if (base.revertido) throw new ConflictError("El cobro ya fue revertido.");
+    const cobros = await prisma.cobroCuotaPrestamoPersonal.findMany({
+      where: base.asientoContableId ? { asientoContableId: base.asientoContableId, revertido: false } : { id: base.id },
+      include: { cuota: { include: { prestamo: { include: { empresa: { select: { razonSocial: true } }, moneda: { select: { simbolo: true } }, personal: { select: { nombres: true, apellidos: true } } } } } } },
+      orderBy: { id: "asc" },
+    });
+    const prestamo = cobros[0].cuota.prestamo;
+    const asiento = base.asientoContableId
+      ? await prisma.asientoContable.findUnique({ where: { id: base.asientoContableId }, include: { estado: { select: { descripcion: true } } } })
+      : null;
+    const bloqueos = [];
+    if (asiento && Number(asiento.estadoId) !== Number(ESTADO_ASIENTO_CONTABLE.PENDIENTE)) {
+      bloqueos.push(`El asiento ${asiento.numeroAsiento} ya no está PENDIENTE (${asiento.estado?.descripcion || "otro estado"}): anúlelo primero en Contabilidad.`);
+    }
+    const deudas = [];
+    const recibos = [];
+    for (const cobro of cobros) {
+      if (cobro.deudaConPersonalId) {
+        const deuda = await prisma.deudaConPersonal.findUnique({ where: { id: cobro.deudaConPersonalId }, include: { tipoDeuda: { select: { nombre: true } } } });
+        if (deuda) deudas.push({ id: deuda.id, tipo: deuda.tipoDeuda?.nombre || "Deuda", saldoAntes: num(deuda.saldoPendiente), saldoDespues: r2(num(deuda.saldoPendiente) + num(cobro.monto)), monto: num(cobro.monto) });
+      }
+      if (cobro.pagoCuentaPorPagarId) {
+        const pago = await prisma.pagoCuentaPorPagar.findUnique({ where: { id: cobro.pagoCuentaPorPagarId }, include: { cuentaPorPagar: { include: { ordenCompra: { select: { numeroDocumento: true, numeroDocumentoFinal: true } } } } } });
+        if (pago) {
+          const cuenta = pago.cuentaPorPagar;
+          recibos.push({ id: cuenta.id, documento: cuenta.ordenCompra?.numeroDocumentoFinal || cuenta.ordenCompra?.numeroDocumento || cuenta.numeroOrdenCompra, saldoAntes: num(cuenta.saldoPendiente), saldoDespues: r2(num(cuenta.saldoPendiente) + num(cobro.monto)), monto: num(cobro.monto) });
+        }
+      }
+    }
+    return {
+      cobroId: base.id,
+      tipoCobro: base.tipoCobro,
+      empresa: prestamo.empresa?.razonSocial || "",
+      simbolo: prestamo.moneda?.simbolo || "",
+      prestamo: prestamo.numeroPrestamo,
+      trabajador: `${prestamo.personal?.apellidos || ""} ${prestamo.personal?.nombres || ""}`.trim(),
+      fecha: cobros[0].fechaCobro,
+      cuotas: cobros.map((c) => ({ numeroCuota: c.cuota.numeroCuota, monto: num(c.monto), saldoAntes: num(c.cuota.saldoPendiente), saldoDespues: r2(num(c.cuota.saldoPendiente) + num(c.monto)) })),
+      deudas,
+      recibos,
+      asiento: asiento ? { id: asiento.id, numeroAsiento: asiento.numeroAsiento, glosa: asiento.glosa, totalDebe: num(asiento.totalDebe), totalHaber: num(asiento.totalHaber), estado: asiento.estado?.descripcion || "" } : null,
+      bloqueos,
+      puedeRevertir: bloqueos.length === 0,
+    };
+  } catch (err) {
+    manejarError(err, "consultar la reversión del cobro");
+  }
+};
+
 export const aplicarDescuentoLiquidacion = async (tx, { personalId, planillaId, monto, fecha }, usuarioId = null) => {
   let resto = r2(monto);
   if (!(resto > 0)) return 0;
@@ -980,4 +1096,4 @@ export const pendientesDeTesoreria = async ({ empresaId } = {}) => {
   return { paraDesembolsar, conCuotas };
 };
 
-export default { procesarDesembolso, procesarCobro, revertirCobroCruce, deudasParaCruce, honorariosParaCruce, pendientesDeTesoreria, recalcularPrestamo };
+export default { procesarDesembolso, procesarCobro, revertirCobroCruce, planReversionCobroCruce, listarCobrosCruce, deudasParaCruce, honorariosParaCruce, pendientesDeTesoreria, recalcularPrestamo };

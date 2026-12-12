@@ -16,6 +16,7 @@ import { importeEnSoles } from "../CuentasPorCobrarPagar/retencionPercepcionPago
 import periodoContableService from "../Contabilidad/periodoContable.service.js";
 import prestamoRelacionadoService from "./prestamoRelacionado.service.js";
 import prestamoEntidadService from "./prestamoEntidad.service.js";
+import { listarCobrosCruce } from "./prestamoPersonalTesoreria.service.js";
 import { recalcularLetra } from "./pagoLetraCambioEspecializado.service.js";
 import { obtenerIdTipoPorRolSinValidar } from "./tipoMovimientoSistema.service.js";
 import { recalcularPrestamo as recalcularPrestamoPersonal } from "./prestamoPersonalTesoreria.service.js";
@@ -1429,8 +1430,11 @@ export async function listarOperaciones({ empresaId, desde, hasta, busqueda, lim
     });
 
     const sinCaja = await operacionesSinCaja({ empresaId, rango, texto });
-    return [...filas, ...sinCaja]
-      .sort((a, b) => b.fecha - a.fecha || b.correlativo - a.correlativo)
+    // Cobros de préstamos al personal por cruce (sin movimiento de caja): también se revierten desde esta lista
+    const cruces = await listarCobrosCruce({ empresaId, rango, texto });
+    return [...filas, ...sinCaja, ...cruces]
+      .map((fila) => ({ ...fila, claveFila: fila.claveFila || `op-${fila.empresaId}-${fila.correlativo}` }))
+      .sort((a, b) => b.fecha - a.fecha || (b.correlativo || 0) - (a.correlativo || 0))
       .slice(0, Math.min(Number(limite) || 100, 500));
   } catch (err) {
     if (err instanceof ValidationError) throw err;

@@ -29,4 +29,5 @@ export const deudasParaCruce = responder((req) => prestamoPersonalTesoreriaServi
 export const honorariosParaCruce = responder((req) => prestamoPersonalTesoreriaService.honorariosParaCruce(req.query));
 export const desembolsar = responder((req) => prestamoPersonalTesoreriaService.procesarDesembolso({ ...req.body, usuarioId: usuarioAccesoDe(req) }), 201);
 export const cobrar = responder((req) => prestamoPersonalTesoreriaService.procesarCobro({ ...req.body, usuarioId: usuarioAccesoDe(req) }), 201);
+export const planReversionCobroCruce = responder((req) => prestamoPersonalTesoreriaService.planReversionCobroCruce(Number(req.params.cobroId)));
 export const revertirCobroCruce = responder((req) => prestamoPersonalTesoreriaService.revertirCobroCruce(Number(req.params.cobroId), usuarioAccesoDe(req)));
