@@ -7,6 +7,10 @@ import {
   ESTADO_DEUDA_PERSONAL_PENDIENTE,
   MODULO_RECURSOS_HUMANOS_ID,
   MODELO_ORIGEN_PLANILLA,
+  CODIGO_AJUSTE_PAGO_DE_MAS,
+  CODIGO_AJUSTE_PAGO_DE_MENOS,
+  CODIGOS_AJUSTE_PAGO,
+  MAXIMO_AJUSTE_PAGO_PLANILLA,
 } from '../../utils/planilla.constants.js';
 import periodoContableService from '../Contabilidad/periodoContable.service.js';
 import provisionBeneficioService from './provisionBeneficio.service.js';
@@ -351,6 +355,96 @@ const corregirConcepto = async (conceptoId, data) => {
     return await obtenerOFallar(concepto.planillaTrabajador.planillaId, incluirDetalle);
   } catch (err) {
     manejarError(err, 'corregir el concepto de la boleta');
+  }
+};
+
+/**
+ * Carga de AJUSTES DE PAGO (uno o masivo desde Excel) en una planilla PENDIENTE. Cada fila: documento del trabajador e importe con signo
+ * (+ se pagó de más → concepto AJUSTE_PAGO_DE_MAS; - se pagó de menos → AJUSTE_PAGO_DE_MENOS; 0 quita el ajuste que tuviera). El importe se escribe como corrección manual del concepto
+ * (queda registrado quién, cuándo y por qué) y el concepto opuesto del mismo trabajador queda en cero. Todo o nada: si una fila falla no se guarda ninguna.
+ * Al regenerar la planilla las correcciones manuales se pierden, por eso se cargan cuando la planilla ya está definitiva.
+ *
+ * @param {number} planillaId
+ * @param {{filas: Array<{documento: string, importe: number, motivo?: string}>, motivo?: string, corregidoPor?: number}} data
+ */
+const cargarAjustes = async (planillaId, data) => {
+  try {
+    const filas = Array.isArray(data?.filas) ? data.filas : [];
+    if (filas.length === 0) throw new ValidationError('No hay ajustes para cargar: el archivo no tiene filas con importe.');
+    const planilla = await obtenerOFallar(planillaId);
+    if (Number(planilla.estadoId) !== ESTADO_PLANILLA.PENDIENTE) {
+      throw new ConflictError('Los ajustes solo se cargan en una planilla PENDIENTE. Si ya fue aprobada, ábrala de nuevo (reabrir o revertir la aprobación) y vuelva a intentar.');
+    }
+    const conceptos = await prisma.conceptoPlanilla.findMany({ where: { codigo: { in: CODIGOS_AJUSTE_PAGO }, activo: true } });
+    const faltantes = CODIGOS_AJUSTE_PAGO.filter((codigo) => !conceptos.some((c) => c.codigo === codigo));
+    if (faltantes.length > 0) {
+      throw new ValidationError(`Faltan los conceptos de ajuste de pago (${faltantes.join(', ')}) o están inactivos. Créelos y actívelos en Conceptos de Planilla y regenere la planilla para que aparezcan en las boletas.`);
+    }
+    const idMas = conceptos.find((c) => c.codigo === CODIGO_AJUSTE_PAGO_DE_MAS).id;
+    const idMenos = conceptos.find((c) => c.codigo === CODIGO_AJUSTE_PAGO_DE_MENOS).id;
+
+    const boletas = await prisma.planillaTrabajador.findMany({
+      where: { planillaId },
+      include: { personal: { select: { numeroDocumento: true, nombres: true, apellidos: true } }, conceptos: { where: { conceptoPlanillaId: { in: [idMas, idMenos] } } } },
+    });
+    const boletaPorDocumento = new Map(boletas.map((b) => [String(b.personal.numeroDocumento).trim(), b]));
+
+    const errores = [];
+    const aplicar = new Map();
+    filas.forEach((fila, i) => {
+      const numeroFila = i + 1;
+      const documento = String(fila.documento ?? '').trim();
+      const importe = redondear(Number(fila.importe));
+      if (!documento) return errores.push(`Fila ${numeroFila}: falta el documento del trabajador.`);
+      if (!Number.isFinite(importe)) return errores.push(`Fila ${numeroFila} (${documento}): el importe no es un número.`);
+      if (Math.abs(importe) > MAXIMO_AJUSTE_PAGO_PLANILLA) {
+        return errores.push(`Fila ${numeroFila} (${documento}): el ajuste de ${importe.toFixed(2)} supera el máximo permitido de ${MAXIMO_AJUSTE_PAGO_PLANILLA.toFixed(2)}.`);
+      }
+      const boleta = boletaPorDocumento.get(documento);
+      if (!boleta) return errores.push(`Fila ${numeroFila}: el documento ${documento} no tiene boleta en esta planilla.`);
+      if (aplicar.has(documento)) return errores.push(`Fila ${numeroFila}: el documento ${documento} está repetido en el archivo.`);
+      const nombre = `${boleta.personal.apellidos} ${boleta.personal.nombres}`.trim();
+      const filaMas = boleta.conceptos.find((c) => String(c.conceptoPlanillaId) === String(idMas));
+      const filaMenos = boleta.conceptos.find((c) => String(c.conceptoPlanillaId) === String(idMenos));
+      if (!filaMas || !filaMenos) {
+        return errores.push(`Fila ${numeroFila}: la boleta de ${nombre} (${documento}) no tiene los conceptos de ajuste. Regenere la planilla para que aparezcan.`);
+      }
+      aplicar.set(documento, { importe, nombre, filaMas, filaMenos, motivo: String(fila.motivo || data.motivo || '').trim() });
+    });
+    if (errores.length > 0) {
+      throw new ValidationError(`No se cargó ningún ajuste. Corrija el archivo: ${errores.slice(0, 15).join(' ')}${errores.length > 15 ? ` (y ${errores.length - 15} observaciones más)` : ''}`);
+    }
+
+    const ahora = new Date();
+    const corregidoPor = data.corregidoPor ? Number(data.corregidoPor) : null;
+    const resumen = [];
+    await prisma.$transaction(async (tx) => {
+      for (const [documento, { importe, nombre, filaMas, filaMenos, motivo }] of aplicar) {
+        // El signo decide el concepto; el opuesto queda en cero para que no queden los dos al mismo tiempo
+        const destinos = [
+          [filaMas, importe > 0 ? importe : 0],
+          [filaMenos, importe < 0 ? -importe : 0],
+        ];
+        for (const [fila, monto] of destinos) {
+          await tx.planillaTrabajadorConcepto.update({
+            where: { id: fila.id },
+            data: {
+              monto,
+              montoCalculado: fila.corregidoManual ? fila.montoCalculado : fila.monto,
+              corregidoManual: true,
+              motivoCorreccion: (motivo || 'AJUSTE DE PAGO DE PLANILLA').slice(0, 300),
+              corregidoPor,
+              corregidoEn: ahora,
+            },
+          });
+        }
+        resumen.push({ documento, trabajador: nombre, importe, concepto: importe > 0 ? CODIGO_AJUSTE_PAGO_DE_MAS : CODIGO_AJUSTE_PAGO_DE_MENOS });
+      }
+      await actualizarTotales(tx, planillaId);
+    });
+    return { cargados: resumen.length, ajustes: resumen };
+  } catch (err) {
+    manejarError(err, 'cargar los ajustes de pago de la planilla');
   }
 };
 
@@ -806,6 +900,8 @@ const obtenerDatosPlame = async (empresaIdParam, anioParam, mesParam) => {
       for (const c of t.conceptos) {
         if (c.naturaleza !== 'INGRESO' && c.naturaleza !== 'DESCUENTO') continue;
         if (Number(c.monto) === 0) continue;
+        // El ajuste de pago corrige lo pagado, no la remuneración: PLAME declara lo calculado
+        if (CODIGOS_AJUSTE_PAGO.includes(c.conceptoPlanilla.codigo)) continue;
         const codigo = String(c.conceptoPlanilla.codigoPlame || '').trim().padStart(4, '0');
         if (!c.conceptoPlanilla.codigoPlame) {
           sinCodigo.add(`${c.conceptoPlanilla.codigo} - ${c.conceptoPlanilla.descripcion}`);
@@ -980,6 +1076,6 @@ const boletaMensual = async ({ empresaId, personalId, anio, mes }) => {
 };
 
 export default {
-  boletaMensual, listar, obtenerPorId, generar, generarLiquidacion, regenerar, corregirConcepto, aprobarJefePersonal, reabrir, aprobarGerencia,
+  boletaMensual, listar, obtenerPorId, generar, generarLiquidacion, regenerar, corregirConcepto, cargarAjustes, aprobarJefePersonal, reabrir, aprobarGerencia,
   revertirAprobacionGerencia, obtenerDatosAfpnet, obtenerDatosPlame, eliminar,
 };

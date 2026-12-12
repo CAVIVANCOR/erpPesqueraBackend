@@ -13,6 +13,20 @@ export const ESTADO_PLANILLA = {
   APROBADO_GERENCIA: 149,
 };
 
+/**
+ * Conceptos de AJUSTE DE PAGO de la boleta (manuales, montos netos): corrigen la diferencia de pocos soles entre lo que la boleta calcula y lo que
+ * realmente se pagó en una planilla ya pagada. No afectan aportes (AFP/ONP, EsSalud, 5.ª) ni beneficios (CTS, gratificación, vacaciones) y no se declaran
+ * en PLAME (la remuneración declarada es la calculada, no la pagada).
+ *   PAGO DE MÁS  (ingreso):   se pagó más de lo calculado → Debe 659306 (gasto) / Haber la deuda del trabajador.
+ *   PAGO DE MENOS (descuento): se pagó menos de lo calculado → Debe la deuda del trabajador / Haber 759902 (ingreso).
+ * Las cuentas viven en ConceptoPlanillaCuenta (se configuran en Conceptos de Planilla), no en el código.
+ */
+export const CODIGO_AJUSTE_PAGO_DE_MAS = 'AJUSTE_PAGO_DE_MAS';
+export const CODIGO_AJUSTE_PAGO_DE_MENOS = 'AJUSTE_PAGO_DE_MENOS';
+export const CODIGOS_AJUSTE_PAGO = [CODIGO_AJUSTE_PAGO_DE_MAS, CODIGO_AJUSTE_PAGO_DE_MENOS];
+/** Tope por trabajador y planilla: el ajuste es una diferencia de pocos soles, no una forma de pagar remuneración sin planilla. */
+export const MAXIMO_AJUSTE_PAGO_PLANILLA = 50;
+
 /** Estado PENDIENTE de las deudas con el personal (EstadoMultiFuncion, tipo "DEUDAS CON EL PERSONAL"). */
 export const ESTADO_DEUDA_PERSONAL_PENDIENTE = 114;
 

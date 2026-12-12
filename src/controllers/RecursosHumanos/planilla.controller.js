@@ -94,6 +94,14 @@ export async function regenerar(req, res, next) {
   }
 }
 
+export async function cargarAjustes(req, res, next) {
+  try {
+    res.status(201).json(toJSONBigInt(await planillaService.cargarAjustes(Number(req.params.id), { ...req.body, corregidoPor: usuarioDe(req) })));
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function corregirConcepto(req, res, next) {
   try {
     res.json(toJSONBigInt(await planillaService.corregirConcepto(Number(req.params.conceptoId), { ...req.body, corregidoPor: usuarioDe(req) })));

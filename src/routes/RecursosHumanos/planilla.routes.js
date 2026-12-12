@@ -16,6 +16,7 @@ router.get('/:id', planillaController.obtenerPorId);
 router.post('/', planillaController.generar);
 router.post('/liquidacion', planillaController.generarLiquidacion);
 router.put('/conceptos/:conceptoId', planillaController.corregirConcepto);
+router.post('/:id/ajustes', planillaController.cargarAjustes);
 router.post('/:id/regenerar', planillaController.regenerar);
 router.post('/:id/aprobar-jefe-personal', planillaController.aprobarJefePersonal);
 router.post('/:id/aprobar-gerencia', planillaController.aprobarGerencia);
