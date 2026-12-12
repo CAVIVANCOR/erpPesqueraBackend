@@ -67,25 +67,32 @@ const manejarError = (err, contexto) => {
 const nombreMes = (mes) => String(mes).padStart(2, '0');
 
 /** Glosa del asiento de destino del mes: también es la forma de encontrarlo al revertir el cierre (el cierre no guarda su id). */
-const glosaDestino = (mes, anio) => `DESTINO DE PLANILLAS ${nombreMes(mes)}/${anio}`;
+const glosaDestino = (mes, anio, claveProvision = null) =>
+  claveProvision ? `DESTINO DE PROVISION DE ${claveProvision} ${nombreMes(mes)}/${anio}` : `DESTINO DE PLANILLAS ${nombreMes(mes)}/${anio}`;
 
 /**
- * ASIENTO DE DESTINO POR TRABAJADOR. El gasto por naturaleza del mes (cuentas de clase 6: sueldos, EsSalud, provisiones...) se traslada al centro de
- * costo de cada trabajador: Debe la cuenta contable del centro de costo (ficha de Personal) / Haber 791101 cargas imputables. Se parte del gasto NETO
- * del asiento consolidado (ya descuenta la provisión aplicada en vacaciones y liquidaciones) más las provisiones del mes; el ajuste de pago no es costo.
- * Un trabajador sin centro de costo, o con un centro sin cuenta, bloquea el cierre y se informa por su nombre. Un gasto negativo invierte sus líneas.
+ * Gasto por naturaleza (cuentas de clase 6) de cada trabajador a partir del detalle del asiento consolidado: ya descuenta la provisión aplicada en
+ * vacaciones y liquidaciones. El ajuste de pago no es costo y se excluye. Devuelve céntimos por personalId.
  */
-const armarAsientoDestino = async ({ trabajadores, origenes, filasProvision, etiquetaMes, glosa }) => {
+const gastoDelConsolidado = async (origenes) => {
   const idsCuenta = [...new Set(origenes.map((o) => Number(o.cuentaId)))];
   const plan = idsCuenta.length ? await prisma.planCuentasContable.findMany({ where: { id: { in: idsCuenta } }, select: { id: true, codigoCuenta: true } }) : [];
   const esGasto = new Map(plan.map((c) => [Number(c.id), String(c.codigoCuenta).startsWith('6')]));
-  const gastoPorTrabajador = new Map();
-  const sumar = (personalId, centimos) => gastoPorTrabajador.set(Number(personalId), (gastoPorTrabajador.get(Number(personalId)) || 0) + centimos);
+  const gasto = new Map();
   for (const o of origenes) {
     if (!esGasto.get(Number(o.cuentaId)) || CODIGOS_AJUSTE_PAGO.includes(o.conceptoCodigo)) continue;
-    sumar(o.personalId, o.centimos);
+    gasto.set(Number(o.personalId), (gasto.get(Number(o.personalId)) || 0) + o.centimos);
   }
-  for (const f of filasProvision) sumar(f.personalId, Math.round(Number(f.monto) * 100));
+  return gasto;
+};
+
+/**
+ * ASIENTOS DE DESTINO POR TRABAJADOR. Cada asiento de gasto del cierre (el consolidado y cada provisión: gratificaciones, CTS y vacaciones) tiene su propio
+ * asiento de destino independiente: el gasto por naturaleza (62/63) de cada trabajador se traslada a SU centro de costo (ficha de Personal): Debe la cuenta
+ * contable del centro de costo / Haber 791101 cargas imputables. Un trabajador sin centro de costo, o con un centro sin cuenta, bloquea el cierre y se
+ * informa por su nombre. Un gasto negativo invierte sus líneas.
+ */
+const armarAsientoDestino = async ({ trabajadores, gastoPorTrabajador, glosa, clave }) => {
   const personas = new Map(trabajadores.map((t) => [Number(t.personalId), t.personal]));
 
   const faltantes = [];
@@ -117,7 +124,7 @@ const armarAsientoDestino = async ({ trabajadores, origenes, filasProvision, eti
   if (sinCuenta.length) faltantes.push(`su centro de costo no tiene cuenta contable: ${sinCuenta.join(', ')}`);
   const totalDebe = lineas.reduce((s, l) => s + Math.round(l.debe * 100), 0) / 100;
   const totalHaber = lineas.reduce((s, l) => s + Math.round(l.haber * 100), 0) / 100;
-  return { clave: 'DESTINO', glosa, etiquetaMes, lineas, totalDebe, totalHaber, faltantes };
+  return { clave, glosa, lineas, totalDebe, totalHaber, faltantes };
 };
 
 /** Rango UTC del mes: [primer día, primer día del mes siguiente). Las fechas de planilla se guardan a medianoche UTC. */
@@ -284,10 +291,20 @@ const cargarMes = async ({ empresaId, anio, mes }) => {
   }
   const armado = await armarAsientosDeProvision(prisma, filasProvision, `${nombreMes(mes)}/${anio}`, lineasExtra);
   const provisiones = { filas: filasProvision, asientos: armado.asientos, faltantes: [...armado.faltantes, ...faltantesVacaciones] };
-  const destino = aprobadas.length
-    ? await armarAsientoDestino({ trabajadores, origenes: acumulado.origenes, filasProvision, etiquetaMes: `${nombreMes(mes)}/${anio}`, glosa: glosaDestino(mes, anio) })
-    : null;
-  return { destino, planillas, aprobadas, trabajadores, provisiones, aplicacionesLiquidacion, aplicacionesVacaciones, planillasConAsientoPropio: new Set(conAsientoPropio.map((a) => Number(a.procesoOrigenId))), ...acumulado };
+  // Un asiento de destino por cada asiento de gasto: el consolidado y cada provisión (agrupada como su asiento: gratificaciones con su bonificación, CTS, vacaciones)
+  const destinos = [];
+  if (aprobadas.length) {
+    destinos.push(await armarAsientoDestino({ trabajadores, gastoPorTrabajador: await gastoDelConsolidado(acumulado.origenes), glosa: glosaDestino(mes, anio), clave: 'PLANILLAS' }));
+    for (const grupo of provisiones.asientos) {
+      const gasto = new Map();
+      for (const f of filasProvision) {
+        if (ASIENTO_DE_BENEFICIO[f.tipoBeneficio] !== grupo.clave) continue;
+        gasto.set(Number(f.personalId), (gasto.get(Number(f.personalId)) || 0) + Math.round(Number(f.monto) * 100));
+      }
+      destinos.push(await armarAsientoDestino({ trabajadores, gastoPorTrabajador: gasto, glosa: glosaDestino(mes, anio, grupo.clave), clave: grupo.clave }));
+    }
+  }
+  return { destinos, planillas, aprobadas, trabajadores, provisiones, aplicacionesLiquidacion, aplicacionesVacaciones, planillasConAsientoPropio: new Set(conAsientoPropio.map((a) => Number(a.procesoOrigenId))), ...acumulado };
 };
 
 /** Tipos de deuda tributaria activos por cuenta contable que acreditan (un tipo por cuenta). */
@@ -306,8 +323,9 @@ const armarResumen = async (datos, { anio, mes, empresa }) => {
   if (provisiones?.faltantes?.length) {
     bloqueos.push(`Faltan las cuentas contables de las provisiones de: ${provisiones.faltantes.join(', ')}. Configúrelas en Conceptos de Planilla (GRATIFICACION, BONIFICACION_EXTRAORDINARIA, CTS_CANCELATORIA y VACACIONES).`);
   }
-  if (datos.destino?.faltantes?.length) {
-    bloqueos.push(`Falta el destino por centro de costo (asiento ${datos.destino.glosa}): ${datos.destino.faltantes.join('; ')}. Corríjalo en la ficha de Personal (centro de costo) o en el centro de costo (cuenta contable).`);
+  const faltantesDestino = [...new Set((datos.destinos || []).flatMap((d) => d.faltantes))];
+  if (faltantesDestino.length) {
+    bloqueos.push(`Falta el destino por centro de costo: ${faltantesDestino.join('; ')}. Corríjalo en la ficha de Personal (centro de costo) o en el centro de costo (cuenta contable).`);
   }
   const conAsientoPropio = planillas.filter((p) => planillasConAsientoPropio?.has(Number(p.id)));
   if (conAsientoPropio.length > 0) {
@@ -401,8 +419,8 @@ const armarResumen = async (datos, { anio, mes, empresa }) => {
     })(),
     // Asientos independientes de provisión (gratificaciones, CTS y vacaciones) con su detalle por trabajador
     provisiones: { asientos: provisiones?.asientos || [], detalle: provisiones?.filas || [] },
-    // Asiento independiente de destino por trabajador (Debe cuenta del centro de costo / Haber 791101); null si no hay planillas aprobadas
-    destino: datos.destino ? { glosa: datos.destino.glosa, lineas: datos.destino.lineas, totalDebe: datos.destino.totalDebe, totalHaber: datos.destino.totalHaber } : null,
+    // Asientos independientes de destino por trabajador (Debe cuenta del centro de costo / Haber 791101): el del consolidado y uno por cada provisión
+    destinos: (datos.destinos || []).map((d) => ({ clave: d.clave, glosa: d.glosa, lineas: d.lineas, totalDebe: d.totalDebe, totalHaber: d.totalHaber })),
     aplicacionesLiquidacion: datos.aplicacionesLiquidacion || [],
     aplicacionesVacaciones: datos.aplicacionesVacaciones || [],
     bloqueos, puedeContabilizar: bloqueos.length === 0,
@@ -559,8 +577,9 @@ const contabilizar = async ({ empresaId, anio, mes }, usuarioId) => {
           asientoDeProvision.set(grupo.clave, creado.id);
         }
         // Destino por trabajador: asiento independiente (Debe cuenta del centro de costo / Haber 791101), ubicable por su glosa al revertir
-        if (resumen.destino && resumen.destino.lineas.length > 0) {
-          await crearAsientoDePlanillas(tx, { empresaId, periodo, fechaContable, glosa: resumen.destino.glosa, asiento: resumen.destino, moneda, submodulo, estadoAsiento, usuarioId });
+        for (const destino of resumen.destinos) {
+          if (destino.lineas.length === 0) continue;
+          await crearAsientoDePlanillas(tx, { empresaId, periodo, fechaContable, glosa: destino.glosa, asiento: destino, moneda, submodulo, estadoAsiento, usuarioId });
         }
         for (const f of resumen.provisiones.detalle) {
           const datos = {
@@ -656,7 +675,7 @@ const revertir = async (id, usuarioId = null) => {
     const submoduloPlanilla = await prisma.submoduloSistema.findFirst({ where: { nombreModeloOrigen: MODELO_ORIGEN_PLANILLA, activo: true }, select: { id: true } });
     const asientosDestino = submoduloPlanilla
       ? await prisma.asientoContable.findMany({
-          where: { empresaId: cierre.empresaId, periodoContableId: cierre.periodoContableId, submoduloOrigenId: submoduloPlanilla.id, glosa: glosaDestino(cierre.mes, cierre.anio) },
+          where: { empresaId: cierre.empresaId, periodoContableId: cierre.periodoContableId, submoduloOrigenId: submoduloPlanilla.id, AND: [{ glosa: { startsWith: 'DESTINO DE ' } }, { glosa: { endsWith: ` ${nombreMes(cierre.mes)}/${cierre.anio}` } }] },
           select: { id: true, numeroAsiento: true, estadoId: true },
         })
       : [];
