@@ -35,6 +35,12 @@ import { entidadDeBanco } from "../../utils/entidadBanco.js";
  *   - ITF y comisión:   la cuenta bancaria va en cuentaCorrienteOrigenId.
  *   - No se bloquea por saldo insuficiente (el formulario solo advierte).
  *
+ * AJUSTE POR REDONDEO: pagar las remuneraciones rara vez es exacto (diferencias de céntimos). El usuario indica la diferencia en
+ * `ajusteRedondeo` (con signo) y las deudas se cancelan por su monto completo:
+ *   > 0  el pago es MAYOR que las deudas: DEBE 659306 (gasto) por la diferencia; el banco sale por deudas + diferencia.
+ *   < 0  el pago es MENOR que las deudas: HABER 759902 (ingreso) por la diferencia; el banco sale por deudas - diferencia.
+ * El movimiento de caja es por lo que realmente sale del banco; el ajuste va en el mismo asiento del egreso.
+ *
  * Asiento (referencia: asientos-contables-referencia.json, "PLANILLA - *"):
  *   DEBE  = TipoDeudaPersonal.cuentaContableId (una línea por cuenta distinta;
  *           p. ej. 411101 sueldos, 411401 gratificaciones, 417103 AFP Integra…).
@@ -64,6 +70,11 @@ const CODIGOS_CUENTAS_CONTABLES = {
   ITF: "641201",
   COMISIONES_BANCARIAS: "679401",
 };
+
+// Ajuste por redondeo: cuentas del plan contable y tope (diferencias de céntimos, no un descuento encubierto)
+const CUENTA_AJUSTE_REDONDEO_GASTO = "659306"; // DEBE: el pago es mayor que la deuda
+const CUENTA_AJUSTE_REDONDEO_INGRESO = "759902"; // HABER: el pago es menor que la deuda
+const MAXIMO_AJUSTE_REDONDEO = 1; // en la moneda de las deudas
 
 const MESES = [
   "ENERO", "FEBRERO", "MARZO", "ABRIL", "MAYO", "JUNIO",
@@ -176,6 +187,17 @@ const obtenerCuentaGasto = async (tx, codigoCuenta) => {
   return cuenta;
 };
 
+/** Cuenta de ingreso (clase 7) del ajuste por redondeo: debe existir y estar activa; el centro de costo es opcional. */
+const obtenerCuentaIngresoAjuste = async (tx, codigoCuenta) => {
+  const cuenta = await tx.planCuentasContable.findFirst({ where: { codigoCuenta, activo: true } });
+  if (!cuenta) {
+    throw new ValidationError(
+      `La cuenta contable ${codigoCuenta} (ingreso por ajuste de redondeo) no existe o está inactiva en el plan de cuentas. Créela o actívela en Contabilidad > Plan de Cuentas y vuelva a intentar.`,
+    );
+  }
+  return cuenta;
+};
+
 // ════════════════════════════════════════════════════════════
 // HELPER: ASIENTO CONTABLE (N líneas al DEBE, 1 línea al HABER)
 // ════════════════════════════════════════════════════════════
@@ -193,6 +215,7 @@ const crearAsiento = async ({
   submodulo,
   estadoPendiente,
   lineasDebe,
+  lineasHaberExtra = [],
   cuentaHaberId,
   glosa,
   numeroDocumentoOrigen = null,
@@ -206,13 +229,22 @@ const crearAsiento = async ({
   const aSoles = (monto) =>
     esMonedaNacional ? redondear2(monto) : redondear2(monto * tipoCambio);
   const haberSoles = aSoles(montoOriginal);
+  // Líneas extra al HABER (ajuste por redondeo cuando el pago es menor que la deuda): el banco no las incluye
+  const habersExtraSoles = lineasHaberExtra.map((l) => aSoles(l.monto));
+  const totalHaberSoles = redondear2(haberSoles + habersExtraSoles.reduce((a, b) => a + b, 0));
+  const totalOriginal = redondear2(montoOriginal + lineasHaberExtra.reduce((a, l) => a + Number(l.monto), 0));
 
-  // Convertir cada línea a soles y absorber la diferencia de redondeo en la última
+  // Convertir cada línea a soles y absorber la diferencia de conversión en la última línea de DEUDA (nunca en el ajuste)
   const debesSoles = lineasDebe.map((l) => aSoles(l.monto));
-  const diferencia = redondear2(haberSoles - debesSoles.reduce((a, b) => a + b, 0));
-  debesSoles[debesSoles.length - 1] = redondear2(
-    debesSoles[debesSoles.length - 1] + diferencia,
-  );
+  const diferencia = redondear2(totalHaberSoles - debesSoles.reduce((a, b) => a + b, 0));
+  let indiceAbsorbe = lineasDebe.length - 1;
+  for (let i = lineasDebe.length - 1; i >= 0; i -= 1) {
+    if (!lineasDebe[i].esAjuste) {
+      indiceAbsorbe = i;
+      break;
+    }
+  }
+  debesSoles[indiceAbsorbe] = redondear2(debesSoles[indiceAbsorbe] + diferencia);
 
   const ultimoAsiento = await tx.asientoContable.findFirst({
     where: { empresaId, periodoContableId: Number(periodoContable.id) },
@@ -262,8 +294,8 @@ const crearAsiento = async ({
       submoduloOrigenId: submodulo.id,
       procesoOrigenId: movimiento.id,
       estadoId: estadoPendiente.id,
-      totalDebe: montoOriginal,
-      totalHaber: montoOriginal,
+      totalDebe: totalOriginal,
+      totalHaber: totalOriginal,
       diferencia: 0,
       estaCuadrado: true,
       monedaId: movimiento.monedaId,
@@ -282,6 +314,16 @@ const crearAsiento = async ({
             haberMonedaExtranjera: esMonedaNacional ? null : montoOriginal,
             centroCostoId: null,
           },
+          ...lineasHaberExtra.map((linea, i) => ({
+            ...lineaBase,
+            numeroLinea: detallesDebe.length + 2 + i,
+            planCuentaId: linea.cuentaId,
+            debe: 0,
+            haber: habersExtraSoles[i],
+            debeMonedaExtranjera: null,
+            haberMonedaExtranjera: esMonedaNacional ? null : redondear2(linea.monto),
+            centroCostoId: linea.centroCostoId ?? null,
+          })),
         ],
       },
     },
@@ -355,6 +397,16 @@ const procesarPagoMultiple = async (datos) => {
     if (!Number.isFinite(montoPago) || montoPago <= 0) {
       throw new ValidationError("El monto del pago debe ser mayor a cero");
     }
+    // Ajuste por redondeo (con signo): + el pago es mayor que las deudas, - el pago es menor
+    const ajusteRedondeo = redondear2(Number(datos.ajusteRedondeo || 0));
+    if (!Number.isFinite(ajusteRedondeo) || Math.abs(ajusteRedondeo) > MAXIMO_AJUSTE_REDONDEO) {
+      throw new ValidationError(
+        `El ajuste por redondeo debe ser una diferencia de céntimos: máximo ${MAXIMO_AJUSTE_REDONDEO.toFixed(2)} en más o en menos. Si la diferencia es mayor, pague el monto exacto de las deudas.`,
+      );
+    }
+    // Lo que realmente sale del banco: las deudas que se cancelan, más (o menos) el ajuste
+    const montoEgreso = redondear2(montoPago + ajusteRedondeo);
+    if (!(montoEgreso > 0)) throw new ValidationError("El monto que sale del banco (pago más ajuste por redondeo) debe ser mayor a cero.");
     const itf = Number(datos.itf || 0);
     const comision = Number(datos.comision || 0);
     if (itf < 0) throw new ValidationError("El ITF no puede ser negativo.");
@@ -518,6 +570,10 @@ const procesarPagoMultiple = async (datos) => {
         throw new ValidationError("No se encontró el estado PENDIENTE para asientos contables");
       }
 
+      // Cuenta del ajuste por redondeo: gasto (DEBE) si el pago es mayor, ingreso (HABER) si es menor
+      const cuentaAjusteGasto = ajusteRedondeo > 0 ? await obtenerCuentaGasto(tx, CUENTA_AJUSTE_REDONDEO_GASTO) : null;
+      const cuentaAjusteIngreso = ajusteRedondeo < 0 ? await obtenerCuentaIngresoAjuste(tx, CUENTA_AJUSTE_REDONDEO_INGRESO) : null;
+
       // Las cuentas de gasto solo se exigen si hay ITF / comisión
       const cuentaGastoITF =
         itf > 0 ? await obtenerCuentaGasto(tx, CODIGOS_CUENTAS_CONTABLES.ITF) : null;
@@ -570,7 +626,7 @@ const procesarPagoMultiple = async (datos) => {
           ...baseMovimiento,
           tipoMovimientoId: tipoMovimiento.id,
           entidadComercialId: entidad.id,
-          monto: montoPago,
+          monto: montoEgreso,
           cuentaCorrienteDestinoId: cuenta.id,
           descripcion: descripcionMovimiento,
           numeroOperacionPagoBanco: numeroOperacion || null,
@@ -705,10 +761,20 @@ const procesarPagoMultiple = async (datos) => {
         await crearAsiento({
           ...paramsAsiento,
           movimiento: egreso.movimiento,
-          lineasDebe: [...montoPorCuentaDebe.entries()].map(([cuentaId, monto]) => ({
-            cuentaId: BigInt(cuentaId),
-            monto,
-          })),
+          lineasDebe: [
+            ...[...montoPorCuentaDebe.entries()].map(([cuentaId, monto]) => ({
+              cuentaId: BigInt(cuentaId),
+              monto,
+            })),
+            // Pago mayor que la deuda: la diferencia es gasto (659306) al DEBE
+            ...(cuentaAjusteGasto
+              ? [{ cuentaId: cuentaAjusteGasto.id, monto: ajusteRedondeo, centroCostoId: cuentaAjusteGasto.centroCostoId, esAjuste: true }]
+              : []),
+          ],
+          // Pago menor que la deuda: la diferencia es ingreso (759902) al HABER; las deudas se cancelan completas
+          lineasHaberExtra: cuentaAjusteIngreso
+            ? [{ cuentaId: cuentaAjusteIngreso.id, monto: Math.abs(ajusteRedondeo), centroCostoId: cuentaAjusteIngreso.centroCostoId ?? null }]
+            : [],
           glosa: descripcionMovimiento,
           numeroDocumentoOrigen: numeroOperacion || null,
         }),
@@ -818,9 +884,11 @@ const procesarPagoMultiple = async (datos) => {
         resumen: {
           deudasPagadas: distribucion.length,
           montoPagado: montoPago,
+          ajusteRedondeo,
+          montoEgreso,
           itf,
           comision,
-          totalDescontado: redondear2(montoPago + itf + comision),
+          totalDescontado: redondear2(montoEgreso + itf + comision),
           saldoFinalCuenta,
           movimientosCreados: 1 + (itfRegistro ? 1 : 0) + (comisionRegistro ? 1 : 0),
         },
