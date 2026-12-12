@@ -14,6 +14,16 @@ import { ValidationError, DatabaseError, NotFoundError } from "../../utils/error
 import { ESTADO_CUENTA_POR_COBRAR, ESTADO_CUENTA_POR_PAGAR, ESTADO_CUOTA_PRESTAMO } from "../../utils/estados.constants.js";
 
 const num = (v) => Number(v || 0);
+// Factoring de ventas: el banco solo financia lo que el cliente le paga a él. La detracción (la deposita el cliente en la cuenta del
+// Banco de la Nación) y la retención (la descuenta el cliente al pagar) no las paga el banco: siguen pendientes en la factura.
+const montoNoFinanciable = (cuentaPorCobrar) =>
+  num(cuentaPorCobrar.preFactura?.detraccion?.saldoPendiente) + num(cuentaPorCobrar.preFactura?.retencion?.saldoPendiente);
+const SELECT_PREFACTURA_VENTAS = {
+  numeroDocumento: true,
+  numeroDocumentoFinal: true,
+  detraccion: { select: { saldoPendiente: true } },
+  retencion: { select: { saldoPendiente: true } },
+};
 const r2 = (v) => Math.round((num(v) + Number.EPSILON) * 100) / 100;
 
 export const TIPO_FACTORING = { VENTAS: "VENTAS", COMPRAS: "COMPRAS" };
@@ -46,7 +56,7 @@ export async function listarFacturasDisponibles({ tipo, empresaId, monedaId, pre
         include: {
           cliente: { select: { id: true, razonSocial: true } },
           moneda: { select: { simbolo: true } },
-          preFactura: { select: { numeroDocumento: true, numeroDocumentoFinal: true } },
+          preFactura: { select: SELECT_PREFACTURA_VENTAS },
         },
         orderBy: [{ fechaVencimiento: "asc" }, { id: "asc" }],
       });
@@ -59,6 +69,10 @@ export async function listarFacturasDisponibles({ tipo, empresaId, monedaId, pre
         fechaVencimiento: c.fechaVencimiento,
         simbolo: c.moneda?.simbolo || "",
         saldoPendiente: num(c.saldoPendiente),
+        detraccionPendiente: num(c.preFactura?.detraccion?.saldoPendiente),
+        retencionPendiente: num(c.preFactura?.retencion?.saldoPendiente),
+        // Capital que propone el sistema: lo que el banco paga (el saldo menos la detracción y la retención pendientes)
+        capitalSugerido: r2(Math.max(0, num(c.saldoPendiente) - montoNoFinanciable(c))),
       }));
     }
 
@@ -87,6 +101,9 @@ export async function listarFacturasDisponibles({ tipo, empresaId, monedaId, pre
       fechaVencimiento: c.fechaVencimiento,
       simbolo: c.moneda?.simbolo || "",
       saldoPendiente: num(c.saldoPendiente),
+      detraccionPendiente: 0,
+      retencionPendiente: 0,
+      capitalSugerido: num(c.saldoPendiente),
     }));
   } catch (err) {
     if (err instanceof ValidationError) throw err;
@@ -99,7 +116,7 @@ export async function listarFacturasDisponibles({ tipo, empresaId, monedaId, pre
  * Arma y valida las cuotas de un factoring a partir de sus facturas. Una cuota por factura, ordenadas por vencimiento.
  * @param db cliente Prisma o transacción
  * @param prestamo datos del préstamo (empresaId, monedaId, interesDescontado)
- * @param items [{ facturaId, fechaVencimiento, montoInteres? }]
+ * @param items [{ facturaId, fechaVencimiento, montoInteres?, montoCapital? }] (montoCapital solo en ventas: lo que el banco financia de la factura)
  * @param tipo VENTAS | COMPRAS
  * @param prestamoIdActual préstamo que se está editando (sus propias cuotas no cuentan como "ya usadas")
  */
@@ -117,7 +134,7 @@ export async function construirCuotasDeFacturas(db, { prestamo, items, tipo, pre
   const facturas = esVentas
     ? await db.cuentaPorCobrar.findMany({
         where: { id: { in: ids } },
-        include: { cliente: { select: { razonSocial: true } }, preFactura: { select: { numeroDocumento: true, numeroDocumentoFinal: true } } },
+        include: { cliente: { select: { razonSocial: true } }, preFactura: { select: SELECT_PREFACTURA_VENTAS } },
       })
     : await db.cuentaPorPagar.findMany({
         where: { id: { in: ids } },
@@ -163,7 +180,21 @@ export async function construirCuotasDeFacturas(db, { prestamo, items, tipo, pre
     // compras la cuota es solo capital (en compras el interés llega en una factura del proveedor).
     const interes = esVentas && !prestamo.interesDescontado ? r2(item.montoInteres) : 0;
     if (interes < 0) throw new ValidationError(`El interés de la cuota de la factura ${etiqueta} no puede ser negativo.`);
-    return { factura, item, interes, capital: r2(factura.saldoPendiente) };
+    // Ventas: el capital es lo que financia el banco (editable); por defecto el saldo menos la detracción y la retención pendientes.
+    // Compras: la cuota es siempre el saldo completo de la factura.
+    const saldoFactura = r2(factura.saldoPendiente);
+    let capital = saldoFactura;
+    if (esVentas) {
+      const hayCapital = item.montoCapital !== undefined && item.montoCapital !== null && item.montoCapital !== "";
+      capital = hayCapital ? r2(item.montoCapital) : r2(Math.max(0, saldoFactura - montoNoFinanciable(factura)));
+      if (!(capital > 0)) {
+        throw new ValidationError(`El capital financiado de la factura ${etiqueta} debe ser mayor a cero: indique el importe que paga el banco.`);
+      }
+      if (capital > saldoFactura + 0.001) {
+        throw new ValidationError(`El capital financiado de la factura ${etiqueta} (${capital.toFixed(2)}) no puede superar su saldo (${saldoFactura.toFixed(2)}).`);
+      }
+    }
+    return { factura, item, interes, capital };
   });
 
   lineas.sort((a, b) => new Date(a.item.fechaVencimiento) - new Date(b.item.fechaVencimiento) || Number(a.factura.id) - Number(b.factura.id));

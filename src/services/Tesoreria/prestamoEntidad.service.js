@@ -104,6 +104,7 @@ const listarVigentes = async ({ empresaId, sentido, entidadComercialId }) => {
     sentido: p.sentido,
     esAccionista: p.esAccionista,
     entidadComercialId: p.entidadComercialId,
+    esGerencial: p.esGerencial,
     empresa: p.empresa?.razonSocial || "",
     entidad: p.entidadComercial?.razonSocial || "",
     fechaDesembolso: p.fechaDesembolso,

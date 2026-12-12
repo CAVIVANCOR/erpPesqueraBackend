@@ -75,7 +75,7 @@ export async function prepararDesembolsoFactoring(tx, { prestamo, ctx, datos }) 
   // (registrado antes de este esquema) conserva la selección manual enviada en el desembolso.
   const cuotasConFactura = await tx.cuotaPrestamo.findMany({
     where: { prestamoBancarioId: prestamo.id, cuentaPorCobrarId: { not: null } },
-    select: { cuentaPorCobrarId: true },
+    select: { cuentaPorCobrarId: true, montoCapital: true },
   });
   const idsOrigen = cuotasConFactura.length > 0 ? cuotasConFactura.map((c) => c.cuentaPorCobrarId) : datos.facturasFactoringIds || [];
   const ids = [...new Set(idsOrigen.map((id) => BigInt(id)))];
@@ -105,8 +105,20 @@ export async function prepararDesembolsoFactoring(tx, { prestamo, ctx, datos }) 
     }
   }
 
-  const bruto = r2(facturas.reduce((a, f) => a + num(f.saldoPendiente), 0));
-  // El banco financia el total de cada factura: se cancelan todas por su saldo aunque el monto del préstamo no las cubra.
+  // Capital que financia el banco de cada factura: el de su cuota (editable; por defecto el saldo menos la detracción/retención).
+  // Un préstamo sin cuotas amarradas conserva el reparto anterior: el saldo completo.
+  const capitalDeCuota = new Map(cuotasConFactura.map((c) => [String(c.cuentaPorCobrarId), r2(c.montoCapital)]));
+  for (const f of facturas) {
+    const capital = capitalDeCuota.has(String(f.id)) ? capitalDeCuota.get(String(f.id)) : r2(f.saldoPendiente);
+    if (!(capital > 0) || capital > r2(f.saldoPendiente) + 0.001) {
+      throw new ValidationError(
+        `El capital financiado de la factura ${nombreFactura(f)} (${capital.toFixed(2)}) debe ser mayor a cero y no puede superar su saldo (${r2(f.saldoPendiente).toFixed(2)}). Corríjalo en la pestaña Cuotas del préstamo.`,
+      );
+    }
+    f.capitalFinanciado = capital;
+  }
+  const bruto = r2(facturas.reduce((a, f) => a + f.capitalFinanciado, 0));
+  // El banco financia el capital de cada cuota (el total de la factura, o menos si tiene detracción/retención): se canjea ese capital aunque el monto del préstamo no lo cubra.
   // La diferencia con el préstamo no bloquea: se informa en la respuesta para que se revise el capital del préstamo.
   const montoPrestamo = r2(num(prestamo.montoDesembolsado));
   const diferenciaPrestamo = r2(bruto - montoPrestamo);
@@ -170,6 +182,9 @@ export async function registrarDesembolsoFactoring(tx, { prestamo, ctx, factorin
   // a) Canje de cada factura (sin caja) y baja de su cuenta por cobrar
   for (const f of factoring.facturas) {
     const saldo = num(f.saldoPendiente);
+    // Se canjea solo lo que financia el banco: lo demás (p. ej. la detracción) sigue pendiente en la factura
+    const capital = num(f.capitalFinanciado ?? f.saldoPendiente);
+    const saldoRestante = r2(saldo - capital);
     await tx.pagoCuentaPorCobrar.create({
       data: {
         cuentaPorCobrarId: f.id,
@@ -178,7 +193,7 @@ export async function registrarDesembolsoFactoring(tx, { prestamo, ctx, factorin
         montoPagado: 0,
         monedaPagoId: f.monedaId,
         tipoCambio: ctx.tc,
-        montoAplicadoDeuda: saldo,
+        montoAplicadoDeuda: capital,
         monedaDeudaId: f.monedaId,
         tieneRetencion: false,
         montoRetencion: 0,
@@ -197,7 +212,11 @@ export async function registrarDesembolsoFactoring(tx, { prestamo, ctx, factorin
     });
     const reclamo = await tx.cuentaPorCobrar.updateMany({
       where: { id: f.id, saldoPendiente: f.saldoPendiente },
-      data: { montoPagado: saldo, saldoPendiente: 0, estadoId: ESTADO_CUENTA_POR_COBRAR.CANJEADO },
+      data: {
+        montoPagado: r2(num(f.montoPagado) + capital),
+        saldoPendiente: saldoRestante,
+        estadoId: saldoRestante > 0.001 ? ESTADO_CUENTA_POR_COBRAR.PAGO_PARCIAL : ESTADO_CUENTA_POR_COBRAR.CANJEADO,
+      },
     });
     if (reclamo.count !== 1) {
       throw new ValidationError(`La factura ${nombreFactura(f)} fue modificada por otro usuario. Recargue e intente nuevamente.`);
@@ -206,7 +225,7 @@ export async function registrarDesembolsoFactoring(tx, { prestamo, ctx, factorin
 
   // Asiento del canje: DEBE facturas en descuento · HABER facturas en cartera (una línea por factura y lado)
   const lineasCanje = factoring.facturas.flatMap((f) => {
-    const monto = num(f.saldoPendiente);
+    const monto = num(f.capitalFinanciado ?? f.saldoPendiente);
     const comun = {
       entidadComercialId: f.clienteId,
       numeroDocumentoOrigen: nombreFactura(f),
@@ -367,12 +386,20 @@ export async function recomprarFacturasPorPagoCuota(tx, { prestamo, ctx, egreso,
     const etiqueta = nombreFactura(factura);
 
     // Se reabre la cuenta por cobrar de la factura
+    // La factura pudo conservar un saldo (detracción pendiente): se le suma el capital recomprado y, si ya tiene cobros
+    // (p. ej. la detracción depositada), queda en pago parcial
+    const pagadoDespues = r2(Math.max(0, num(factura.montoPagado) - importe));
     const reabierta = await tx.cuentaPorCobrar.updateMany({
-      where: { id: factura.id, saldoPendiente: 0 },
+      where: { id: factura.id, saldoPendiente: factura.saldoPendiente },
       data: {
-        montoPagado: r2(num(factura.montoPagado) - importe),
-        saldoPendiente: importe,
-        estadoId: new Date(factura.fechaVencimiento) < hoy ? ESTADO_CUENTA_POR_COBRAR.VENCIDO : ESTADO_CUENTA_POR_COBRAR.PENDIENTE,
+        montoPagado: pagadoDespues,
+        saldoPendiente: r2(num(factura.saldoPendiente) + importe),
+        estadoId:
+          pagadoDespues > 0
+            ? ESTADO_CUENTA_POR_COBRAR.PAGO_PARCIAL
+            : new Date(factura.fechaVencimiento) < hoy
+              ? ESTADO_CUENTA_POR_COBRAR.VENCIDO
+              : ESTADO_CUENTA_POR_COBRAR.PENDIENTE,
       },
     });
     if (reabierta.count !== 1) {

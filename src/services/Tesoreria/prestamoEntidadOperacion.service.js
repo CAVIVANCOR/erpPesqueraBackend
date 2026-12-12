@@ -25,6 +25,9 @@ import prestamoEntidadService, { crearConNumero, num, r2 } from "./prestamoEntid
  *
  * Una sola cuenta bancaria por operación (la cuenta contable del banco es la de la cuenta corriente elegida).
  * Solo capital: sin intereses, mora ni retención.
+ * PAGO MÚLTIPLE: con `prestamos: [{ prestamoEntidadId, monto }]` un solo pago cancela (total o parcialmente) varios préstamos del MISMO
+ * prestamista (misma empresa, moneda, sentido, tipo de contraparte y libro): un movimiento de caja por el total, un PagoPrestamoEntidad por
+ * préstamo (todos ligados a ese movimiento, que es lo que la reversión por operación ya espera) y un solo asiento con una línea por préstamo.
  *
  *   RECIBIDO (la empresa es deudora)
  *     DESEMBOLSO = INGRESO  DEBE banco / HABER 441111-2 (accionista) o 461101-2 (tercero)
@@ -49,7 +52,19 @@ async function procesar(datos, operacion) {
     if (!fecha || !cuentaCorrienteId || !medioPagoId || !tipoMovimientoId) {
       throw new ValidationError("La fecha, la cuenta corriente, el medio de pago y el tipo de movimiento son obligatorios.");
     }
-    const monto = r2(datos.monto);
+    // Pago múltiple: el monto de la operación es la suma de lo aplicado a cada préstamo
+    const itemsPago =
+      operacion === TIPOS_OPERACION.PAGO && Array.isArray(datos.prestamos) && datos.prestamos.length > 0
+        ? datos.prestamos.map((p) => ({ prestamoEntidadId: p.prestamoEntidadId, monto: r2(p.monto) }))
+        : null;
+    if (itemsPago) {
+      if (itemsPago.some((p) => !p.prestamoEntidadId)) throw new ValidationError("Cada renglón del pago debe indicar su préstamo.");
+      if (new Set(itemsPago.map((p) => String(p.prestamoEntidadId))).size !== itemsPago.length) {
+        throw new ValidationError("Un mismo préstamo aparece más de una vez en el pago: deje un solo renglón por préstamo.");
+      }
+      if (itemsPago.some((p) => !(p.monto > 0))) throw new ValidationError("Cada préstamo seleccionado debe tener un monto mayor a cero.");
+    }
+    const monto = itemsPago ? r2(itemsPago.reduce((suma, p) => suma + p.monto, 0)) : r2(datos.monto);
     if (!(monto > 0)) throw new ValidationError("El monto debe ser mayor a cero.");
     const itf = r2(datos.itf);
     const comision = r2(datos.comision);
@@ -62,26 +77,51 @@ async function procesar(datos, operacion) {
 
       // ── 1. Préstamo (pago/cobro) o datos del préstamo nuevo (desembolso) ──
       let prestamo = null;
+      // Préstamos que cancela el pago (uno en el pago simple; varios del mismo prestamista en el pago múltiple)
+      let prestamosPago = [];
       let empresaId;
       let entidadId;
       let sentido;
       let esAccionista;
       if (operacion === TIPOS_OPERACION.PAGO) {
-        if (!datos.prestamoEntidadId) throw new ValidationError("Seleccione el préstamo al que se aplica la devolución.");
-        await tx.$queryRaw`SELECT id FROM "PrestamoEntidad" WHERE id = ${BigInt(datos.prestamoEntidadId)} FOR UPDATE`;
-        prestamo = await tx.prestamoEntidad.findUnique({
-          where: { id: BigInt(datos.prestamoEntidadId) },
-          include: { moneda: { select: { simbolo: true } }, empresa: { select: { razonSocial: true } } },
-        });
-        if (!prestamo) throw new NotFoundError("El préstamo seleccionado no existe.");
-        if (Number(prestamo.estadoId) !== ESTADO.VIGENTE) {
-          throw new ValidationError(`El préstamo N° ${prestamo.numeroPrestamo} no admite devoluciones porque no está vigente (ya fue pagado o anulado).`);
+        const items = itemsPago || [{ prestamoEntidadId: datos.prestamoEntidadId, monto }];
+        if (!items[0].prestamoEntidadId) throw new ValidationError("Seleccione el préstamo al que se aplica la devolución.");
+        // Se bloquean en orden de id: dos pagos simultáneos sobre los mismos préstamos no se cruzan ni se bloquean entre sí
+        for (const item of [...items].sort((a, b) => Number(a.prestamoEntidadId) - Number(b.prestamoEntidadId))) {
+          await tx.$queryRaw`SELECT id FROM "PrestamoEntidad" WHERE id = ${BigInt(item.prestamoEntidadId)} FOR UPDATE`;
         }
-        const saldo = r2(num(prestamo.saldoCapital));
-        if (monto > saldo + TOLERANCIA) {
-          throw new ValidationError(
-            `El monto (${prestamo.moneda.simbolo} ${monto.toFixed(2)}) excede el saldo pendiente del préstamo N° ${prestamo.numeroPrestamo} (${prestamo.moneda.simbolo} ${saldo.toFixed(2)}).`,
-          );
+        for (const item of items) {
+          const encontrado = await tx.prestamoEntidad.findUnique({
+            where: { id: BigInt(item.prestamoEntidadId) },
+            include: { moneda: { select: { simbolo: true } }, empresa: { select: { razonSocial: true } } },
+          });
+          if (!encontrado) throw new NotFoundError("El préstamo seleccionado no existe.");
+          if (Number(encontrado.estadoId) !== ESTADO.VIGENTE) {
+            throw new ValidationError(`El préstamo N° ${encontrado.numeroPrestamo} no admite devoluciones porque no está vigente (ya fue pagado o anulado).`);
+          }
+          const saldo = r2(num(encontrado.saldoCapital));
+          if (item.monto > saldo + TOLERANCIA) {
+            throw new ValidationError(
+              `El monto (${encontrado.moneda.simbolo} ${item.monto.toFixed(2)}) excede el saldo pendiente del préstamo N° ${encontrado.numeroPrestamo} (${encontrado.moneda.simbolo} ${saldo.toFixed(2)}).`,
+            );
+          }
+          prestamosPago.push({ prestamo: encontrado, monto: item.monto });
+        }
+        prestamo = prestamosPago[0].prestamo;
+        // Un solo movimiento de caja y un solo asiento: todos los préstamos deben ser del mismo prestamista, empresa, moneda y libro
+        for (const { prestamo: otro } of prestamosPago.slice(1)) {
+          const mismo =
+            String(otro.entidadComercialId) === String(prestamo.entidadComercialId) &&
+            Number(otro.empresaId) === Number(prestamo.empresaId) &&
+            otro.sentido === prestamo.sentido &&
+            Boolean(otro.esAccionista) === Boolean(prestamo.esAccionista) &&
+            Number(otro.monedaId) === Number(prestamo.monedaId) &&
+            Boolean(otro.esGerencial) === Boolean(prestamo.esGerencial);
+          if (!mismo) {
+            throw new ValidationError(
+              `El préstamo N° ${otro.numeroPrestamo} no tiene el mismo prestamista, empresa, moneda y libro (fiscal/gerencial) que el N° ${prestamo.numeroPrestamo}: un pago múltiple solo cancela préstamos de un mismo prestamista.`,
+            );
+          }
         }
         empresaId = Number(prestamo.empresaId);
         entidadId = prestamo.entidadComercialId;
@@ -214,9 +254,13 @@ async function procesar(datos, operacion) {
           : sentido === SENTIDO.RECIBIDO
             ? `DEVOLUCIÓN DE PRÉSTAMO AL PRESTAMISTA ${tipoContraparte}`
             : `DEVOLUCIÓN DE PRÉSTAMO DEL DEUDOR ${tipoContraparte}`;
+      const etiquetaPrestamos =
+        prestamosPago.length > 1
+          ? `PRÉSTAMOS N° ${prestamosPago.map((p) => p.prestamo.numeroPrestamo).join(", ")}`
+          : `PRÉSTAMO N° ${prestamo.numeroPrestamo}`;
       const descripcionMovimiento =
         (datos.descripcion && String(datos.descripcion).trim()) ||
-        `${etiquetaOperacion} ${contraparte.razonSocial} - PRÉSTAMO N° ${prestamo.numeroPrestamo} - ${cuenta.banco?.nombre || "BANCO"} CTA. ${cuenta.numeroCuenta || cuenta.id}`;
+        `${etiquetaOperacion} ${contraparte.razonSocial} - ${etiquetaPrestamos} - ${cuenta.banco?.nombre || "BANCO"} CTA. ${cuenta.numeroCuenta || cuenta.id}`;
 
       // ── 6. Movimientos de caja y saldos en cascada ──
       const crearMovimiento = async ({ data, ingreso = false, saldoAnteriorManual = null }) => {
@@ -300,48 +344,57 @@ async function procesar(datos, operacion) {
 
       // ── 7. Registro del préstamo o del pago/cobro ──
       let pago = null;
+      const pagosCreados = [];
       if (operacion === TIPOS_OPERACION.DESEMBOLSO) {
         await tx.prestamoEntidad.update({ where: { id: prestamo.id }, data: { movimientoCajaDesembolsoId: principal.movimiento.id } });
         await tx.movimientoCaja.update({ where: { id: principal.movimiento.id }, data: { origenMotivoOperacionId: prestamo.id } });
       } else {
-        pago = await tx.pagoPrestamoEntidad.create({
-          data: {
-            prestamoEntidadId: prestamo.id,
-            fechaPago: fechaContable,
-            numeroOperacion,
-            montoAplicado: Math.abs(num(prestamo.saldoCapital) - monto) <= TOLERANCIA ? r2(num(prestamo.saldoCapital)) : monto,
-            monedaId: BigInt(monedaId),
-            tipoCambio: tc,
-            medioPagoId: BigInt(medioPago.id),
-            movimientoCajaId: principal.movimiento.id,
-            observaciones: datos.observaciones || null,
-            refOperacionEspecializadaMovCaja: correlativo,
-            fechaContable,
-            periodoContableId: periodo.id,
-            ...(usuarioId ? { creadoPor: BigInt(usuarioId) } : {}),
-          },
-        });
+        for (const item of prestamosPago) {
+          const saldoItem = num(item.prestamo.saldoCapital);
+          const pagoItem = await tx.pagoPrestamoEntidad.create({
+            data: {
+              prestamoEntidadId: item.prestamo.id,
+              fechaPago: fechaContable,
+              numeroOperacion,
+              // Si cubre el saldo (dentro de la tolerancia) se aplica el saldo exacto y el préstamo queda cancelado
+              montoAplicado: Math.abs(saldoItem - item.monto) <= TOLERANCIA ? r2(saldoItem) : item.monto,
+              monedaId: BigInt(monedaId),
+              tipoCambio: tc,
+              medioPagoId: BigInt(medioPago.id),
+              movimientoCajaId: principal.movimiento.id,
+              observaciones: datos.observaciones || null,
+              refOperacionEspecializadaMovCaja: correlativo,
+              fechaContable,
+              periodoContableId: periodo.id,
+              ...(usuarioId ? { creadoPor: BigInt(usuarioId) } : {}),
+            },
+          });
+          pagosCreados.push(pagoItem);
+        }
+        pago = pagosCreados[0];
         await tx.movimientoCaja.update({ where: { id: principal.movimiento.id }, data: { origenMotivoOperacionId: pago.id } });
-        await prestamoEntidadService.recalcularPrestamo(tx, prestamo.id);
+        for (const item of prestamosPago) await prestamoEntidadService.recalcularPrestamo(tx, item.prestamo.id);
       }
 
       // ── 8. Asientos (libro CAJA_BANCOS) ──
       const planPrestamo = cuentaPlan(codigoCuentaPrestamo);
-      const lineaPrestamo = {
+      // Una línea por préstamo (con su número de documento de origen); el banco lleva el total para que el asiento cuadre siempre
+      const lineasPrestamo = (prestamosPago.length > 0 ? prestamosPago : [{ prestamo, monto }]).map(({ prestamo: p, monto: importe }) => ({
         planCuentaId: planPrestamo.id,
-        debe: loanEnDebe ? aSoles(monto) : 0,
-        haber: loanEnDebe ? 0 : aSoles(monto),
-        debeME: loanEnDebe && extranjera ? monto : null,
-        haberME: !loanEnDebe && extranjera ? monto : null,
+        debe: loanEnDebe ? aSoles(importe) : 0,
+        haber: loanEnDebe ? 0 : aSoles(importe),
+        debeME: loanEnDebe && extranjera ? importe : null,
+        haberME: !loanEnDebe && extranjera ? importe : null,
         entidadComercialId: contraparte.id,
-        numeroDocumentoOrigen: prestamo.numeroPrestamo,
-        fechaDocumentoOrigen: prestamo.fechaDesembolso,
-        fechaVenceDocumentoOrigen: prestamo.fechaVencimiento,
-      };
+        numeroDocumentoOrigen: p.numeroPrestamo,
+        fechaDocumentoOrigen: p.fechaDesembolso,
+        fechaVenceDocumentoOrigen: p.fechaVencimiento,
+      }));
+      const totalSoles = r2(lineasPrestamo.reduce((suma, l) => suma + l.debe + l.haber, 0));
       const lineaBanco = {
         planCuentaId: cuenta.cuentaContableId,
-        debe: loanEnDebe ? 0 : aSoles(monto),
-        haber: loanEnDebe ? aSoles(monto) : 0,
+        debe: loanEnDebe ? 0 : totalSoles,
+        haber: loanEnDebe ? totalSoles : 0,
         debeME: !loanEnDebe && extranjera ? monto : null,
         haberME: loanEnDebe && extranjera ? monto : null,
         entidadComercialId: null,
@@ -354,7 +407,7 @@ async function procesar(datos, operacion) {
           procesoOrigenId: principal.movimiento.id,
           monedaId: cuenta.monedaId,
           totalCabecera: monto,
-          lineas: loanEnDebe ? [lineaPrestamo, lineaBanco] : [lineaBanco, lineaPrestamo],
+          lineas: loanEnDebe ? [...lineasPrestamo, lineaBanco] : [lineaBanco, ...lineasPrestamo],
         }),
       ];
       const asientoGasto = async (registro, importe, codigo, glosa) => {
@@ -371,7 +424,7 @@ async function procesar(datos, operacion) {
           ],
         });
       };
-      const referencia = `PRÉSTAMO N° ${prestamo.numeroPrestamo} - ${cuenta.banco?.nombre || "BANCO"} CTA. ${cuenta.numeroCuenta || cuenta.id} - OP. N° ${correlativo}`;
+      const referencia = `${etiquetaPrestamos} - ${cuenta.banco?.nombre || "BANCO"} CTA. ${cuenta.numeroCuenta || cuenta.id} - OP. N° ${correlativo}`;
       if (itfRegistro) asientos.push(await asientoGasto(itfRegistro, itf, CODIGOS_CUENTAS_ITF_COMISION.ITF, `POR EL ITF - ${referencia}`));
       if (comisionRegistro) asientos.push(await asientoGasto(comisionRegistro, comision, CODIGOS_CUENTAS_ITF_COMISION.COMISIONES_BANCARIAS, `POR LA COMISIÓN BANCARIA - ${referencia}`));
 
@@ -402,11 +455,17 @@ async function procesar(datos, operacion) {
         orderBy: { id: "asc" },
       });
       const prestamoFinal = await tx.prestamoEntidad.findUnique({ where: { id: prestamo.id } });
+      // Pago múltiple: la confirmación muestra los números de todos los préstamos y la suma de sus saldos finales
+      const prestamosFinales =
+        prestamosPago.length > 1
+          ? await tx.prestamoEntidad.findMany({ where: { id: { in: prestamosPago.map((p) => p.prestamo.id) } }, orderBy: { id: "asc" } })
+          : [prestamoFinal];
+      const numerosPrestamos = prestamosFinales.map((p) => p.numeroPrestamo).join(", ");
       const accion = operacion === TIPOS_OPERACION.DESEMBOLSO ? "Desembolso" : "Devolución";
 
       return {
         success: true,
-        message: `${accion} del préstamo ${prestamo.numeroPrestamo} registrado exitosamente`,
+        message: prestamosPago.length > 1 ? `${accion} de los préstamos ${numerosPrestamos} registrada exitosamente` : `${accion} del préstamo ${prestamo.numeroPrestamo} registrado exitosamente`,
         data: {
           operacion,
           sentido,
@@ -416,14 +475,16 @@ async function procesar(datos, operacion) {
             numeroPrestamo: prestamo.numeroPrestamo,
             contraparte: contraparte.razonSocial,
             tipoContraparte,
-            montoDesembolsado: num(prestamoFinal.montoDesembolsado),
-            saldoCapital: num(prestamoFinal.saldoCapital),
+            montoDesembolsado: prestamosFinales.reduce((suma, p) => suma + num(p.montoDesembolsado), 0),
+            saldoCapital: prestamosFinales.reduce((suma, p) => suma + num(p.saldoCapital), 0),
             simbolo: cuenta.moneda.simbolo,
           },
+          pagosPrestamoEntidadIds: pagosCreados.map((p) => p.id),
+          prestamosPagados: prestamosPago.map((p) => ({ id: p.prestamo.id, numeroPrestamo: p.prestamo.numeroPrestamo, monto: p.monto })),
           correlativo: Number(correlativo),
           prestamoEntidadId: prestamo.id,
           pagoPrestamoEntidadId: pago?.id || null,
-          numeroPrestamo: prestamo.numeroPrestamo,
+          numeroPrestamo: prestamosPago.length > 1 ? numerosPrestamos : prestamo.numeroPrestamo,
           movimientoPrincipalId: principal.movimiento.id,
           movimientoITFId: itfRegistro?.movimiento.id || null,
           movimientoComisionId: comisionRegistro?.movimiento.id || null,
@@ -458,9 +519,9 @@ async function procesar(datos, operacion) {
             monto,
             itf,
             comision,
-            saldoCapital: num(prestamoFinal.saldoCapital),
+            saldoCapital: prestamosFinales.reduce((suma, p) => suma + num(p.saldoCapital), 0),
             estadoId: prestamoFinal.estadoId,
-            prestamoCancelado: num(prestamoFinal.saldoCapital) <= 0,
+            prestamoCancelado: prestamosFinales.every((p) => num(p.saldoCapital) <= 0),
           },
         },
       };

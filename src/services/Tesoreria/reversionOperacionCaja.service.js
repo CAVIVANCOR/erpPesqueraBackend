@@ -733,7 +733,8 @@ async function analizar(db, ctx) {
   for (const pago of ctx.pagosRecompra) {
     const factura = pago.cuentaPorCobrar;
     const aplicado = num(pago.montoAplicadoDeuda);
-    if (Math.abs(num(factura.saldoPendiente) - aplicado) > 0.01) {
+    // La factura pudo conservar un saldo (detracción pendiente): basta con que el capital reabierto siga sin cobrarse
+    if (num(factura.saldoPendiente) + 0.01 < aplicado) {
       bloqueos.push(
         `La factura ${etiquetaDocumento(factura)} ya tiene cobros o cambios después de volver a cartera: revierta primero esos cobros para poder revertir el pago de la cuota.`,
       );
@@ -1053,12 +1054,13 @@ export async function ejecutarReversion(tx, { motivo, usuarioId, ...parametros }
 
   // 3b. Factoring: las facturas devueltas a cartera por el pago de la cuota vuelven a quedar canjeadas
   for (const pago of ctx.pagosRecompra) {
+    const saldoTrasRecompra = r2(Math.max(0, num(pago.cuentaPorCobrar.saldoPendiente) - num(pago.montoAplicadoDeuda)));
     await tx.cuentaPorCobrar.update({
       where: { id: pago.cuentaPorCobrarId },
       data: {
         montoPagado: r2(num(pago.cuentaPorCobrar.montoPagado) + num(pago.montoAplicadoDeuda)),
-        saldoPendiente: 0,
-        estadoId: ESTADO_CUENTA_POR_COBRAR.CANJEADO,
+        saldoPendiente: saldoTrasRecompra,
+        estadoId: saldoTrasRecompra > 0.001 ? ESTADO_CUENTA_POR_COBRAR.PAGO_PARCIAL : ESTADO_CUENTA_POR_COBRAR.CANJEADO,
       },
     });
   }
