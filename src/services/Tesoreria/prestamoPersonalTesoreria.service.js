@@ -154,6 +154,58 @@ const registrarGastosBancarios = async (tx, ctx) => {
   return resultado;
 };
 
+/**
+ * Detalle de los movimientos de caja de una operación con banco para la pantalla de confirmación: cada movimiento con su tipo, moneda y
+ * cuenta, y los saldos de cuenta que dejó. Mismo contrato que las demás operaciones especializadas (principal, ITF y comisión).
+ */
+const detalleOperacionBancaria = async (tx, { principal, gastos, esIngreso }) => {
+  const registros = [
+    { clave: "principal", etiqueta: esIngreso ? "Ingreso" : "Egreso", registro: principal },
+    { clave: "itf", etiqueta: "ITF", registro: gastos.itfRegistro },
+    { clave: "comision", etiqueta: "Comisión", registro: gastos.comisionRegistro },
+  ].filter((r) => r.registro);
+  const ids = registros.map((r) => r.registro.movimiento.id);
+  const completos = await tx.movimientoCaja.findMany({
+    where: { id: { in: ids } },
+    include: {
+      tipoMovimiento: true,
+      moneda: true,
+      cuentaCorrienteOrigen: { include: { banco: true, moneda: true } },
+      cuentaCorrienteDestino: { include: { banco: true, moneda: true } },
+    },
+  });
+  const porId = Object.fromEntries(completos.map((m) => [String(m.id), m]));
+  const etiquetaPorId = Object.fromEntries(registros.map((r) => [String(r.registro.movimiento.id), r.etiqueta]));
+  const saldos = await tx.saldoCuentaCorriente.findMany({ where: { movimientoCajaId: { in: ids } }, orderBy: { id: "asc" } });
+  return {
+    movimientos: Object.fromEntries(registros.map((r) => [r.clave, porId[String(r.registro.movimiento.id)] || null])),
+    saldosCuentaCorriente: saldos
+      .filter((s) => etiquetaPorId[String(s.movimientoCajaId)])
+      .map((s) => ({
+        tipo: etiquetaPorId[String(s.movimientoCajaId)],
+        movimientoCajaId: s.movimientoCajaId,
+        saldoAnterior: Number(s.saldoAnterior),
+        ingresos: Number(s.ingresos),
+        egresos: Number(s.egresos),
+        saldoActual: Number(s.saldoActual),
+      })),
+    movimientoITFId: gastos.itfRegistro?.movimiento.id || null,
+    movimientoComisionId: gastos.comisionRegistro?.movimiento.id || null,
+  };
+};
+
+/** Asientos para la pantalla de confirmación: con el movimiento del que nacen (voucher contable) y la moneda del préstamo. */
+const asientosParaConfirmacion = (asientos, moneda) =>
+  asientos.map((a) => ({
+    id: a.id,
+    numeroAsiento: a.numeroAsiento,
+    procesoOrigenId: a.procesoOrigenId,
+    glosa: a.glosa,
+    totalDebe: Number(a.totalDebe),
+    totalHaber: Number(a.totalHaber),
+    moneda: { id: moneda.id, simbolo: moneda.simbolo },
+  }));
+
 const cargarPrestamo = async (tx, id) => {
   await tx.$queryRaw`SELECT id FROM "PrestamoPersonal" WHERE id = ${BigInt(id)} FOR UPDATE`;
   const prestamo = await tx.prestamoPersonal.findUnique({
@@ -324,6 +376,11 @@ export const procesarDesembolso = async (datos) => {
           trabajador: nombreTrabajador,
           monto,
           movimientoPrincipalId: principal.movimiento.id,
+          operacion: "DESEMBOLSO",
+          esIngreso: false,
+          prestamo: { numeroPrestamo: prestamo.numeroPrestamo, trabajador: nombreTrabajador, esLocador: Boolean(prestamo.esLocador), esGerencial: Boolean(esGerencial), simbolo: prestamo.moneda.simbolo, montoPrestamo: monto, saldoPendiente: monto },
+          ...(await detalleOperacionBancaria(tx, { principal, gastos, esIngreso: false })),
+          asientosContablesDetalle: asientosParaConfirmacion([asientoPrincipal, ...gastos.asientos], prestamo.moneda),
           asientosContables: [asientoPrincipal, ...gastos.asientos].map((a) => ({ id: a.id, numeroAsiento: a.numeroAsiento, glosa: a.glosa, totalDebe: Number(a.totalDebe), totalHaber: Number(a.totalHaber) })),
         },
       };
@@ -722,7 +779,12 @@ export const procesarCobro = async (datos) => {
             }),
           );
         }
-        resultado = { asientos: [asiento, ...gastos.asientos], correlativo: Number(correlativo), movimientoPrincipalId: principal.movimiento.id };
+        resultado = {
+          asientos: [asiento, ...gastos.asientos],
+          correlativo: Number(correlativo),
+          movimientoPrincipalId: principal.movimiento.id,
+          detalle: await detalleOperacionBancaria(tx, { principal, gastos, esIngreso: true }),
+        };
       }
 
       const saldoFinal = await recalcularPrestamo(tx, prestamo.id);
@@ -739,6 +801,12 @@ export const procesarCobro = async (datos) => {
           correlativo: resultado.correlativo,
           movimientoPrincipalId: resultado.movimientoPrincipalId || null,
           cobros: cobrosCreados.map((c) => ({ id: c.id, cuotaId: c.cuotaPrestamoPersonalId, monto: Number(c.monto) })),
+          operacion: "COBRO",
+          esIngreso: true,
+          prestamo: { numeroPrestamo: prestamo.numeroPrestamo, trabajador: nombreTrabajador, esLocador: Boolean(prestamo.esLocador), esGerencial: Boolean(prestamo.esGerencial), simbolo: prestamo.moneda.simbolo, montoPrestamo: Number(prestamo.montoPrestamo), saldoPendiente: saldoFinal },
+          cuotasCobradas: partes.map((p) => ({ numeroCuota: p.cuota.numeroCuota, vencimiento: p.cuota.fechaVencimiento, monto: p.monto })),
+          ...(resultado.detalle || {}),
+          asientosContablesDetalle: asientosParaConfirmacion(resultado.asientos, prestamo.moneda),
           asientosContables: resultado.asientos.map((a) => ({ id: a.id, numeroAsiento: a.numeroAsiento, glosa: a.glosa, totalDebe: Number(a.totalDebe), totalHaber: Number(a.totalHaber) })),
         },
       };
