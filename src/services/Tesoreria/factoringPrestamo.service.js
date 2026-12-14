@@ -75,7 +75,7 @@ export async function prepararDesembolsoFactoring(tx, { prestamo, ctx, datos }) 
   // (registrado antes de este esquema) conserva la selección manual enviada en el desembolso.
   const cuotasConFactura = await tx.cuotaPrestamo.findMany({
     where: { prestamoBancarioId: prestamo.id, cuentaPorCobrarId: { not: null } },
-    select: { cuentaPorCobrarId: true, montoCapital: true },
+    select: { id: true, numeroCuota: true, cuentaPorCobrarId: true, montoCapital: true, montoInteres: true, montoComision: true, montoSeguro: true },
   });
   const idsOrigen = cuotasConFactura.length > 0 ? cuotasConFactura.map((c) => c.cuentaPorCobrarId) : datos.facturasFactoringIds || [];
   const ids = [...new Set(idsOrigen.map((id) => BigInt(id)))];
@@ -108,8 +108,18 @@ export async function prepararDesembolsoFactoring(tx, { prestamo, ctx, datos }) 
   // Capital que financia el banco de cada factura: el de su cuota (editable; por defecto el saldo menos la detracción/retención).
   // Un préstamo sin cuotas amarradas conserva el reparto anterior: el saldo completo.
   const capitalDeCuota = new Map(cuotasConFactura.map((c) => [String(c.cuentaPorCobrarId), r2(c.montoCapital)]));
+  // El capital financiado también se puede ajustar al desembolsar (el banco no siempre financia el saldo completo de la factura): `capitalesFacturas`
+  // reemplaza el capital de la cuota de cada factura indicada. Se valida igual que el de la cuota y se persiste en la cuota más abajo.
+  const ajustesCapital = new Map();
+  for (const a of Array.isArray(datos.capitalesFacturas) ? datos.capitalesFacturas : []) {
+    const clave = String(a.cuentaPorCobrarId);
+    if (cuotasConFactura.length === 0 || !capitalDeCuota.has(clave)) {
+      throw new ValidationError(`El capital financiado indicado corresponde a una factura (id ${clave}) que no está en las cuotas de este préstamo: recargue la pantalla del desembolso.`);
+    }
+    ajustesCapital.set(clave, r2(a.montoCapital));
+  }
   for (const f of facturas) {
-    const capital = capitalDeCuota.has(String(f.id)) ? capitalDeCuota.get(String(f.id)) : r2(f.saldoPendiente);
+    const capital = ajustesCapital.has(String(f.id)) ? ajustesCapital.get(String(f.id)) : capitalDeCuota.has(String(f.id)) ? capitalDeCuota.get(String(f.id)) : r2(f.saldoPendiente);
     if (!(capital > 0) || capital > r2(f.saldoPendiente) + 0.001) {
       throw new ValidationError(
         `El capital financiado de la factura ${nombreFactura(f)} (${capital.toFixed(2)}) debe ser mayor a cero y no puede superar su saldo (${r2(f.saldoPendiente).toFixed(2)}). Corríjalo en la pestaña Cuotas del préstamo.`,
@@ -118,6 +128,30 @@ export async function prepararDesembolsoFactoring(tx, { prestamo, ctx, datos }) 
     f.capitalFinanciado = capital;
   }
   const bruto = r2(facturas.reduce((a, f) => a + f.capitalFinanciado, 0));
+  // Persistir los capitales ajustados en sus cuotas: monto total = capital + interés + seguro + comisión, y saldos de capital de todo el cronograma
+  const cuotasAjustadas = cuotasConFactura.filter((c) => ajustesCapital.has(String(c.cuentaPorCobrarId)) && ajustesCapital.get(String(c.cuentaPorCobrarId)) !== r2(c.montoCapital));
+  if (cuotasAjustadas.length > 0) {
+    for (const c of cuotasAjustadas) {
+      const capital = ajustesCapital.get(String(c.cuentaPorCobrarId));
+      await tx.cuotaPrestamo.update({
+        where: { id: c.id },
+        data: { montoCapital: capital, montoTotal: r2(capital + num(c.montoInteres) + num(c.montoComision) + num(c.montoSeguro)) },
+      });
+    }
+    const todas = await tx.cuotaPrestamo.findMany({ where: { prestamoBancarioId: prestamo.id }, orderBy: { numeroCuota: "asc" }, select: { id: true, montoCapital: true } });
+    let saldoCapital = r2(todas.reduce((a, c) => a + num(c.montoCapital), 0));
+    for (const c of todas) {
+      const antes = saldoCapital;
+      saldoCapital = r2(saldoCapital - num(c.montoCapital));
+      await tx.cuotaPrestamo.update({ where: { id: c.id }, data: { saldoCapitalAntes: antes, saldoCapitalDespues: Math.max(0, saldoCapital) } });
+    }
+    // Interés diferido: el banco deposita el bruto, así que el monto desembolsado del préstamo pasa a ser lo que realmente financia. Con interés
+    // descontado el monto del préstamo es el neto que fijó el usuario al registrarlo y no se toca.
+    if (!prestamo.interesDescontado) {
+      await tx.prestamoBancario.update({ where: { id: prestamo.id }, data: { montoDesembolsado: bruto } });
+      await cuotaPrestamoService.actualizarSaldosPrestamo(prestamo.id, tx);
+    }
+  }
   // El banco financia el capital de cada cuota (el total de la factura, o menos si tiene detracción/retención): se canjea ese capital aunque el monto del préstamo no lo cubra.
   // La diferencia con el préstamo no bloquea: se informa en la respuesta para que se revise el capital del préstamo.
   const montoPrestamo = r2(num(prestamo.montoDesembolsado));
