@@ -10,6 +10,7 @@ import periodoContableService from "../Contabilidad/periodoContable.service.js";
 import { TIPO_LIBRO } from "../../utils/tiposLibroContable.js";
 import { ESTADO_ASIENTO_CONTABLE } from "../../utils/estados.constants.js";
 import { entidadDeBanco } from "../../utils/entidadBanco.js";
+import aprobacionGerenteService from "../Usuarios/aprobacionGerente.service.js";
 
 /**
  * ════════════════════════════════════════════════════════════════════════════
@@ -40,6 +41,10 @@ import { entidadDeBanco } from "../../utils/entidadBanco.js";
  *   > 0  el pago es MAYOR que las deudas: DEBE 659306 (gasto) por la diferencia; el banco sale por deudas + diferencia.
  *   < 0  el pago es MENOR que las deudas: HABER 759902 (ingreso) por la diferencia; el banco sale por deudas - diferencia.
  * El movimiento de caja es por lo que realmente sale del banco; el ajuste va en el mismo asiento del egreso.
+ *
+ * CONCEPTOS SIN DEUDA (`otrosConceptos`): bonificaciones o propinas que se pagan junto con las deudas pero no tienen cuenta por pagar. Van en el MISMO
+ * egreso y el MISMO asiento: DEBE 621104 remuneraciones extraordinarias (centro de costo del trabajador) / HABER banco. Solo para trabajadores incluidos en
+ * el pago, con motivo obligatorio. A partir de S/ 100.00 en total exigen la clave del Gerente General (`claveGerente`).
  *
  * Asiento (referencia: asientos-contables-referencia.json, "PLANILLA - *"):
  *   DEBE  = TipoDeudaPersonal.cuentaContableId (una línea por cuenta distinta;
@@ -75,6 +80,10 @@ const CODIGOS_CUENTAS_CONTABLES = {
 const CUENTA_AJUSTE_REDONDEO_GASTO = "659306"; // DEBE: el pago es mayor que la deuda
 const CUENTA_AJUSTE_REDONDEO_INGRESO = "759902"; // HABER: el pago es menor que la deuda
 const MAXIMO_AJUSTE_REDONDEO = 1; // en la moneda de las deudas
+
+// Conceptos sin deuda (bonificaciones): cuenta fija y monto desde el cual se exige la aprobación del Gerente General
+const CUENTA_REMUNERACIONES_EXTRAORDINARIAS = "621104";
+const LIMITE_APROBACION_OTROS_CONCEPTOS = 100;
 
 const MESES = [
   "ENERO", "FEBRERO", "MARZO", "ABRIL", "MAYO", "JUNIO",
@@ -269,6 +278,8 @@ const crearAsiento = async ({
 
   const detallesDebe = lineasDebe.map((linea, i) => ({
     ...lineaBase,
+    glosa: linea.glosa || lineaBase.glosa,
+    entidadComercialId: linea.entidadComercialId ?? null,
     numeroLinea: i + 1,
     planCuentaId: linea.cuentaId,
     debe: debesSoles[i],
@@ -405,7 +416,18 @@ const procesarPagoMultiple = async (datos) => {
       );
     }
     // Lo que realmente sale del banco: las deudas que se cancelan, más (o menos) el ajuste
-    const montoEgreso = redondear2(montoPago + ajusteRedondeo);
+    // Conceptos sin deuda (bonificaciones por fuera de planilla): trabajador, monto y motivo
+    const otrosConceptos = (Array.isArray(datos.otrosConceptos) ? datos.otrosConceptos : []).map((o, i) => {
+      const monto = redondear2(Number(o?.monto));
+      const motivo = String(o?.motivo || "").trim();
+      if (!Number.isInteger(Number(o?.personalId)) || Number(o?.personalId) <= 0) throw new ValidationError(`Concepto sin deuda ${i + 1}: seleccione el trabajador.`);
+      if (!(monto > 0)) throw new ValidationError(`Concepto sin deuda ${i + 1}: el monto debe ser mayor a cero.`);
+      if (!motivo) throw new ValidationError(`Concepto sin deuda ${i + 1}: el motivo es obligatorio (por ejemplo "Bonificación extraordinaria enero").`);
+      if (motivo.length > 150) throw new ValidationError(`Concepto sin deuda ${i + 1}: el motivo no puede exceder 150 caracteres.`);
+      return { personalId: Number(o.personalId), monto, motivo };
+    });
+    const totalOtros = redondear2(otrosConceptos.reduce((acc, o) => acc + o.monto, 0));
+    const montoEgreso = redondear2(montoPago + ajusteRedondeo + totalOtros);
     if (!(montoEgreso > 0)) throw new ValidationError("El monto que sale del banco (pago más ajuste por redondeo) debe ser mayor a cero.");
     const itf = Number(datos.itf || 0);
     const comision = Number(datos.comision || 0);
@@ -463,6 +485,49 @@ const procesarPagoMultiple = async (datos) => {
         throw new ValidationError("Ingrese el tipo de cambio (venta) de la fecha de la operación.");
       }
       const tc = esMonedaNacional ? 1 : tcMovimiento;
+
+      // CONCEPTOS SIN DEUDA: el trabajador debe estar en este pago, la cuenta es 621104 y desde S/ 100 se exige la clave del Gerente General
+      const lineasOtros = [];
+      const detalleOtros = [];
+      if (otrosConceptos.length > 0) {
+        if (totalOtros >= LIMITE_APROBACION_OTROS_CONCEPTOS) {
+          if (!datos.claveGerente) {
+            throw new ValidationError(
+              `Los conceptos sin deuda suman ${totalOtros.toFixed(2)} y desde ${LIMITE_APROBACION_OTROS_CONCEPTOS.toFixed(2)} requieren la aprobación del Gerente General: ingrese su clave.`,
+            );
+          }
+          await aprobacionGerenteService.verificarClave(empresaId, datos.claveGerente);
+        }
+        const cuentaExtra = await tx.planCuentasContable.findFirst({ where: { codigoCuenta: CUENTA_REMUNERACIONES_EXTRAORDINARIAS, activo: true } });
+        if (!cuentaExtra) {
+          throw new ValidationError(`No existe la cuenta contable ${CUENTA_REMUNERACIONES_EXTRAORDINARIAS} (remuneraciones extraordinarias) o está inactiva en el plan de cuentas.`);
+        }
+        const idsPago = new Set(deudas.map((d) => Number(d.personalId)));
+        const personas = await tx.personal.findMany({
+          where: { id: { in: [...new Set(otrosConceptos.map((o) => o.personalId))] } },
+          select: { id: true, nombres: true, apellidos: true, centroCostoId: true, enlaceEntidadComercialId: true },
+        });
+        for (const o of otrosConceptos) {
+          const persona = personas.find((p) => Number(p.id) === o.personalId);
+          if (!persona || !idsPago.has(o.personalId)) {
+            throw new ValidationError(`El trabajador del concepto sin deuda "${o.motivo}" no tiene deudas en este pago: el concepto solo se paga junto con las deudas de ese trabajador.`);
+          }
+          const nombre = `${persona.apellidos} ${persona.nombres}`.trim();
+          const centroCostoId = persona.centroCostoId ?? cuentaExtra.centroCostoId ?? null;
+          if (!centroCostoId) {
+            throw new ValidationError(`${nombre} no tiene centro de costo en su ficha de Personal y la cuenta ${CUENTA_REMUNERACIONES_EXTRAORDINARIAS} tampoco: asígnelo para contabilizar el concepto sin deuda.`);
+          }
+          lineasOtros.push({
+            cuentaId: cuentaExtra.id,
+            monto: o.monto,
+            centroCostoId,
+            entidadComercialId: persona.enlaceEntidadComercialId ?? null,
+            glosa: `REMUNERACIONES EXTRAORDINARIAS - ${nombre} - ${o.motivo}`,
+            esAjuste: true,
+          });
+          detalleOtros.push({ personalId: o.personalId, trabajador: nombre, monto: o.monto, motivo: o.motivo, cuenta: CUENTA_REMUNERACIONES_EXTRAORDINARIAS });
+        }
+      }
 
       // ════════════════════════════════════════════════════════════
       // 2. MONTO Y REPARTO PROPORCIONAL
@@ -770,6 +835,8 @@ const procesarPagoMultiple = async (datos) => {
             ...(cuentaAjusteGasto
               ? [{ cuentaId: cuentaAjusteGasto.id, monto: ajusteRedondeo, centroCostoId: cuentaAjusteGasto.centroCostoId, esAjuste: true }]
               : []),
+            // Conceptos sin deuda (bonificaciones): DEBE 621104 en el mismo asiento del egreso
+            ...lineasOtros,
           ],
           // Pago menor que la deuda: la diferencia es ingreso (759902) al HABER; las deudas se cancelan completas
           lineasHaberExtra: cuentaAjusteIngreso
@@ -885,6 +952,8 @@ const procesarPagoMultiple = async (datos) => {
           deudasPagadas: distribucion.length,
           montoPagado: montoPago,
           ajusteRedondeo,
+          otrosConceptos: detalleOtros,
+          totalOtrosConceptos: totalOtros,
           montoEgreso,
           itf,
           comision,
