@@ -27,7 +27,7 @@ const r2 = (v) => Math.round(num(v) * 100) / 100;
 const aBooleano = (valor) => (typeof valor === "string" ? valor === "true" : Boolean(valor));
 
 export const listarConceptos = () =>
-  Object.entries(CONCEPTOS_GASTO_BANCARIO).map(([codigo, c]) => ({ codigo, etiqueta: c.etiqueta, cuenta: c.cuenta }));
+  Object.entries(CONCEPTOS_GASTO_BANCARIO).map(([codigo, c]) => ({ codigo, etiqueta: c.etiqueta, cuenta: c.cuenta, esDevolucion: Boolean(c.esDevolucion) }));
 
 export async function registrar(datos) {
   const { empresaId, cuentaCorrienteId, medioPagoId, fecha, usuarioId } = datos;
@@ -42,6 +42,12 @@ export async function registrar(datos) {
       if (!CONCEPTOS_GASTO_BANCARIO[l.concepto]) throw new ValidationError(`La línea ${i + 1} no tiene un concepto válido de gasto bancario.`);
       if (!(r2(l.monto) > 0)) throw new ValidationError(`El monto de la línea ${i + 1} (${CONCEPTOS_GASTO_BANCARIO[l.concepto].etiqueta}) debe ser mayor a cero.`);
     });
+
+    // CARGOS (egresos) o DEVOLUCIONES del banco (ingresos): una operación es de un solo tipo para que su movimiento, su saldo y su reversión sean claros
+    const esDevolucion = lineas.some((l) => CONCEPTOS_GASTO_BANCARIO[l.concepto].esDevolucion);
+    if (esDevolucion && !lineas.every((l) => CONCEPTOS_GASTO_BANCARIO[l.concepto].esDevolucion)) {
+      throw new ValidationError("No mezcle cargos y devoluciones del banco en una misma operación: regístrelos por separado.");
+    }
 
     return await prisma.$transaction(async (tx) => {
       const empresa = await tx.empresa.findUnique({ where: { id: Number(empresaId) }, select: { id: true, razonSocial: true } });
@@ -61,7 +67,7 @@ export async function registrar(datos) {
       const medioPago = await tx.medioPago.findUnique({ where: { id: Number(medioPagoId) } });
       if (!medioPago) throw new NotFoundError("Medio de pago no encontrado.");
       // Rol ITF_COMISION: el resolutor valida que exista, esté activo y sea un egreso de caja
-      const tipoMovimiento = await obtenerTipoPorRol("ITF_COMISION", tx);
+      const tipoMovimiento = await obtenerTipoPorRol(esDevolucion ? "DEVOLUCION_BANCO" : "ITF_COMISION", tx);
 
       const monedaId = Number(cuenta.monedaId);
       const extranjera = monedaId !== MONEDA_SOLES_ID;
@@ -74,6 +80,14 @@ export async function registrar(datos) {
 
       const codigos = [...new Set(lineas.map((l) => CONCEPTOS_GASTO_BANCARIO[l.concepto].cuenta))];
       const cuentaPlan = await obtenerCuentas(tx, codigos);
+      // Devolución de un ejercicio cerrado: cuenta alternativa elegida por la contadora (activa); si no, la misma cuenta del cargo (extorno del gasto)
+      const alternativas = new Map();
+      for (const l of lineas) {
+        if (!esDevolucion || !l.cuentaAlternativaId) continue;
+        const alterna = await tx.planCuentasContable.findUnique({ where: { id: BigInt(l.cuentaAlternativaId) } });
+        if (!alterna || !alterna.activo) throw new ValidationError("La cuenta alternativa elegida para la devolución no existe o está inactiva en el plan de cuentas.");
+        alternativas.set(String(l.cuentaAlternativaId), alterna);
+      }
 
       const submoduloMovCaja = await tx.submoduloSistema.findFirst({ where: { nombreModeloOrigen: "MovimientoCaja", activo: true } });
       if (!submoduloMovCaja) throw new ValidationError('No se encontró el submódulo "MovimientoCaja".');
@@ -100,7 +114,8 @@ export async function registrar(datos) {
         usuarioMotivoOperacionId: usuarioId ? Number(usuarioId) : null,
         tipoMovimientoId: tipoMovimiento.id,
         entidadComercialId: bancoEntidad,
-        cuentaCorrienteOrigenId: cuenta.id,
+        // Cargo: sale de la cuenta (origen). Devolución: entra a la cuenta (destino)
+        ...(esDevolucion ? { cuentaCorrienteDestinoId: cuenta.id } : { cuentaCorrienteOrigenId: cuenta.id }),
         numeroOperacionPagoBanco: numeroOperacion,
         fechaOperacionPagoBanco: fechaContable,
       };
@@ -113,7 +128,26 @@ export async function registrar(datos) {
       for (const linea of lineas) {
         const concepto = CONCEPTOS_GASTO_BANCARIO[linea.concepto];
         const monto = r2(linea.monto);
-        const detalle = [concepto.etiqueta, (linea.glosa && String(linea.glosa).trim()) || glosaGeneral].filter(Boolean).join(" - ");
+        // Referencia opcional al cargo original (N° de operación del ITF o la comisión que se devuelve)
+        const referenciaOriginal = esDevolucion && linea.operacionOriginal ? `REF. OP. ORIGINAL ${String(linea.operacionOriginal).trim().slice(0, 40)}` : "";
+        const detalle = [concepto.etiqueta, (linea.glosa && String(linea.glosa).trim()) || glosaGeneral, referenciaOriginal].filter(Boolean).join(" - ");
+
+        // Si la referencia es un correlativo de operación de esta cuenta, la devolución no puede superar lo cobrado en esa operación
+        if (esDevolucion && linea.operacionOriginal && /^\d+$/.test(String(linea.operacionOriginal).trim())) {
+          const cobrados = await tx.movimientoCaja.findMany({
+            where: {
+              refOperacionEspecializadaMovCaja: BigInt(String(linea.operacionOriginal).trim()),
+              empresaId: Number(empresa.id),
+              cuentaCorrienteOrigenId: cuenta.id,
+              descripcion: { startsWith: concepto.prefijoCargo },
+            },
+            select: { monto: true },
+          });
+          const totalCobrado = r2(cobrados.reduce((a, m) => a + num(m.monto), 0));
+          if (totalCobrado > 0 && monto > totalCobrado + 0.001) {
+            throw new ValidationError(`La devolución de ${concepto.etiqueta.toLowerCase().replace("devolución de ", "")} (${monto.toFixed(2)}) supera lo cobrado en la operación ${String(linea.operacionOriginal).trim()} (${totalCobrado.toFixed(2)}): revise el monto o la operación de referencia.`);
+          }
+        }
 
         const movimiento = await tx.movimientoCaja.create({
           data: { ...baseMovimiento, monto, descripcion: `${concepto.prefijo} - ${detalle}` },
@@ -128,9 +162,9 @@ export async function registrar(datos) {
             empresaId: cuenta.empresaId,
             fecha: fechaContable,
             saldoAnterior,
-            ingresos: 0,
-            egresos: monto,
-            saldoActual: saldoAnterior - monto,
+            ingresos: esDevolucion ? monto : 0,
+            egresos: esDevolucion ? 0 : monto,
+            saldoActual: esDevolucion ? saldoAnterior + monto : saldoAnterior - monto,
             movimientoCajaId: movimiento.id,
             centroCostoId: null,
             conciliado: false,
@@ -138,17 +172,23 @@ export async function registrar(datos) {
         });
         saldoAnterior = Number(saldo.saldoActual);
 
-        const plan = cuentaPlan(concepto.cuenta);
+        const plan = linea.cuentaAlternativaId && esDevolucion ? alternativas.get(String(linea.cuentaAlternativaId)) : cuentaPlan(concepto.cuenta);
         const asiento = await crearAsientoLetra(tx, {
           ...paramsAsiento,
           glosa: `${concepto.glosaAsiento} - ${detalle} - ${referencia}`,
           procesoOrigenId: movimiento.id,
           monedaId: cuenta.monedaId,
           totalCabecera: monto,
-          lineas: [
-            { planCuentaId: plan.id, debe: aSoles(monto), haber: 0, debeME: extranjera ? monto : null, centroCostoId: exigirCentroCosto(plan) },
-            { planCuentaId: cuenta.cuentaContableId, debe: 0, haber: aSoles(monto), haberME: extranjera ? monto : null },
-          ],
+          // Cargo: DEBE gasto / HABER banco. Devolución (extorno): DEBE banco / HABER la cuenta del gasto
+          lineas: esDevolucion
+            ? [
+                { planCuentaId: cuenta.cuentaContableId, debe: aSoles(monto), haber: 0, debeME: extranjera ? monto : null },
+                { planCuentaId: plan.id, debe: 0, haber: aSoles(monto), haberME: extranjera ? monto : null, centroCostoId: exigirCentroCosto(plan) },
+              ]
+            : [
+                { planCuentaId: plan.id, debe: aSoles(monto), haber: 0, debeME: extranjera ? monto : null, centroCostoId: exigirCentroCosto(plan) },
+                { planCuentaId: cuenta.cuentaContableId, debe: 0, haber: aSoles(monto), haberME: extranjera ? monto : null },
+              ],
         });
         registros.push({ linea, concepto, monto, movimiento, saldo, asiento });
       }
@@ -173,15 +213,16 @@ export async function registrar(datos) {
 
       return {
         success: true,
-        message: `Gastos bancarios registrados exitosamente (operación N° ${correlativo}): ${cuenta.moneda.simbolo} ${total.toFixed(2)}`,
+        message: `${esDevolucion ? "Devoluciones del banco registradas" : "Gastos bancarios registrados"} exitosamente (operación N° ${correlativo}): ${cuenta.moneda.simbolo} ${total.toFixed(2)}`,
         data: {
           correlativo: Number(correlativo),
+          esDevolucion,
           empresa: { id: empresa.id, razonSocial: empresa.razonSocial },
           cuenta: { id: cuenta.id, numeroCuenta: cuenta.numeroCuenta, banco: cuenta.banco?.nombre || null, moneda: cuenta.moneda },
           lineas: registros.map((r) => ({
             concepto: r.linea.concepto,
             etiqueta: r.concepto.etiqueta,
-            cuentaGasto: r.concepto.cuenta,
+            cuentaGasto: r.asiento && r.linea.cuentaAlternativaId && esDevolucion ? alternativas.get(String(r.linea.cuentaAlternativaId)).codigoCuenta : r.concepto.cuenta,
             monto: r.monto,
             movimientoCajaId: r.movimiento.id,
             movimiento: porId[r.movimiento.id.toString()] || null,

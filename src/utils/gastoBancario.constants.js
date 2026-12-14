@@ -37,6 +37,24 @@ export const CONCEPTOS_GASTO_BANCARIO = {
     prefijo: "GASTOS DE PROTESTO",
     glosaAsiento: "POR LOS GASTOS DE PROTESTO DE LETRA",
   },
+  // DEVOLUCIONES DEL BANCO (abonos): son INGRESOS de caja que extornan el gasto (Debe banco / Haber la misma cuenta del cargo). Si la devolución corresponde a un
+  // ejercicio ya cerrado, la línea puede llevar una cuenta alternativa (p. ej. otros ingresos) elegida por la contadora.
+  DEVOLUCION_ITF: {
+    etiqueta: "Devolución de ITF",
+    cuenta: CODIGOS_CUENTAS_ITF_COMISION.ITF,
+    prefijo: "DEVOLUCIÓN ITF",
+    glosaAsiento: "POR LA DEVOLUCIÓN DEL ITF",
+    esDevolucion: true,
+    prefijoCargo: "ITF",
+  },
+  DEVOLUCION_COMISION: {
+    etiqueta: "Devolución de comisión bancaria",
+    cuenta: CODIGOS_CUENTAS_ITF_COMISION.COMISIONES_BANCARIAS,
+    prefijo: "DEVOLUCIÓN COMISIÓN",
+    glosaAsiento: "POR LA DEVOLUCIÓN DE LA COMISIÓN BANCARIA",
+    esDevolucion: true,
+    prefijoCargo: "COMISIÓN",
+  },
   ITF: {
     etiqueta: "ITF (Impuesto a las Transacciones Financieras)",
     cuenta: CODIGOS_CUENTAS_ITF_COMISION.ITF,

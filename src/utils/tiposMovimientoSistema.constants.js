@@ -16,6 +16,7 @@
 
 export const ROLES_TIPO_MOV = {
   ITF_COMISION: { etiqueta: "ITF y comisión bancaria", esIngreso: false },
+  DEVOLUCION_BANCO: { etiqueta: "Devolución del banco (ITF y comisiones)", esIngreso: true },
   SUNAT: { etiqueta: "SUNAT (detracción, retención y percepción)", esIngreso: false },
   MUNICIPIOS: { etiqueta: "Municipios (tributos)", esIngreso: false },
   RENTA_ALQUILERES: { etiqueta: "Renta de alquileres (tributos)", esIngreso: false },
