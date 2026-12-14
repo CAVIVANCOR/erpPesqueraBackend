@@ -42,6 +42,11 @@ import aprobacionGerenteService from "../Usuarios/aprobacionGerente.service.js";
  *   < 0  el pago es MENOR que las deudas: HABER 759902 (ingreso) por la diferencia; el banco sale por deudas - diferencia.
  * El movimiento de caja es por lo que realmente sale del banco; el ajuste va en el mismo asiento del egreso.
  *
+ * PAGO MASIVO (estándar de lote de pago): un solo movimiento de caja y un solo asiento, pero los BENEFICIARIOS viven en el detalle. Sin entidad destino, el
+ * movimiento no lleva entidad (queda "Pago masivo a N trabajadores") y cada línea del Debe lleva la entidad comercial enlazada de SU trabajador (auxiliar por
+ * trabajador). Si algún trabajador no tiene entidad enlazada en Personal, la operación se rechaza nombrándolo. La respuesta incluye `beneficiarios` (documento,
+ * banco, cuenta, CCI y monto) para el voucher y el archivo de carga del banco.
+ *
  * CONCEPTOS SIN DEUDA (`otrosConceptos`): bonificaciones o propinas que se pagan junto con las deudas pero no tienen cuenta por pagar. Van en el MISMO
  * egreso y el MISMO asiento: DEBE 621104 remuneraciones extraordinarias (centro de costo del trabajador) / HABER banco. Solo para trabajadores incluidos en
  * el pago, con motivo obligatorio. A partir de S/ 100.00 en total exigen la clave del Gerente General (`claveGerente`).
@@ -356,7 +361,8 @@ const crearAsiento = async ({
  * @param {number} datos.cuentaCorrienteOrigenId - Cuenta bancaria de donde sale el dinero
  * @param {number} datos.medioPagoId
  * @param {number} datos.tipoMovimientoId - Tipo de movimiento del egreso consolidado
- * @param {number} datos.entidadComercialId - Entidad destino (OBLIGATORIA, también con 1 persona)
+ * @param {number} [datos.entidadComercialId] - Entidad que recibe el dinero (p. ej. una AFP). Si NO se indica es un PAGO DIRECTO A LOS TRABAJADORES: con una persona
+ *   se usa su entidad de Personal; con varias el movimiento queda sin entidad (pago masivo) y cada trabajador debe tener su entidad enlazada
  * @param {string} [datos.numeroOperacion]
  * @param {string} [datos.numeroCheque]
  * @param {string} [datos.descripcion] - Glosa; si no viene se arma automáticamente
@@ -394,13 +400,6 @@ const procesarPagoMultiple = async (datos) => {
     if (!fechaPago || !cuentaCorrienteOrigenId || !medioPagoId || !tipoMovimientoId) {
       throw new ValidationError(
         "La fecha, la cuenta corriente, el medio de pago y el tipo de movimiento son obligatorios",
-      );
-    }
-    // Siempre obligatoria: con una persona el frontend la preselecciona desde
-    // Personal.enlaceEntidadComercialId; con varias (p. ej. AFP) la elige el usuario.
-    if (!entidadComercialId) {
-      throw new ValidationError(
-        "La entidad destino es obligatoria. Si es una sola persona, asígnele su entidad comercial en Personal.",
       );
     }
 
@@ -444,7 +443,12 @@ const procesarPagoMultiple = async (datos) => {
       const deudas = await tx.deudaConPersonal.findMany({
         where: { id: { in: idsUnicos.map((id) => BigInt(id)) } },
         include: {
-          personal: { select: { id: true, nombres: true, apellidos: true } },
+          personal: {
+            select: {
+              id: true, nombres: true, apellidos: true, numeroDocumento: true, enlaceEntidadComercialId: true, numeroCuenta: true, cci: true,
+              banco: { select: { nombre: true } },
+            },
+          },
           tipoDeuda: { select: { id: true, nombre: true, cuentaContableId: true } },
         },
         orderBy: { id: "asc" },
@@ -597,16 +601,30 @@ const procesarPagoMultiple = async (datos) => {
       }
       // No se valida saldo a propósito: solo se advierte en el formulario.
 
-      const [medioPago, tipoMovimiento, entidad] = await Promise.all([
+      const [medioPago, tipoMovimiento, entidadElegida] = await Promise.all([
         tx.medioPago.findUnique({ where: { id: Number(medioPagoId) } }),
         tx.tipoMovEntregaRendir.findFirst({
           where: { id: Number(tipoMovimientoId), activo: true },
         }),
-        tx.entidadComercial.findUnique({ where: { id: Number(entidadComercialId) } }),
+        entidadComercialId ? tx.entidadComercial.findUnique({ where: { id: Number(entidadComercialId) } }) : null,
       ]);
       if (!medioPago) throw new NotFoundError("Medio de pago no encontrado.");
       if (!tipoMovimiento) throw new NotFoundError("Tipo de movimiento no encontrado o inactivo.");
-      if (!entidad) throw new NotFoundError("Entidad destino no encontrada.");
+      if (entidadComercialId && !entidadElegida) throw new NotFoundError("Entidad destino no encontrada.");
+
+      // PAGO DIRECTO A LOS TRABAJADORES (sin entidad destino): cada trabajador debe tener su entidad comercial enlazada en Personal; no se opera si falta alguna
+      const personasDelPago = [...new Map(deudas.map((d) => [Number(d.personalId), d.personal])).values()];
+      if (!entidadElegida) {
+        const sinEntidad = personasDelPago.filter((p) => !p.enlaceEntidadComercialId);
+        if (sinEntidad.length > 0) {
+          throw new ValidationError(
+            `No se puede registrar el pago: ${sinEntidad.length === 1 ? "el siguiente trabajador no tiene" : "los siguientes trabajadores no tienen"} una entidad comercial enlazada en Personal: ${sinEntidad.map((p) => `${p.apellidos} ${p.nombres}`.trim()).join("; ")}. Asígnela en el maestro de Personal (campo entidad comercial) y vuelva a intentar. Sin ella el pago no queda identificado por trabajador en la contabilidad.`,
+          );
+        }
+      }
+      // Con una sola persona el movimiento lleva su entidad; con varias queda sin entidad (pago masivo: el detalle está en los beneficiarios)
+      const esPagoMasivo = !entidadElegida && personasDelPago.length > 1;
+      const entidadMovimientoId = entidadElegida ? entidadElegida.id : esPagoMasivo ? null : personasDelPago[0].enlaceEntidadComercialId;
 
       // ════════════════════════════════════════════════════════════
       // 4. DATOS CONTABLES (cuenta DEBE por tipo de deuda, submódulos, estado)
@@ -690,7 +708,7 @@ const procesarPagoMultiple = async (datos) => {
         data: {
           ...baseMovimiento,
           tipoMovimientoId: tipoMovimiento.id,
-          entidadComercialId: entidad.id,
+          entidadComercialId: entidadMovimientoId,
           monto: montoEgreso,
           cuentaCorrienteDestinoId: cuenta.id,
           descripcion: descripcionMovimiento,
@@ -787,15 +805,14 @@ const procesarPagoMultiple = async (datos) => {
           },
         });
 
-        const cuentaDebeId = String(deuda.tipoDeuda.cuentaContableId);
-        montoPorCuentaDebe.set(
-          cuentaDebeId,
-          redondear2((montoPorCuentaDebe.get(cuentaDebeId) || 0) + montoAplicado),
-        );
+        // Una línea del Debe por cuenta Y por trabajador: así cada línea lleva la entidad de su beneficiario (auxiliar por trabajador)
+        const claveDebe = `${deuda.tipoDeuda.cuentaContableId}|${deuda.personalId}`;
+        montoPorCuentaDebe.set(claveDebe, redondear2((montoPorCuentaDebe.get(claveDebe) || 0) + montoAplicado));
 
         distribucion.push({
           deudaId: deuda.id,
           pagoId: pago.id,
+          personalId: deuda.personalId,
           personal: `${deuda.personal.nombres} ${deuda.personal.apellidos}`.trim(),
           tipoDeuda: deuda.tipoDeuda.nombre,
           montoAplicado,
@@ -827,10 +844,16 @@ const procesarPagoMultiple = async (datos) => {
           ...paramsAsiento,
           movimiento: egreso.movimiento,
           lineasDebe: [
-            ...[...montoPorCuentaDebe.entries()].map(([cuentaId, monto]) => ({
-              cuentaId: BigInt(cuentaId),
-              monto,
-            })),
+            ...[...montoPorCuentaDebe.entries()].map(([clave, monto]) => {
+              const [cuentaId, personalId] = clave.split("|");
+              const persona = personasDelPago.find((p) => String(p.id) === personalId);
+              return {
+                cuentaId: BigInt(cuentaId),
+                monto,
+                // Pago a una entidad (AFP): la línea lleva esa entidad; pago directo: la entidad del trabajador
+                entidadComercialId: entidadElegida ? entidadElegida.id : persona?.enlaceEntidadComercialId ?? null,
+              };
+            }),
             // Pago mayor que la deuda: la diferencia es gasto (659306) al DEBE
             ...(cuentaAjusteGasto
               ? [{ cuentaId: cuentaAjusteGasto.id, monto: ajusteRedondeo, centroCostoId: cuentaAjusteGasto.centroCostoId, esAjuste: true }]
@@ -928,6 +951,22 @@ const procesarPagoMultiple = async (datos) => {
           saldoActual: Number(s.saldoActual),
         }));
 
+      // BENEFICIARIOS del pago (uno por trabajador): deudas pagadas más conceptos sin deuda. Base del voucher y del archivo de carga del banco
+      const beneficiarios = personasDelPago.map((p) => {
+        const deudasPagadas = distribucion.filter((d) => String(d.personalId) === String(p.id)).reduce((a, d) => a + d.montoAplicado, 0);
+        const sinDeuda = detalleOtros.filter((o) => o.personalId === Number(p.id)).reduce((a, o) => a + o.monto, 0);
+        return {
+          personalId: p.id,
+          trabajador: `${p.apellidos} ${p.nombres}`.trim(),
+          documento: p.numeroDocumento,
+          entidadComercialId: p.enlaceEntidadComercialId,
+          banco: p.banco?.nombre || null,
+          numeroCuenta: p.numeroCuenta || null,
+          cci: p.cci || null,
+          monto: redondear2(deudasPagadas + sinDeuda),
+        };
+      });
+
       const saldoFinalCuenta = comisionRegistro?.saldoActual ?? itfRegistro?.saldoActual ?? egreso.saldoActual;
 
       return {
@@ -948,7 +987,10 @@ const procesarPagoMultiple = async (datos) => {
         saldosCuentaCorriente,
         asientosContables: asientos,
         distribucion,
+        beneficiarios,
         resumen: {
+          esPagoMasivo,
+          numeroBeneficiarios: beneficiarios.length,
           deudasPagadas: distribucion.length,
           montoPagado: montoPago,
           ajusteRedondeo,
