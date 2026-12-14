@@ -2651,6 +2651,8 @@ model Empresa {
   prestamosRelacionadosRecibidos   PrestamoRelacionado[]  @relation("PrestamoRelacionadoPrestataria")
   prestamosEntidad         PrestamoEntidad[]
   resumenesSunat           ResumenSunat[]          // Resúmenes diarios de boletas (RC) y comunicaciones de baja (RA) de la empresa
+  cesionesComoCedente              CesionFactoringRelacionada[]  @relation("CesionEmpresaCedente")
+  cesionesComoDeudora              CesionFactoringRelacionada[]  @relation("CesionEmpresaDeudora")
 
   // ⭐ RRHH FASE 1
   regimenLaboral      RegimenLaboral?     @relation(fields: [regimenLaboralId], references: [id])  // Régimen laboral de la empresa
@@ -7892,6 +7894,8 @@ model CuentaPorCobrar {
   movimientosCaja           MovimientoCaja[]    // ✅ AGREGAR - Todos los pagos vinculados a esta CxC
   cuotasPrestamoFactoring         CuotaPrestamo[] @relation("CuotaPrestamoFactura")
   cuotasPrestamoFacturaInteres    CuotaPrestamo[] @relation("CuotaPrestamoFacturaInteres")
+  cesionesDet                     CesionFactoringRelacionadaDet[] @relation("CesionDetCxC")
+
   // ========================================
   // ÍNDICES
   // ========================================
@@ -8130,7 +8134,8 @@ model CuentaPorPagar {
   movimientosCaja           MovimientoCaja[]    // ✅ AGREGAR - Todos los pagos vinculados a esta CxP
   cuotasPrestamoFactoringCompras   CuotaPrestamo[] @relation("CuotaPrestamoCxP")
   cuotasPrestamoFacturaInteresCxP  CuotaPrestamo[] @relation("CuotaPrestamoCxPInteres")
-
+  cesionesDet                      CesionFactoringRelacionadaDet[] @relation("CesionDetCxP")
+  
   // ========================================
   // ÍNDICES
   // ========================================
@@ -9796,6 +9801,8 @@ model PrestamoBancario {
   pagosCuentaPorPagar   PagoCuentaPorPagar[]
   pagosCuentaPorCobrar  PagoCuentaPorCobrar[]                       // ⭐ NUEVO: facturas entregadas al factoring (canje)
   asientosContables     AsientoContable[]
+  cesionesComoCedente   CesionFactoringRelacionada[] @relation("CesionPrestamoCedente")
+  cesionesComoDeudor    CesionFactoringRelacionada[] @relation("CesionPrestamoDeudor")
 
   // ========================================
   // ÍNDICES
@@ -9814,6 +9821,81 @@ model PrestamoBancario {
   @@index([tipoPrestamoId])
   @@index([refNroProformaVentaExportacion])
 }
+
+
+
+// Cesión de facturas al banco entre empresas del grupo: la cedente (acreedora de la factura) hizo factoring y la deudora debe aceptar
+// que su deuda pase de la cedente al banco. Una cesión por préstamo de factoring y empresa deudora.
+model CesionFactoringRelacionada {
+  id                  BigInt                 @id @default(autoincrement())
+  prestamoCedenteId   BigInt                                   // Préstamo de factoring (ventas) de la empresa cedente
+  empresaCedenteId    BigInt                                   // Empresa que emitió las facturas y hace el factoring
+  empresaDeudoraId    BigInt                                   // Empresa del grupo a la que se le emitieron las facturas
+  estado              EstadoCesionFactoring  @default(PENDIENTE)
+  fechaCesion         DateTime                                 // Fecha del desembolso del factoring
+  prestamoDeudorId    BigInt?                                  // Factoring indirecto creado en la deudora al aceptar
+  aceptadaPor         BigInt?
+  fechaAceptacion     DateTime?
+  rechazadaPor        BigInt?
+  fechaRechazo        DateTime?
+  motivoRechazo       String?                @db.Text
+  anuladaPor          BigInt?
+  fechaAnulacion      DateTime?
+  motivoAnulacion     String?                @db.Text
+  observaciones       String?                @db.Text
+
+  creadoEn            DateTime               @default(now())
+  creadoPor           BigInt?
+  actualizadoEn       DateTime               @updatedAt
+  actualizadoPor      BigInt?
+
+  prestamoCedente     PrestamoBancario       @relation("CesionPrestamoCedente", fields: [prestamoCedenteId], references: [id])
+  prestamoDeudor      PrestamoBancario?      @relation("CesionPrestamoDeudor", fields: [prestamoDeudorId], references: [id])
+  empresaCedente      Empresa                @relation("CesionEmpresaCedente", fields: [empresaCedenteId], references: [id])
+  empresaDeudora      Empresa                @relation("CesionEmpresaDeudora", fields: [empresaDeudoraId], references: [id])
+  detalles            CesionFactoringRelacionadaDet[]
+
+  @@unique([prestamoCedenteId, empresaDeudoraId])
+  @@index([empresaDeudoraId, estado])
+  @@index([empresaCedenteId])
+}
+
+// Una fila por factura cedida: une la cuota/CxC de la cedente con la CxP/cuota de la deudora
+model CesionFactoringRelacionadaDet {
+  id                       BigInt      @id @default(autoincrement())
+  cesionId                 BigInt
+  cuotaCedenteId           BigInt                              // Cuota del factoring en la cedente (una por factura)
+  cuentaPorCobrarId        BigInt                              // Factura en la cedente
+  cuentaPorPagarId         BigInt?                             // La misma factura en la deudora (se vincula al crear o al aceptar)
+  cuotaDeudoraId           BigInt?                             // Cuota creada en la deudora al aceptar
+  montoCedido              Decimal     @db.Decimal(18, 2)      // Capital que financia el banco (puede ser menos que el saldo de la factura)
+  aplicadaEnCedente        Boolean     @default(false)         // La cedente ya cerró su factura porque la deudora pagó al banco
+  fechaAplicacionCedente   DateTime?
+  aplicadaPor              BigInt?
+
+  creadoEn                 DateTime    @default(now())
+  actualizadoEn            DateTime    @updatedAt
+
+  cesion                   CesionFactoringRelacionada @relation(fields: [cesionId], references: [id], onDelete: Cascade)
+  cuotaCedente             CuotaPrestamo   @relation("CesionDetCuotaCedente", fields: [cuotaCedenteId], references: [id])
+  cuotaDeudora             CuotaPrestamo?  @relation("CesionDetCuotaDeudora", fields: [cuotaDeudoraId], references: [id])
+  cuentaPorCobrar          CuentaPorCobrar @relation("CesionDetCxC", fields: [cuentaPorCobrarId], references: [id])
+  cuentaPorPagar           CuentaPorPagar? @relation("CesionDetCxP", fields: [cuentaPorPagarId], references: [id])
+
+  @@unique([cesionId, cuotaCedenteId])
+  @@index([cuentaPorPagarId])
+  @@index([cuentaPorCobrarId])
+}
+
+enum EstadoCesionFactoring {
+  PENDIENTE   // la cedente desembolsó; la deudora aún no responde
+  ACEPTADA    // la deudora aceptó: ya existe su factoring indirecto
+  RECHAZADA   // la deudora rechazó con motivo
+  ANULADA     // la cedente revirtió el desembolso
+}
+
+
+
 
 
 // ============================================
@@ -9869,6 +9951,8 @@ model CuotaPrestamo {
   cuentaPorCobrarInteres   CuentaPorCobrar? @relation("CuotaPrestamoFacturaInteres", fields: [cuentaPorCobrarInteresId], references: [id])
   cuentaPorPagar           CuentaPorPagar? @relation("CuotaPrestamoCxP", fields: [cuentaPorPagarId], references: [id])
   cuentaPorPagarInteres    CuentaPorPagar? @relation("CuotaPrestamoCxPInteres", fields: [cuentaPorPagarInteresId], references: [id])
+  cesionesDetCedente    CesionFactoringRelacionadaDet[] @relation("CesionDetCuotaCedente")
+  cesionesDetDeudora    CesionFactoringRelacionadaDet[] @relation("CesionDetCuotaDeudora")
 
   // ÍNDICES
   @@unique([prestamoBancarioId, numeroCuota])
