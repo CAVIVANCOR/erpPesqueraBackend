@@ -126,6 +126,28 @@ export async function buscarSubmoduloLetra(db) {
   return submodulo;
 }
 
+/**
+ * Tipo de cambio con el que se contabilizó el CANJE de una letra en moneda extranjera: es el valor en soles con que la letra figura en libros
+ * (letras por pagar 423102). Una letra nacida de una refinanciación hereda el de la letra raíz. Null si la letra no tiene asiento de canje
+ * (p. ej. saldos iniciales): en ese caso no se puede calcular la diferencia de cambio.
+ */
+export async function tipoCambioDeCanje(db, letraId) {
+  const submodulo = await buscarSubmoduloLetra(db);
+  let id = BigInt(letraId);
+  for (let nivel = 0; nivel < 20; nivel += 1) {
+    const letra = await db.letraCambio.findUnique({ where: { id }, select: { letraRenovadaId: true } });
+    if (!letra?.letraRenovadaId) break;
+    id = letra.letraRenovadaId;
+  }
+  const asiento = await db.asientoContable.findFirst({
+    where: { submoduloOrigenId: submodulo.id, procesoOrigenId: id, esSaldoInicial: false },
+    orderBy: { id: "asc" },
+    select: { tipoCambio: true },
+  });
+  const tc = asiento ? num(asiento.tipoCambio) : 0;
+  return tc > 0 ? tc : null;
+}
+
 /** Cuentas del plan por código. Si falta alguna lanza el detalle de las que hay que crear o activar. */
 export async function obtenerCuentas(db, codigos) {
   const unicos = [...new Set(codigos)];

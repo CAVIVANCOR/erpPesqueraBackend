@@ -30,6 +30,13 @@ export const CONCEPTOS_GASTO_BANCARIO = {
     prefijo: "COMISIÓN",
     glosaAsiento: "POR LA COMISIÓN BANCARIA",
   },
+  // Gastos de protesto de una letra (Cámara de Comercio): se registran APARTE del interés y la mora que se pagan con la letra, y se revierten por operación
+  PROTESTO_LETRA: {
+    etiqueta: "Gastos de protesto de letra (Cámara de Comercio)",
+    cuenta: "673111",
+    prefijo: "GASTOS DE PROTESTO",
+    glosaAsiento: "POR LOS GASTOS DE PROTESTO DE LETRA",
+  },
   ITF: {
     etiqueta: "ITF (Impuesto a las Transacciones Financieras)",
     cuenta: CODIGOS_CUENTAS_ITF_COMISION.ITF,

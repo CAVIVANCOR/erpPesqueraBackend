@@ -18,6 +18,7 @@ import prestamoRelacionadoService from "./prestamoRelacionado.service.js";
 import prestamoEntidadService from "./prestamoEntidad.service.js";
 import { listarCobrosCruce } from "./prestamoPersonalTesoreria.service.js";
 import { recalcularLetra } from "./pagoLetraCambioEspecializado.service.js";
+import { revertirRefinanciacion } from "./letraCambioRefinanciacion.service.js";
 import { obtenerIdTipoPorRolSinValidar } from "./tipoMovimientoSistema.service.js";
 import { recalcularPrestamo as recalcularPrestamoPersonal } from "./prestamoPersonalTesoreria.service.js";
 import { estadoPorDescripcion as estadoPrestamoPersonal } from "../RecursosHumanos/prestamoPersonal.service.js";
@@ -116,6 +117,13 @@ const num = (valor) => Number(valor ?? 0);
 const r2 = (valor) => Math.round((Number(valor || 0) + Number.EPSILON) * 100) / 100;
 const unicos = (lista) => [...new Set(lista.map((x) => String(x)))].map((x) => BigInt(x));
 const clave = (valor) => String(valor);
+
+/**
+ * La letra fue renovada en ESTA misma operación (renovación guiada): su refinanciación nace con la fecha exacta del pago. Esa renovación se revierte junto
+ * con el pago; una refinanciación posterior o independiente sigue exigiendo revertirla primero.
+ */
+const esRenovacionDeLaOperacion = (letra, pagos) =>
+  Boolean(letra?.renovada && letra.fechaRefinanciacion) && pagos.some((p) => new Date(p.fechaPago).getTime() === new Date(letra.fechaRefinanciacion).getTime());
 
 const etiquetaDocumento = (objeto) => {
   if (!objeto) return "-";
@@ -674,19 +682,30 @@ async function analizar(db, ctx) {
   const gruposLetra = new Map();
   for (const pago of ctx.pagosLetra) {
     const id = clave(pago.letraCambioId);
-    if (!gruposLetra.has(id)) gruposLetra.set(id, { letra: pago.letraCambio, capital: 0 });
+    if (!gruposLetra.has(id)) gruposLetra.set(id, { letra: pago.letraCambio, capital: 0, pagos: [] });
     gruposLetra.get(id).capital = r2(gruposLetra.get(id).capital + num(pago.montoCapital));
+    gruposLetra.get(id).pagos.push(pago);
   }
-  for (const { letra, capital } of gruposLetra.values()) {
+  for (const { letra, capital, pagos } of gruposLetra.values()) {
     const descripcionEstado = letra.estado?.descripcion;
-    if (["REFINANCIADA", "ANULADA"].includes(descripcionEstado)) {
+    let textoRenovacion = "";
+    if (descripcionEstado === "REFINANCIADA" && esRenovacionDeLaOperacion(letra, pagos)) {
+      // Renovación guiada de esta operación: se revierte con el pago si sus letras nuevas siguen intactas
+      const nuevas = await db.letraCambio.findMany({ where: { letraRenovadaId: letra.id }, include: { pagos: { select: { id: true } } } });
+      const intacta = nuevas.find((n) => n.pagos.length > 0 || n.renovada || n.protestada);
+      if (intacta) {
+        bloqueos.push(`La letra ${intacta.numeroDocumento}, nacida de la renovación de ${letra.numeroDocumento}, ya tiene pagos, fue refinanciada o está protestada: revierta primero eso.`);
+      } else {
+        textoRenovacion = ` y se eliminan las letras nuevas de su renovación (${nuevas.map((n) => n.numeroDocumento).join(", ")})`;
+      }
+    } else if (["REFINANCIADA", "ANULADA"].includes(descripcionEstado)) {
       bloqueos.push(`La letra ${letra.numeroDocumento} está ${descripcionEstado}: ${descripcionEstado === "REFINANCIADA" ? "primero revierta su refinanciación" : "no admite reversiones"}.`);
     }
     prestamos.push({
       id: letra.id,
       etiqueta: "Letra",
       numeroPrestamo: letra.numeroDocumento,
-      accion: `Se anula el pago: el saldo de capital de la letra sube de ${num(letra.saldoCapital).toFixed(2)} a ${r2(num(letra.saldoCapital) + capital).toFixed(2)} y se descuentan los intereses y la mora pagados`,
+      accion: `Se anula el pago: el saldo de capital de la letra sube de ${num(letra.saldoCapital).toFixed(2)} a ${r2(num(letra.saldoCapital) + capital).toFixed(2)} y se descuentan los intereses y la mora pagados${textoRenovacion}`,
     });
   }
   const prestamosCuotas = new Map();
@@ -1043,6 +1062,15 @@ export async function ejecutarReversion(tx, { motivo, usuarioId, ...parametros }
   if (ctx.pagosCuota.length > 0) await tx.pagoCuotaPrestamo.deleteMany({ where: { id: { in: ctx.pagosCuota.map((p) => p.id) } } });
   // Pagos de letras: se eliminan y cada letra se recalcula desde los pagos que quedan
   if (ctx.pagosLetra.length > 0) {
+    // Renovaciones hechas en esta operación: se eliminan las letras nuevas y la letra origen vuelve a tener su capital pendiente
+    const pagosDeLetra = new Map();
+    for (const p of ctx.pagosLetra) pagosDeLetra.set(clave(p.letraCambioId), [...(pagosDeLetra.get(clave(p.letraCambioId)) || []), p]);
+    for (const pagosLetraGrupo of pagosDeLetra.values()) {
+      const letra = pagosLetraGrupo[0].letraCambio;
+      if (letra.estado?.descripcion === "REFINANCIADA" && esRenovacionDeLaOperacion(letra, pagosLetraGrupo)) {
+        await revertirRefinanciacion({ letraId: letra.id, usuarioId }, tx);
+      }
+    }
     await tx.pagoLetraCambio.deleteMany({ where: { id: { in: ctx.pagosLetra.map((p) => p.id) } } });
     for (const letraId of unicos(ctx.pagosLetra.map((p) => p.letraCambioId))) {
       await recalcularLetra(tx, letraId);

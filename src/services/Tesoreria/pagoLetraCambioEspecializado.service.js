@@ -1,5 +1,6 @@
 import prisma from "../../config/prismaClient.js";
 import { NotFoundError, ValidationError, DatabaseError } from "../../utils/errors.js";
+import { refinanciar } from "./letraCambioRefinanciacion.service.js";
 import correlativoService from "./correlativoOperacionCaja.service.js";
 import { obtenerIdTipoPorRol } from "./tipoMovimientoSistema.service.js";
 import { TIPO_LIBRO } from "../../utils/tiposLibroContable.js";
@@ -10,6 +11,7 @@ import {
   CUENTAS_LETRA,
   CODIGOS_CUENTAS_ITF_COMISION,
   ESTADO_MOVIMIENTO_CAJA_VALIDADO,
+  DIAS_ALERTA_VENCIMIENTO,
 } from "../../utils/letrasCambio.constants.js";
 import {
   num,
@@ -24,6 +26,7 @@ import {
   exigirCentroCosto,
   obtenerPeriodoAbierto,
   crearAsientoLetra,
+  tipoCambioDeCanje,
 } from "./letraCambioBase.service.js";
 
 /**
@@ -49,7 +52,9 @@ import {
  *           HABER 123201/123202 letras por cobrar (capital, entidad cliente) + 779201 intereses + 7791 mora
  *
  * La letra se paga en la moneda de la cuenta bancaria elegida: si difiere de la de la letra, se convierte con el
- * tipo de cambio de la operación (solo soles <-> moneda extranjera). No se genera diferencia de cambio.
+ * tipo de cambio de la operación (solo soles <-> moneda extranjera).
+ * DIFERENCIA DE CAMBIO (letras por pagar en moneda extranjera): el capital sale de la cuenta de letras al valor en soles con que se contabilizó el canje y
+ * el banco sale al tipo de cambio del pago; la diferencia va a 676101 (pérdida, Debe) si el dólar subió, o a 776101 (ganancia, Haber) si bajó.
  * Los montos de capital, interés y mora se expresan siempre en la moneda de la LETRA.
  */
 
@@ -88,11 +93,33 @@ export async function listarPendientes({ empresaId, tipoLetra } = {}) {
       include: incluirLetra,
       orderBy: [{ fechaVencimiento: "asc" }, { id: "asc" }],
     });
-    return letras;
+    // Letras en moneda extranjera: el tipo de cambio del canje permite anticipar la diferencia de cambio antes de pagar
+    return await Promise.all(
+      letras.map(async (l) => ({ ...l, tipoCambioCanje: Number(l.monedaId) !== MONEDA_SOLES_ID ? await tipoCambioDeCanje(prisma, l.id) : null })),
+    );
   } catch (err) {
     if (err.code && String(err.code).startsWith("P")) throw new DatabaseError("Error al consultar las letras pendientes", err.message);
     throw err;
   }
+}
+
+/**
+ * Letras con capital pendiente que VENCEN pronto o ya vencieron (alerta de Tesorería): "dias" es negativo si ya vencieron. Las fechas se comparan por día
+ * calendario de Perú (UTC-5), igual que el resto del módulo de letras (una fecha de medianoche local cae en el mismo día UTC).
+ */
+export async function listarAlertasVencimiento({ empresaId, tipoLetra } = {}) {
+  const pendientes = await listarPendientes({ empresaId, tipoLetra });
+  const ahoraPeru = new Date(Date.now() - 5 * 3600 * 1000);
+  const hoy = Date.UTC(ahoraPeru.getUTCFullYear(), ahoraPeru.getUTCMonth(), ahoraPeru.getUTCDate());
+  const aDia = (f) => Date.UTC(new Date(f).getUTCFullYear(), new Date(f).getUTCMonth(), new Date(f).getUTCDate());
+  return pendientes
+    .map((l) => {
+      const dias = Math.round((aDia(l.fechaVencimiento) - hoy) / 86400000);
+      const diasProtesto = l.fechaLimiteProtesto ? Math.round((aDia(l.fechaLimiteProtesto) - hoy) / 86400000) : null;
+      return { ...l, dias, vencida: dias < 0, diasProtesto };
+    })
+    .filter((l) => l.dias <= DIAS_ALERTA_VENCIMIENTO)
+    .sort((a, b) => a.dias - b.dias);
 }
 
 /**
@@ -155,6 +182,11 @@ export async function procesarPago(datos) {
         );
       }
       const capitalAplicado = Math.abs(saldoCapital - montoCapital) <= TOLERANCIA ? saldoCapital : montoCapital;
+      // La renovación guiada necesita saldo de capital: se valida antes de escribir nada
+      const renovaSaldo = Array.isArray(datos.renovacion?.letras) && datos.renovacion.letras.length > 0;
+      if (renovaSaldo && r2(saldoCapital - capitalAplicado) <= 0) {
+        throw new ValidationError(`La letra ${letra.numeroDocumento} queda totalmente pagada con este pago: no hay saldo de capital que renovar. Quite la renovación o reduzca el capital que se paga.`);
+      }
 
       const pagar = letra.tipoLetra === TIPO_LETRA.PAGAR;
       const contraparte = pagar ? letra.beneficiario : letra.girado;
@@ -201,7 +233,21 @@ export async function procesarPago(datos) {
 
       // ── 4. Datos contables ─────────────────────────────────
       const cuentasDef = CUENTAS_LETRA[letra.tipoLetra];
+      // Diferencia de cambio: solo letras por pagar en moneda extranjera. Compara el capital al tipo de cambio del pago con el valor en libros (tipo de cambio del
+      // canje). Sin asiento de canje (saldos iniciales) no hay valor en libros que comparar y el capital se contabiliza al tipo de cambio del pago.
+      let tcCanje = null;
+      let capitalSolesLibros = null;
+      let diferenciaCambio = 0;
+      if (pagar && extranjeraLetra && capitalAplicado > 0) {
+        tcCanje = await tipoCambioDeCanje(tx, letra.id);
+        if (tcCanje) {
+          capitalSolesLibros = r2(capitalAplicado * tcCanje);
+          diferenciaCambio = r2(aSoles(capitalAplicado, monedaLetraId) - capitalSolesLibros);
+        }
+      }
       const codigos = [cuentasDef.letra[monedaLetraId]];
+      if (diferenciaCambio > 0) codigos.push(cuentasDef.diferenciaCambio.perdida);
+      if (diferenciaCambio < 0) codigos.push(cuentasDef.diferenciaCambio.ganancia);
       if (montoInteres > 0) codigos.push(cuentasDef.interes);
       if (montoMora > 0) codigos.push(cuentasDef.mora);
       if (itf > 0) codigos.push(CODIGOS_CUENTAS_ITF_COMISION.ITF);
@@ -385,7 +431,14 @@ export async function procesarPago(datos) {
           numeroDocumentoOrigen: letra.numeroDocumento,
           fechaDocumentoOrigen: letra.fechaEmision,
           fechaVenceDocumentoOrigen: letra.fechaVencimiento,
+          // Al valor en libros del canje (la diferencia con el tipo de cambio del pago va a su cuenta de diferencia de cambio)
+          ...(capitalSolesLibros !== null && { debe: capitalSolesLibros }),
         }));
+      }
+      if (diferenciaCambio !== 0) {
+        const perdida = diferenciaCambio > 0;
+        const c = cuentaPlan(perdida ? cuentasDef.diferenciaCambio.perdida : cuentasDef.diferenciaCambio.ganancia);
+        lineasConcepto.push({ planCuentaId: c.id, debe: perdida ? diferenciaCambio : 0, haber: perdida ? 0 : -diferenciaCambio, debeME: null, haberME: null, centroCostoId: exigirCentroCosto(c) });
       }
       if (montoInteres > 0) {
         const c = cuentaPlan(cuentasDef.interes);
@@ -464,14 +517,27 @@ export async function procesarPago(datos) {
           saldoActual: Number(s.saldoActual),
         }));
 
+      // RENOVACIÓN GUIADA: el interés y la mora se pagan en efectivo el mismo día y el saldo de capital que queda se renueva en letras nuevas, todo
+      // como UNA operación (un solo número, reversible junto con el pago). El interés NO se capitaliza en las letras nuevas.
+      let renovacion = null;
+      if (renovaSaldo) {
+        renovacion = await refinanciar(
+          { letraId: letra.id, fechaRefinanciacion: fechaContable, letras: datos.renovacion.letras, observaciones: datos.renovacion.observaciones || `RENOVACIÓN EN LA OPERACIÓN #${correlativo}`, usuarioId },
+          tx,
+        );
+      }
+
       const documentosSaldados = await documentosTotalmentePagados(tx, letra.id);
 
       return {
         success: true,
-        message: `${pagar ? "Pago" : "Cobranza"} de la letra ${letra.numeroDocumento} registrado exitosamente`,
+        message: renovacion
+          ? `${pagar ? "Pago" : "Cobranza"} y renovación de la letra ${letra.numeroDocumento} registrados exitosamente: ${renovacion.letrasNuevas.map((n) => n.numeroDocumento).join(", ")}`
+          : `${pagar ? "Pago" : "Cobranza"} de la letra ${letra.numeroDocumento} registrado exitosamente`,
         data: {
           correlativo: Number(correlativo),
           pagoLetraCambioId: pago.id,
+          renovacion,
           letraCambioId: letra.id,
           numeroLetra: letra.numeroDocumento,
           movimientoPrincipalId: principal.movimiento.id,
@@ -494,6 +560,7 @@ export async function procesarPago(datos) {
             itf,
             comision,
             saldoCapitalLetra: nuevoSaldo,
+            diferenciaCambio: capitalSolesLibros !== null ? { tipoCambioCanje: tcCanje, tipoCambioPago: tc, importe: diferenciaCambio, esPerdida: diferenciaCambio > 0 } : null,
             estadoLetraId: nuevoEstadoId,
             letraCancelada: nuevoSaldo <= 0,
             documentosSaldados,
@@ -578,4 +645,4 @@ export async function recalcularLetra(tx, letraId) {
   });
 }
 
-export default { listarPendientes, procesarPago, documentosTotalmentePagados, recalcularLetra };
+export default { listarPendientes, listarAlertasVencimiento, procesarPago, documentosTotalmentePagados, recalcularLetra };

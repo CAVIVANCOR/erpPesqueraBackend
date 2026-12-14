@@ -10,6 +10,9 @@ export const TIPO_LETRA = {
 // El protesto se produce a los 7 días hábiles (lunes a viernes) después del vencimiento
 export const DIAS_HABILES_PROTESTO = 7;
 
+// Una letra entra en la alerta de Tesorería cuando vence dentro de este número de días (calendario) o ya venció
+export const DIAS_ALERTA_VENCIMIENTO = 7;
+
 export const MONEDA_SOLES_ID = 1;
 
 // Los estados de las letras se buscan (y se crean si faltan) por descripción dentro de este tipo
@@ -44,12 +47,15 @@ export const CUENTAS_LETRA = {
     letra: { 1: "423101", 2: "423102" },
     interes: "673111",
     mora: "679403",
+    // Diferencia de cambio de las letras en moneda extranjera: pérdida al Debe (676101), ganancia al Haber (776101)
+    diferenciaCambio: { perdida: "676101", ganancia: "776101" },
   },
   COBRAR: {
     documento: { 1: "121201", 2: "121202" },
     letra: { 1: "123201", 2: "123202" },
     interes: "779201",
     mora: "7791",
+    diferenciaCambio: { perdida: "676101", ganancia: "776101" },
   },
 };
 

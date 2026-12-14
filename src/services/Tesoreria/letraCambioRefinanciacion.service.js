@@ -30,12 +30,16 @@ import {
  *     detracción, retención y percepción se resuelven cuando se cancela la última.
  */
 
+/** Ejecuta dentro de la transacción de otra operación (renovación guiada) o abre una propia. */
+const ejecutarEnTx = (txExterna, funcion, opciones) => (txExterna ? funcion(txExterna) : prisma.$transaction(funcion, opciones));
+
 const ESTADOS_REFINANCIABLES = ["VIGENTE", "VENCIDA", "PROTESTADA", "PAGADA_PARCIAL"];
 
 /**
  * datos: { letraId, fechaRefinanciacion, letras: [{ fechaVencimiento, monto, observaciones? }], observaciones?, usuarioId }
+ * Con txExterna se une a la transacción de otra operación: la renovación guiada paga el interés y refinancia el saldo como UNA sola operación.
  */
-export async function refinanciar(datos) {
+export async function refinanciar(datos, txExterna = null) {
   const { letraId, letras, usuarioId } = datos;
   try {
     if (!letraId) throw new ValidationError("Seleccione la letra que se refinancia.");
@@ -45,7 +49,7 @@ export async function refinanciar(datos) {
     }
     const fechaRefinanciacion = new Date(datos.fechaRefinanciacion);
 
-    return await prisma.$transaction(async (tx) => {
+    return await ejecutarEnTx(txExterna, async (tx) => {
       await tx.$queryRaw`SELECT id FROM "LetraCambio" WHERE id = ${BigInt(letraId)} FOR UPDATE`;
       const origen = await tx.letraCambio.findUnique({
         where: { id: BigInt(letraId) },
@@ -176,9 +180,9 @@ export async function refinanciar(datos) {
  * Revierte una refinanciación: elimina las letras nuevas y devuelve la origen a su estado anterior.
  * Solo si ninguna letra nueva tiene pagos, ni fue refinanciada o protestada.
  */
-export async function revertirRefinanciacion({ letraId, usuarioId }) {
+export async function revertirRefinanciacion({ letraId, usuarioId }, txExterna = null) {
   try {
-    return await prisma.$transaction(async (tx) => {
+    return await ejecutarEnTx(txExterna, async (tx) => {
       const origen = await tx.letraCambio.findUnique({
         where: { id: BigInt(letraId) },
         include: { documentos: true, pagos: true, renovaciones: { include: { documentos: true, pagos: true } } },

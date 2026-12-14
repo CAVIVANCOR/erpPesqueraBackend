@@ -16,6 +16,7 @@ router.get('/', autenticarJWT, checkPermission('letra-cambio', 'ver'), letraCamb
 // Rutas fijas ANTES de /:id
 router.get('/documentos-canjeables', autenticarJWT, checkPermission('letra-cambio', 'ver'), letraCambioOperacionController.documentosCanjeables);
 router.get('/pendientes-pago', autenticarJWT, letraCambioOperacionController.pendientesPago);
+router.get('/alertas', autenticarJWT, letraCambioOperacionController.alertasVencimiento);
 router.post('/canje', autenticarJWT, checkPermission('letra-cambio', 'crear'), letraCambioOperacionController.canjear);
 router.post('/refinanciar', autenticarJWT, checkPermission('letra-cambio', 'crear'), letraCambioOperacionController.refinanciar);
 router.post('/pagos', autenticarJWT, letraCambioOperacionController.pagar);

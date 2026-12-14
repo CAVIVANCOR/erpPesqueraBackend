@@ -46,6 +46,16 @@ export async function pendientesPago(req, res, next) {
   }
 }
 
+/** Letras por vencer o vencidas (alerta de Tesorería). Query: empresaId, tipoLetra */
+export async function alertasVencimiento(req, res, next) {
+  try {
+    const data = await pagoLetraCambioEspecializadoService.listarAlertasVencimiento(req.query);
+    res.json(toJSONBigInt({ success: true, data }));
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function canjear(req, res, next) {
   try {
     const data = await letraCambioCanjeService.canjear({ ...req.body, usuarioId: req.user?.id || null });
