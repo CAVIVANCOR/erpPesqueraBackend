@@ -14,6 +14,10 @@ router.post('/desembolsar', operacionPrestamoController.desembolsar);
 router.delete('/prestamos/:prestamoId/asientos-previos/:asientoId', operacionPrestamoController.eliminarAsientoPrevio);
 
 // Factoring: facturas entregadas en descuento y liquidación por cobro de la factura (sin caja)
+router.post('/factoring/provisiones-interes', operacionPrestamoController.registrarProvisionInteres);
+router.get('/factoring/prestamos/:prestamoId/provisiones-interes', operacionPrestamoController.listarProvisionesInteres);
+router.delete('/factoring/provisiones-interes/:asientoId', operacionPrestamoController.anularProvisionInteres);
+router.get('/factoring/intereses-pendientes', operacionPrestamoController.interesesFactoringPendientes);
 router.get('/factoring/facturas-disponibles', operacionPrestamoController.facturasFactoringDisponibles);
 router.get('/factoring/prestamos', operacionPrestamoController.prestamosFactoring);
 router.get('/factoring/prestamos/:id', operacionPrestamoController.detalleFactoring);

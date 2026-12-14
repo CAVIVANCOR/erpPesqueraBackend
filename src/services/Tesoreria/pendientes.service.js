@@ -1008,6 +1008,8 @@ const listarPendientes = async (filtros = {}) => {
               tipoPrestamo: { select: { id: true, descripcion: true, esFactoring: true, esFactoringCompras: true } },
             },
           },
+          // Lo ya pagado por componente: el formulario de pago propone el capital o el interés que falta ("Aplicar a")
+          pagos: { select: { montoCapital: true, montoInteres: true, montoSeguro: true, montoComision: true } },
         },
         orderBy: { fechaVencimiento: 'asc' },
       });
@@ -1451,8 +1453,30 @@ const listarPendientes = async (filtros = {}) => {
       : [];
     const estadoCuotaPorId = new Map(estadosCuotaCatalogo.map((e) => [Number(e.id), e]));
 
+    // Capital e interés que FALTAN de una cuota (en soles/dólares): lo debido menos lo pagado por componente. Una cuota antigua sin detalle por
+    // componente imputa lo pagado en el orden comisión, seguro, interés y capital.
+    const pendientePorComponente = (cuota) => {
+      const cent = (v) => Math.round(Number(v || 0) * 100);
+      const interes = cent(cuota.montoInteres);
+      const comision = cent(cuota.montoComision);
+      const seguro = cent(cuota.montoSeguro);
+      const capital = Math.max(cent(cuota.montoTotal) - interes - comision - seguro, 0);
+      const suma = (campo) => (cuota.pagos || []).reduce((a, p) => a + cent(p[campo]), 0);
+      let pagado = { comision: suma('montoComision'), seguro: suma('montoSeguro'), interes: suma('montoInteres'), capital: suma('montoCapital') };
+      if (pagado.comision + pagado.seguro + pagado.interes + pagado.capital !== cent(cuota.montoPagado)) {
+        let resto = cent(cuota.montoPagado);
+        pagado = {};
+        for (const [clave, debido] of [['comision', comision], ['seguro', seguro], ['interes', interes], ['capital', capital]]) {
+          pagado[clave] = Math.min(resto, debido);
+          resto -= pagado[clave];
+        }
+      }
+      return { capital: Math.max(capital - pagado.capital, 0) / 100, interes: Math.max(interes - pagado.interes, 0) / 100 };
+    };
+
     const cuotasPrestamoConsolidadas = cuotasPrestamo.map((cuota) => {
       const prestamo = cuota.prestamo;
+      const pendienteComponentes = pendientePorComponente(cuota);
       const montoPagado = Number(cuota.montoPagado || 0);
       const saldoPendiente = Math.round((Number(cuota.montoTotal) - montoPagado) * 100) / 100;
       return {
@@ -1514,6 +1538,8 @@ const listarPendientes = async (filtros = {}) => {
           montoSeguro: cuota.montoSeguro,
           montoMora: cuota.montoMora,
           estadoCuotaId: cuota.estadoCuotaId,
+          pendienteCapital: pendienteComponentes.capital,
+          pendienteInteres: pendienteComponentes.interes,
         },
       };
     });

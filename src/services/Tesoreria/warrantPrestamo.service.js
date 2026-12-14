@@ -90,7 +90,7 @@ export async function armarAsientoInteresesNoDevengados(tx, { prestamo, ctx, ing
  * @param {Function} args.obtenerCuentaPorCodigo Busca una cuenta del plan por código (inyectada para evitar el import circular)
  * @returns {Promise<Object|null>} Parámetros para `crearAsiento`, o null si el pago no cubre interés (solo comisión/seguro)
  */
-export async function armarAsientoDevengoIntereses(tx, { prestamo, ctx, egreso, montoInteres, numerosCuota, obtenerCuentaPorCodigo }) {
+export async function armarAsientoDevengoIntereses(tx, { prestamo, ctx, egreso, montoInteres, numerosCuota, obtenerCuentaPorCodigo, etiqueta = "WARRANT" }) {
   if (!(montoInteres > 0)) return null;
 
   const [cuentaGastoIntereses, cuentaInteresesNoDevengados] = await Promise.all([
@@ -108,7 +108,7 @@ export async function armarAsientoDevengoIntereses(tx, { prestamo, ctx, egreso, 
       },
     ],
     lineasHaber: [{ cuentaId: cuentaInteresesNoDevengados.id, monto: montoInteres, entidadComercialId: ctx.entidadPrestamista }],
-    glosa: `POR EL DEVENGO DE LOS INTERESES DEL WARRANT ${prestamo.banco.nombre} - PRESTAMO ${prestamo.numeroPrestamo} CUOTA(S) ${numerosCuota}`,
+    glosa: `POR EL DEVENGO DE LOS INTERESES DEL ${etiqueta} ${prestamo.banco.nombre} - PRESTAMO ${prestamo.numeroPrestamo} CUOTA(S) ${numerosCuota}`,
   };
 }
 

@@ -14,6 +14,7 @@ import { SUBMODULO_ORIGEN } from "../../utils/submodulos.constants.js";
 import { entidadDeBanco } from "../../utils/entidadBanco.js";
 import { CUENTAS_WARRANT, esPrestamoWarrant } from "../../utils/warrant.constants.js";
 import { armarAsientoInteresesNoDevengados, armarAsientoDevengoIntereses } from "./warrantPrestamo.service.js";
+import { saldoProvision, claveProvision } from "./provisionInteresFactoring.service.js";
 import { prepararDesembolsoFactoring, registrarDesembolsoFactoring, recomprarFacturasPorPagoCuota } from "./factoringPrestamo.service.js";
 
 /**
@@ -429,8 +430,8 @@ const obtenerCuentaCapital = async (tx, prestamo, operacion, esMonedaNacional) =
   if (esPrestamoWarrant(prestamo)) {
     // [CASO E] WARRANT: desembolso y pago van a 454915 / 454916 (ver warrant.constants.js)
     codigos = CUENTAS_WARRANT.prestamo;
-  } else if (prestamo.tipoPrestamo?.esFactoring) {
-    // [CASO B] FACTORING
+  } else if (prestamo.tipoPrestamo?.esFactoring && !prestamo.tipoPrestamo?.esFactoringCompras) {
+    // [CASO B] FACTORING (el factoring indirecto de compras es el CASO D aunque su tipo tenga también marcado esFactoring)
     codigos = operacion === "DESEMBOLSO" ? CUENTAS_CAPITAL.FACTORING_INGRESO : CUENTAS_CAPITAL.FACTORING_PAGO;
   } else if (prestamo.tipoPrestamo?.esFactoringCompras) {
     // [CASO D] FACTORING INDIRECTO (COMPRAS): se paga el capital de la deuda de factoring (421203), no un préstamo
@@ -601,7 +602,9 @@ const traducirErrorPrisma = (err, mensaje) => {
 // ════════════════════════════════════════════════════════════
 /**
  * @param {Object} datos
- * @param {Array<{cuotaPrestamoId:number, monto:number, mora?:number}>} datos.items - Cuotas de UN
+ * @param {Array<{cuotaPrestamoId:number, monto:number, mora?:number, aplicarA?:'AUTO'|'CAPITAL'|'INTERES'}>} datos.items - Cuotas de UN
+ *        `aplicarA`: AUTO (orden comisión, seguro, interés, capital), CAPITAL (solo capital) o INTERES (solo interés). En un FACTORING
+ *        con interés DIFERIDO (Continental), INTERES es el cargo REAL del banco: `monto` pasa a ser el interés exacto de la cuota.
  *        mismo préstamo. `monto` = lo que se paga de la cuota (puede ser parcial); `mora` = mora
  *        cobrada en esta operación (no forma parte del monto de la cuota)
  * @param {string|Date} datos.fechaPago
@@ -693,6 +696,43 @@ const procesarPagoCuotas = async (datos) => {
           throw new ValidationError(`El préstamo ${prestamo.numeroPrestamo} no admite pagos en su estado actual`);
         }
 
+        // APLICAR A: el pago puede ir a capital e interés en el orden de siempre (AUTO), solo al capital o solo al interés. Por eso lo ya pagado se lleva
+        // por COMPONENTE desde los pagos registrados (no basta el total pagado de la cuota). Las cuotas antiguas sin detalle por componente conservan el
+        // criterio anterior (todo lo pagado se imputó en el orden comisión, seguro, interés y capital).
+        const aplicaciones = items.map((it) => {
+          const modo = String(it.aplicarA || "AUTO").toUpperCase();
+          if (!["AUTO", "CAPITAL", "INTERES"].includes(modo)) {
+            throw new ValidationError(`"Aplicar a" debe ser AUTO, CAPITAL o INTERES (recibido: ${it.aplicarA}).`);
+          }
+          return modo;
+        });
+        const pagosPrevios = await tx.pagoCuotaPrestamo.findMany({
+          where: { cuotaPrestamoId: { in: cuotas.map((c) => c.id) } },
+          select: { cuotaPrestamoId: true, montoCapital: true, montoInteres: true, montoSeguro: true, montoComision: true },
+        });
+        const pagadoComponentes = cuotas.map((c) => {
+          const filas = pagosPrevios.filter((p) => Number(p.cuotaPrestamoId) === Number(c.id));
+          const suma = (campo) => filas.reduce((acc, p) => acc + aCentimos(p[campo]), 0n);
+          const porFilas = { comision: suma("montoComision"), seguro: suma("montoSeguro"), interes: suma("montoInteres"), capital: suma("montoCapital") };
+          const totalFilas = porFilas.comision + porFilas.seguro + porFilas.interes + porFilas.capital;
+          return totalFilas === aCentimos(c.montoPagado) ? porFilas : imputarPago(componentesDebidos(c), aCentimos(c.montoPagado));
+        });
+
+        // FACTORING DE INTERÉS DIFERIDO (Continental): el banco deposita el bruto y carga el interés días después, con un importe que solo se conoce
+        // al cargarse. Registrar ese cargo ("Solo interés") fija el interés REAL de la cuota: el monto indicado reemplaza al aproximado del cronograma.
+        const esFactoringDiferido = Boolean(prestamo.tipoPrestamo?.esFactoring) && !prestamo.tipoPrestamo?.esFactoringCompras && prestamo.interesDescontado === false;
+        for (let i = 0; i < cuotas.length; i++) {
+          if (aplicaciones[i] !== "INTERES" || !esFactoringDiferido) continue;
+          const c = cuotas[i];
+          const interesReal = pagadoComponentes[i].interes + montosCent[i];
+          const delta = interesReal - aCentimos(c.montoInteres);
+          if (delta === 0n) continue;
+          const montoTotalNuevo = aCentimos(c.montoTotal) + delta;
+          await tx.cuotaPrestamo.update({ where: { id: c.id }, data: { montoInteres: deCentimos(interesReal), montoTotal: deCentimos(montoTotalNuevo) } });
+          c.montoInteres = deCentimos(interesReal);
+          c.montoTotal = deCentimos(montoTotalNuevo);
+        }
+
         const pagadoPreviaCent = [];
         const debidos = cuotas.map((c, i) => {
           if (Number(c.estadoCuotaId) === ESTADO_CUOTA_PRESTAMO.PAGADO || c.saldoInicialPagada) {
@@ -729,19 +769,39 @@ const procesarPagoCuotas = async (datos) => {
           comision,
           tipoCambio: datos.tipoCambio,
         });
-        const esFactoring = Boolean(prestamo.tipoPrestamo?.esFactoring);
+        // El factoring INDIRECTO (compras) es el CASO D aunque su tipo de préstamo tenga también marcado esFactoring: no se recompran facturas de venta
+        const esFactoring = Boolean(prestamo.tipoPrestamo?.esFactoring) && !prestamo.tipoPrestamo?.esFactoringCompras;
         const esWarrant = esPrestamoWarrant(prestamo);
+        // [CASO D] FACTORING INDIRECTO (COMPRAS): el interés que cobra el banco se paga junto con el capital contra INTERESES NO DEVENGADOS (373101) y
+        // se devenga a gasto (673111) con un asiento sin caja generado en el mismo pago, igual que el Warrant
+        const esFactoringCompras = Boolean(prestamo.tipoPrestamo?.esFactoringCompras);
 
         // Imputación de lo pagado en ESTA operación a cada componente (nuevo acumulado - ya imputado)
         const imputaciones = cuotas.map((c, i) => {
-          const antes = imputarPago(debidos[i], pagadoPreviaCent[i]);
-          const despues = imputarPago(debidos[i], pagadoPreviaCent[i] + montosCent[i]);
-          return {
-            comision: despues.comision - antes.comision,
-            seguro: despues.seguro - antes.seguro,
-            interes: despues.interes - antes.interes,
-            capital: despues.capital - antes.capital,
-          };
+          const pendiente = {};
+          for (const clave of ORDEN_IMPUTACION) {
+            const falta = debidos[i][clave] - pagadoComponentes[i][clave];
+            pendiente[clave] = falta > 0n ? falta : 0n;
+          }
+          const ceros = { comision: 0n, seguro: 0n, interes: 0n, capital: 0n };
+          if (aplicaciones[i] === "CAPITAL") {
+            if (montosCent[i] > pendiente.capital) {
+              throw new ValidationError(
+                `El monto de la cuota ${c.numeroCuota} (${deCentimos(montosCent[i])}) supera su capital pendiente (${deCentimos(pendiente.capital)}). Para pagar también el interés elija "Solo interés" o "Capital e interés".`,
+              );
+            }
+            return { ...ceros, capital: montosCent[i] };
+          }
+          if (aplicaciones[i] === "INTERES") {
+            if (montosCent[i] > pendiente.interes) {
+              throw new ValidationError(
+                `El monto de la cuota ${c.numeroCuota} (${deCentimos(montosCent[i])}) supera su interés pendiente (${deCentimos(pendiente.interes)}). Para pagar capital elija "Solo capital" o "Capital e interés".`,
+              );
+            }
+            return { ...ceros, interes: montosCent[i] };
+          }
+          // AUTO: orden de siempre sobre lo que aún falta de cada componente
+          return imputarPago(pendiente, montosCent[i]);
         });
 
         // Cada cuenta solo se exige si algún componente de la operación la usa
@@ -753,7 +813,9 @@ const procesarPagoCuotas = async (datos) => {
           usa("interes")
             ? esWarrant
               ? obtenerCuentaCapital(tx, prestamo, "PAGO_CUOTA", ctx.esMonedaNacional)
-              : obtenerCuentaPorCodigo(tx, CODIGOS_CUENTAS_CONTABLES.INTERESES)
+              : esFactoringCompras
+                ? obtenerCuentaPorCodigo(tx, CUENTAS_WARRANT.interesesNoDevengados)
+                : obtenerCuentaPorCodigo(tx, CODIGOS_CUENTAS_CONTABLES.INTERESES)
             : null,
           usa("seguro") ? obtenerCuentaPorCodigo(tx, CODIGOS_CUENTAS_CONTABLES.PRIMA_SEGURO) : null,
           morasCent.some((m) => m > 0n) ? obtenerCuentaPorCodigo(tx, CODIGOS_CUENTAS_CONTABLES.INTERESES_MORATORIOS) : null,
@@ -822,7 +884,17 @@ const procesarPagoCuotas = async (datos) => {
         // ════════════════════════════════════════════════════════════
         const distribucion = [];
         const lineasDebe = [];
-        const nuevaLinea = (cuenta, montoCent, cuota, concepto) => {
+        // PROVISIÓN DEL INTERÉS (factoring de interés diferido): si a fin de mes se provisionó el interés, el cargo real del banco primero consume esa
+        // provisión (Debe a su cuenta de pasivo, con su mismo documento origen) y solo la diferencia va al gasto 673111
+        let provisionDisponible = null;
+        if (esFactoringDiferido && imputaciones.some((imp) => imp.interes > 0n)) {
+          const saldo = await saldoProvision(tx, prestamo);
+          if (saldo) {
+            const cuentaProvision = await tx.planCuentasContable.findUnique({ where: { id: saldo.cuentaId } });
+            provisionDisponible = { cuenta: cuentaProvision, centimos: saldo.saldoCent };
+          }
+        }
+        const nuevaLinea = (cuenta, montoCent, cuota, concepto, claveDocumento = null) => {
           if (montoCent <= 0n) return;
           lineasDebe.push({
             cuentaId: cuenta.id,
@@ -833,7 +905,7 @@ const procesarPagoCuotas = async (datos) => {
             procesoId: cuota.id,
             glosa: `${concepto} cuota ${cuota.numeroCuota} préstamo ${prestamo.numeroPrestamo}`,
             documento: {
-              numeroDocumentoOrigen: `${prestamo.numeroPrestamo}-C${cuota.numeroCuota}`,
+              numeroDocumentoOrigen: claveDocumento || `${prestamo.numeroPrestamo}-C${cuota.numeroCuota}`,
               fechaDocumentoOrigen: cuota.fechaVencimiento,
               fechaVenceDocumentoOrigen: cuota.fechaVencimiento,
             },
@@ -894,7 +966,14 @@ const procesarPagoCuotas = async (datos) => {
           // Líneas del DEBE de esta cuota. El capital va a 451 [CASO A] o 454 [CASO B]
           // (ya resuelto en cuentaCapital); el resto de conceptos es común a ambos casos
           nuevaLinea(cuentaCapital, imputaciones[i].capital, cuota, "Capital");
-          nuevaLinea(cuentaInteres, imputaciones[i].interes, cuota, "Interés");
+          let interesPorGastar = imputaciones[i].interes;
+          if (provisionDisponible && provisionDisponible.centimos > 0n && interesPorGastar > 0n) {
+            const consumido = interesPorGastar < provisionDisponible.centimos ? interesPorGastar : provisionDisponible.centimos;
+            nuevaLinea(provisionDisponible.cuenta, consumido, cuota, "Interés provisionado", claveProvision(prestamo));
+            provisionDisponible.centimos -= consumido;
+            interesPorGastar -= consumido;
+          }
+          nuevaLinea(cuentaInteres, interesPorGastar, cuota, "Interés");
           nuevaLinea(cuentaSeguro, imputaciones[i].seguro, cuota, "Prima de seguro");
           nuevaLinea(cuentaComisionCuota, imputaciones[i].comision, cuota, "Comisión de mantenimiento");
           nuevaLinea(cuentaMora, morasCent[i], cuota, "Mora");
@@ -960,7 +1039,7 @@ const procesarPagoCuotas = async (datos) => {
         // Aquí, por el interés que ESTE pago cubre, se reconoce el gasto y se descarga 373101.
         // No mueve caja: el asiento se liga al mismo egreso, así la reversión lo elimina con la operación.
         // Un pago que solo cubre comisión/seguro (interés = 0) no genera devengo.
-        if (esWarrant) {
+        if (esWarrant || esFactoringCompras) {
           const interesDevengado = deCentimos(imputaciones.reduce((suma, imp) => suma + imp.interes, 0n));
           const asientoDevengo = await armarAsientoDevengoIntereses(tx, {
             prestamo,
@@ -969,6 +1048,7 @@ const procesarPagoCuotas = async (datos) => {
             montoInteres: interesDevengado,
             numerosCuota,
             obtenerCuentaPorCodigo,
+            etiqueta: esWarrant ? "WARRANT" : "FACTORING INDIRECTO",
           });
           if (asientoDevengo) asientos.push(await crearAsiento({ ...paramsAsiento, ...asientoDevengo }));
         }
@@ -1406,6 +1486,64 @@ const sincronizarAdjuntosOperacion = async (pagoId) => {
 };
 
 /**
+ * AVISO DE INTERESES POR CARGAR: factorings de interés DIFERIDO (Continental) cuyo banco aún no cargó el interés de alguna factura. El monto del
+ * cronograma es solo aproximado; el real se registra con "Solo interés" cuando el banco lo carga. Una cuota deja de avisar al registrarse su cargo.
+ * Se marca vencida la cuota que ya pasó su vencimiento sin cargo registrado.
+ */
+const interesesFactoringPendientes = async ({ empresaId } = {}) => {
+  try {
+    const cuotas = await prisma.cuotaPrestamo.findMany({
+      where: {
+        saldoInicialPagada: false,
+        prestamo: {
+          interesDescontado: false,
+          tipoPrestamo: { esFactoring: true },
+          estadoId: { in: ESTADOS_PRESTAMO_OPERABLES },
+          ...(empresaId ? { empresaId: Number(empresaId) } : {}),
+        },
+      },
+      include: {
+        pagos: { select: { montoInteres: true } },
+        prestamo: { include: { banco: { select: { nombre: true } }, moneda: { select: { simbolo: true } } } },
+      },
+      orderBy: [{ prestamoBancarioId: "asc" }, { numeroCuota: "asc" }],
+    });
+    const hoy = new Date();
+    const porPrestamo = new Map();
+    for (const c of cuotas) {
+      const interesCargado = c.pagos.reduce((a, p) => a + aCentimos(p.montoInteres), 0n);
+      if (interesCargado > 0n) continue;
+      const clave = String(c.prestamoBancarioId);
+      const grupo = porPrestamo.get(clave) || {
+        prestamoId: c.prestamo.id,
+        empresaId: c.prestamo.empresaId,
+        monedaId: c.prestamo.monedaId,
+        numeroPrestamo: c.prestamo.numeroPrestamo,
+        banco: c.prestamo.banco?.nombre || "",
+        simbolo: c.prestamo.moneda?.simbolo || "",
+        fechaDesembolso: c.prestamo.fechaDesembolso,
+        cuotas: 0,
+        interesAproximado: 0,
+        vencidas: 0,
+      };
+      grupo.cuotas += 1;
+      grupo.interesAproximado = redondear2(grupo.interesAproximado + Number(c.montoInteres || 0));
+      if (new Date(c.fechaVencimiento) < hoy) grupo.vencidas += 1;
+      porPrestamo.set(clave, grupo);
+    }
+    // Lo provisionado de cada préstamo (monto que se consumirá al registrar el cargo del banco)
+    const lista = [...porPrestamo.values()];
+    for (const g of lista) {
+      const saldo = await saldoProvision(prisma, { numeroPrestamo: g.numeroPrestamo, empresaId: g.empresaId, monedaId: g.monedaId });
+      g.provisionado = Number(saldo?.saldoCent || 0n) / 100;
+    }
+    return lista;
+  } catch (err) {
+    return traducirErrorPrisma(err, "Error de base de datos al consultar los intereses de factoring por cargar");
+  }
+};
+
+/**
  * Elimina un asiento del flujo anterior de un préstamo aprobado que aún no se desembolsó, para que el desembolso
  * actual (caja + asiento) no duplique la contabilidad. Solo se elimina si el asiento sigue PENDIENTE y el préstamo
  * no tiene movimiento de caja de desembolso; la decisión es siempre del usuario.
@@ -1448,6 +1586,7 @@ const eliminarAsientoPrevioDesembolso = async ({ prestamoId, asientoId, usuarioI
 };
 
 export default {
+  interesesFactoringPendientes,
   procesarPagoCuotas,
   procesarDesembolso,
   sincronizarAdjuntosOperacion,

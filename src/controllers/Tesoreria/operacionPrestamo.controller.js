@@ -2,6 +2,7 @@ import operacionPrestamoService from "../../services/Tesoreria/operacionPrestamo
 import factoringPrestamoService from "../../services/Tesoreria/factoringPrestamo.service.js";
 import factoringIndirectoService from "../../services/Tesoreria/factoringIndirectoPrestamo.service.js";
 import toJSONBigInt from "../../utils/toJSONBigInt.js";
+import provisionInteresService from "../../services/Tesoreria/provisionInteresFactoring.service.js";
 
 /**
  * Operaciones de caja del préstamo bancario (especializadas).
@@ -92,6 +93,42 @@ export async function enlazarInteresCuotaFactoringIndirecto(req, res, next) {
 // ════════════════════════════════════════════════════════════
 
 /** Facturas (CxC) que se pueden entregar a un factoring. Query: empresaId, monedaId */
+/** Provisión del interés de un factoring de interés diferido (sin caja) */
+export async function registrarProvisionInteres(req, res, next) {
+  try {
+    const data = await provisionInteresService.registrarProvision({ ...req.body, usuarioId: req.user?.id ? Number(req.user.id) : req.body?.usuarioId });
+    res.status(201).json({ success: true, data: toJSONBigInt(data) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function listarProvisionesInteres(req, res, next) {
+  try {
+    res.json({ success: true, data: toJSONBigInt(await provisionInteresService.listarProvisiones(Number(req.params.prestamoId))) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function anularProvisionInteres(req, res, next) {
+  try {
+    res.json({ success: true, data: toJSONBigInt(await provisionInteresService.anularProvision({ asientoId: Number(req.params.asientoId) })) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** Factorings de interés diferido con intereses por cargar (aviso de Tesorería). Query: empresaId */
+export async function interesesFactoringPendientes(req, res, next) {
+  try {
+    const data = await operacionPrestamoService.interesesFactoringPendientes(req.query);
+    res.json({ success: true, data: toJSONBigInt(data) });
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function facturasFactoringDisponibles(req, res, next) {
   try {
     const data = await factoringPrestamoService.listarFacturasDisponibles(req.query);
