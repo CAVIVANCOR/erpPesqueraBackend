@@ -168,7 +168,8 @@ export async function construirCuotasDeFacturas(db, { prestamo, items, tipo, pre
     if (estadosInvalidos.includes(Number(factura.estadoId))) throw new ValidationError(`La factura ${etiqueta} está anulada o ya fue canjeada.`);
     if (num(factura.montoPagado) > 0) throw new ValidationError(`La factura ${etiqueta} ya tiene ${verbo} registrados: solo se financian facturas sin ${verbo}.`);
     if (num(factura.saldoPendiente) <= 0) throw new ValidationError(`La factura ${etiqueta} no tiene saldo pendiente.`);
-    if (!esVentas && (factura.tieneDetraccion || factura.tieneRetencion || factura.tienePercepcion)) {
+    // Una cesión de factoring entre empresas relacionadas (item.esCesion) puede incluir facturas con detracción/retención: el banco financia solo el capital indicado
+    if (!esVentas && !item.esCesion && (factura.tieneDetraccion || factura.tieneRetencion || factura.tienePercepcion)) {
       throw new ValidationError(`La factura ${etiqueta} tiene detracción, retención o percepción: su pago tiene un tratamiento propio y no puede entrar a un factoring.`);
     }
     const otra = yaUsadas.find((c) => String(esVentas ? c.cuentaPorCobrarId : c.cuentaPorPagarId) === String(factura.id));
@@ -184,9 +185,10 @@ export async function construirCuotasDeFacturas(db, { prestamo, items, tipo, pre
     // Compras: la cuota es siempre el saldo completo de la factura.
     const saldoFactura = r2(factura.saldoPendiente);
     let capital = saldoFactura;
-    if (esVentas) {
+    // En compras solo una cesión entre relacionadas puede financiar menos que el saldo (lo cedido por la empresa que hizo el factoring)
+    if (esVentas || item.esCesion) {
       const hayCapital = item.montoCapital !== undefined && item.montoCapital !== null && item.montoCapital !== "";
-      capital = hayCapital ? r2(item.montoCapital) : r2(Math.max(0, saldoFactura - montoNoFinanciable(factura)));
+      capital = hayCapital ? r2(item.montoCapital) : esVentas ? r2(Math.max(0, saldoFactura - montoNoFinanciable(factura))) : saldoFactura;
       if (!(capital > 0)) {
         throw new ValidationError(`El capital financiado de la factura ${etiqueta} debe ser mayor a cero: indique el importe que paga el banco.`);
       }

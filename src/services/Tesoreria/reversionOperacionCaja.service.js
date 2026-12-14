@@ -18,6 +18,7 @@ import prestamoRelacionadoService from "./prestamoRelacionado.service.js";
 import prestamoEntidadService from "./prestamoEntidad.service.js";
 import { listarCobrosCruce } from "./prestamoPersonalTesoreria.service.js";
 import { recalcularLetra } from "./pagoLetraCambioEspecializado.service.js";
+import cesionFactoringService from "./cesionFactoringRelacionada.service.js";
 import { revertirRefinanciacion } from "./letraCambioRefinanciacion.service.js";
 import { obtenerIdTipoPorRolSinValidar } from "./tipoMovimientoSistema.service.js";
 import { recalcularPrestamo as recalcularPrestamoPersonal } from "./prestamoPersonalTesoreria.service.js";
@@ -734,7 +735,10 @@ async function analizar(db, ctx) {
       numeroPrestamo: prestamo.numeroPrestamo,
       accion: "El desembolso se anula: el préstamo vuelve a APROBADO y reaparece como desembolso pendiente",
     });
+    // Factoring con facturas a una empresa del grupo: si la deudora ya aceptó la cesión, hay que revertir primero esa aceptación
+    bloqueos.push(...(await cesionFactoringService.bloqueosReversionCedente(db, prestamo)));
   }
+  avisos.push(...(await cesionFactoringService.avisosReversion(db, { prestamosCedente: ctx.prestamosDesembolso, prestamosDeudor: ctx.prestamosCanje })));
 
   // ── Factoring indirecto (compras): el desembolso sin caja se revierte completo y solo si no hay pagos de cuotas ──
   for (const prestamo of ctx.prestamosCanje) {
@@ -1223,6 +1227,15 @@ export async function ejecutarReversion(tx, { motivo, usuarioId, ...parametros }
   for (const doc of plan.documentosGasto || []) {
     if (doc.bloqueos.length > 0) continue;
     documentosGastoRevertidos.push(await revertirOrdenCompra(doc.ordenCompraId, usuarioId, tx));
+  }
+
+  // 10. Cesiones de factoring entre empresas relacionadas: se anulan las pendientes de la cedente y la cesión de la deudora vuelve a PENDIENTE.
+  //     Va al final: el préstamo que creó la aceptación solo se puede eliminar cuando ya no tiene pagos de canje ni asientos.
+  for (const prestamo of ctx.prestamosDesembolso) {
+    await cesionFactoringService.anularPorReversionCedente(tx, prestamo.id, motivo, usuarioId);
+  }
+  for (const prestamo of ctx.prestamosCanje) {
+    await cesionFactoringService.devolverAPendientePorReversionDeudora(tx, prestamo.id);
   }
 
   // Informativo: no se borra ningún archivo (algunos comprobantes son el PDF de la PreFactura u OC)

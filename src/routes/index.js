@@ -304,6 +304,7 @@ import prestamoRelacionadoRoutes from './Tesoreria/prestamoRelacionado.routes.js
 import letraCambioOperacionRoutes from './Tesoreria/letraCambioOperacion.routes.js';
 import prestamoEntidadRoutes from './Tesoreria/prestamoEntidad.routes.js';
 import gastoBancarioRoutes from './Tesoreria/gastoBancario.routes.js';
+import cesionFactoringRoutes from './Tesoreria/cesionFactoring.routes.js';
 
 
 const router = express.Router();
@@ -747,6 +748,7 @@ router.use('/tesoreria/conciliacion-bancaria', conciliacionBancariaRoutes);
 router.use('/tesoreria/prestamos-bancarios', prestamoBancarioRoutes);
 router.use('/tesoreria/cuotas-prestamo', cuotaPrestamoRoutes);
 router.use('/tesoreria/operaciones-prestamo', operacionPrestamoRoutes);
+router.use('/tesoreria/cesiones-factoring', cesionFactoringRoutes);
 router.use('/tesoreria/pagos-cuota-prestamo', pagoCuotaPrestamoRoutes);
 router.use('/tesoreria/tareas-automaticas', tareasAutomaticasRoutes);
 router.use('/tesoreria/garantias-prestamo', garantiaPrestamoRoutes);

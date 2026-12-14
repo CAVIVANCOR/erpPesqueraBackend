@@ -86,7 +86,7 @@ export async function prepararDesembolsoFactoring(tx, { prestamo, ctx, datos }) 
   }
   const facturas = await tx.cuentaPorCobrar.findMany({
     where: { id: { in: ids } },
-    include: { cliente: { select: { id: true, razonSocial: true } }, preFactura: { select: { numeroDocumento: true, numeroDocumentoFinal: true } } },
+    include: { cliente: { select: { id: true, razonSocial: true, numeroDocumento: true } }, preFactura: { select: { numeroDocumento: true, numeroDocumentoFinal: true } } },
     orderBy: { id: "asc" },
   });
   if (facturas.length !== ids.length) throw new NotFoundError("Alguna de las facturas seleccionadas no existe.");

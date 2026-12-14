@@ -32,150 +32,160 @@ const manejarError = (err, accion) => {
 };
 
 /** Registra el desembolso sin caja: canjea cada factura de compra por su cuota del factoring. */
-export async function desembolsarFactoringIndirecto({ prestamoBancarioId, fechaDesembolso, tipoCambio, usuarioId }) {
+export async function desembolsarFactoringIndirecto(datos) {
   try {
+    const { prestamoBancarioId, fechaDesembolso } = datos;
     if (!prestamoBancarioId) throw new ValidationError("Seleccione el préstamo de factoring indirecto.");
     if (!fechaDesembolso || Number.isNaN(new Date(fechaDesembolso).getTime())) throw new ValidationError("Indique la fecha del desembolso (canje de las facturas).");
-    const fecha = new Date(fechaDesembolso);
-
-    return await prisma.$transaction(
-      async (tx) => {
-        await tx.$queryRaw`SELECT id FROM "PrestamoBancario" WHERE id = ${BigInt(prestamoBancarioId)} FOR UPDATE`;
-        const prestamo = await tx.prestamoBancario.findUnique({
-          where: { id: BigInt(prestamoBancarioId) },
-          include: {
-            banco: { select: { id: true, nombre: true, enlaceEntidadComercialId: true } },
-            tipoPrestamo: { select: { esFactoringCompras: true } },
-            empresa: { select: { razonSocial: true } },
-            cuotas: { orderBy: { numeroCuota: "asc" } },
-          },
-        });
-        if (!prestamo) throw new NotFoundError("Préstamo bancario no encontrado.");
-        if (!prestamo.tipoPrestamo?.esFactoringCompras) throw new ValidationError(`El préstamo ${prestamo.numeroPrestamo} no es de factoring indirecto (compras).`);
-        if (prestamo.esSaldoInicial) throw new ValidationError("Un préstamo de saldo inicial no tiene desembolso que registrar.");
-        if (Number(prestamo.estadoId) !== ESTADO_PRESTAMO_BANCARIO.APROBADO) {
-          throw new ValidationError(`El préstamo ${prestamo.numeroPrestamo} no admite desembolso en su estado actual (debe estar APROBADO): ya fue desembolsado o está anulado.`);
-        }
-        const entidadBanco = entidadDeBanco(prestamo.banco);
-        if (!entidadBanco) {
-          throw new ValidationError(`El banco ${prestamo.banco.nombre} no tiene entidad comercial enlazada: enlácela en Bancos para registrar el desembolso.`);
-        }
-        const cuotas = prestamo.cuotas.filter((c) => c.cuentaPorPagarId);
-        if (cuotas.length === 0 || cuotas.length !== prestamo.cuotas.length) {
-          throw new ValidationError(`Las cuotas del préstamo ${prestamo.numeroPrestamo} deben corresponder cada una a una factura de compra: edite el préstamo y agregue sus facturas.`);
-        }
-
-        const facturas = await tx.cuentaPorPagar.findMany({
-          where: { id: { in: cuotas.map((c) => c.cuentaPorPagarId) } },
-          include: { proveedor: { select: { id: true, razonSocial: true } }, ordenCompra: { select: { numeroDocumento: true, numeroDocumentoFinal: true } } },
-        });
-        const extranjera = Number(prestamo.monedaId) !== MONEDA_SOLES;
-        const tc = extranjera ? num(tipoCambio) : 1;
-        if (extranjera && !(tc > 0)) throw new ValidationError("Ingrese el tipo de cambio de la fecha del desembolso para convertir el asiento a soles.");
-        const aSoles = (monto) => (extranjera ? r2(monto * tc) : r2(monto));
-
-        // Revalidación: las facturas pudieron cambiar desde que se creó el préstamo
-        for (const cuota of cuotas) {
-          const f = facturas.find((x) => String(x.id) === String(cuota.cuentaPorPagarId));
-          if (!f) throw new NotFoundError(`La factura de la cuota ${cuota.numeroCuota} ya no existe.`);
-          const etiqueta = etiquetaFactura(f);
-          if ([ESTADO_CUENTA_POR_PAGAR.ANULADO, ESTADO_CUENTA_POR_PAGAR.CANJEADO].includes(Number(f.estadoId))) {
-            throw new ValidationError(`La factura ${etiqueta} (cuota ${cuota.numeroCuota}) está anulada o ya fue canjeada.`);
-          }
-          if (num(f.montoPagado) > 0) throw new ValidationError(`La factura ${etiqueta} (cuota ${cuota.numeroCuota}) ya tiene pagos registrados: no puede canjearse.`);
-          if (Number(f.monedaId) !== Number(prestamo.monedaId)) throw new ValidationError(`La factura ${etiqueta} está en otra moneda que el préstamo.`);
-          if (Math.abs(num(f.saldoPendiente) - num(cuota.montoCapital)) > 0.009) {
-            throw new ValidationError(
-              `La factura ${etiqueta} cambió de saldo (cuota ${num(cuota.montoCapital).toFixed(2)} / factura ${num(f.saldoPendiente).toFixed(2)}): edite las cuotas del préstamo antes de desembolsar.`,
-            );
-          }
-        }
-
-        const k = etiquetaMoneda(prestamo.monedaId);
-        const cuenta = await obtenerCuentas(tx, [CUENTAS_FACTORING_COMPRAS.facturasPorPagar[k], CUENTAS_FACTORING_COMPRAS.facturasFactoring[k]]);
-        const periodo = await obtenerPeriodoAbierto(tx, prestamo.empresaId, fecha, prestamo.empresa.razonSocial);
-        const submodulo = await tx.submoduloSistema.findFirst({ where: { nombreModeloOrigen: "PagoCuentaPorPagar", activo: true } });
-        if (!submodulo) throw new ValidationError('No existe el submódulo "PagoCuentaPorPagar" para registrar el asiento del canje.');
-        const medio = await obtenerMedioPagoCanje(tx, MEDIO_PAGO_FACTORING);
-        const personalId = await obtenerPersonalDeUsuario(tx, usuarioId);
-        const correlativo = await correlativoService.generarCorrelativo(prestamo.empresaId, tx);
-
-        const detalle = [];
-        const asientos = [];
-        let total = 0;
-        for (const cuota of cuotas) {
-          const f = facturas.find((x) => String(x.id) === String(cuota.cuentaPorPagarId));
-          const etiqueta = etiquetaFactura(f);
-          const saldo = num(f.saldoPendiente);
-
-          const pago = await tx.pagoCuentaPorPagar.create({
-            data: {
-              cuentaPorPagarId: f.id,
-              empresaId: f.empresaId,
-              fechaPago: fecha,
-              montoPagado: 0,
-              monedaPagoId: f.monedaId,
-              tipoCambio: tc,
-              montoAplicadoDeuda: saldo,
-              monedaDeudaId: f.monedaId,
-              medioPagoId: medio.id,
-              numeroOperacion: `FACTORING ${prestamo.numeroPrestamo}`.slice(0, 50),
-              movimientoCajaId: null,
-              observaciones: `Canje a factoring indirecto: préstamo ${prestamo.numeroPrestamo} - ${prestamo.banco.nombre} - factura ${etiqueta}`,
-              fechaContable: fecha,
-              periodoContableId: periodo.id,
-              creadoPor: personalId,
-              refOperacionEspecializadaMovCaja: correlativo,
-              prestamoBancarioId: prestamo.id,
-            },
-          });
-          const reclamo = await tx.cuentaPorPagar.updateMany({
-            where: { id: f.id, saldoPendiente: f.saldoPendiente },
-            data: { montoPagado: saldo, saldoPendiente: 0, estadoId: ESTADO_CUENTA_POR_PAGAR.CANJEADO },
-          });
-          if (reclamo.count !== 1) throw new ValidationError(`La factura ${etiqueta} fue modificada por otro usuario. Recargue e intente nuevamente.`);
-
-          const comun = { numeroDocumentoOrigen: etiqueta, fechaDocumentoOrigen: f.fechaEmision, fechaVenceDocumentoOrigen: cuota.fechaVencimiento };
-          const asiento = await crearAsientoLetra(tx, {
-            empresaId: prestamo.empresaId,
-            periodo,
-            fecha,
-            glosa: `CANJE A FACTORING INDIRECTO DE LA FACTURA ${etiqueta} - ${f.proveedor.razonSocial} - PRESTAMO ${prestamo.numeroPrestamo} - ${prestamo.banco.nombre}`,
-            tipoLibroId: TIPO_LIBRO.DIARIO,
-            submodulo,
-            procesoOrigenId: pago.id,
-            monedaId: prestamo.monedaId,
-            tipoCambio: tc,
-            totalCabecera: aSoles(saldo),
-            usuarioId,
-            lineas: [
-              { ...comun, planCuentaId: cuenta(CUENTAS_FACTORING_COMPRAS.facturasPorPagar[k]).id, debe: aSoles(saldo), haber: 0, debeME: extranjera ? saldo : null, haberME: null, entidadComercialId: f.proveedorId },
-              { ...comun, planCuentaId: cuenta(CUENTAS_FACTORING_COMPRAS.facturasFactoring[k]).id, debe: 0, haber: aSoles(saldo), debeME: null, haberME: extranjera ? saldo : null, entidadComercialId: entidadBanco },
-            ],
-          });
-          asientos.push(asiento);
-          total = r2(total + saldo);
-          detalle.push({ cuota: cuota.numeroCuota, factura: etiqueta, proveedor: f.proveedor.razonSocial, monto: saldo, pagoId: pago.id });
-        }
-
-        // El préstamo financia exactamente las facturas canjeadas
-        await tx.prestamoBancario.update({
-          where: { id: prestamo.id },
-          data: { estadoId: ESTADO_PRESTAMO_BANCARIO.DESEMBOLSADO, fechaDesembolso: fecha, montoDesembolsado: total, saldoCapital: total },
-        });
-        return {
-          prestamo: { id: prestamo.id, numeroPrestamo: prestamo.numeroPrestamo },
-          operacion: correlativo,
-          total,
-          facturas: detalle,
-          asientos: asientos.map((a) => ({ id: a.id, numeroAsiento: a.numeroAsiento, glosa: a.glosa, totalDebe: Number(a.totalDebe), totalHaber: Number(a.totalHaber) })),
-        };
-      },
-      { timeout: 60000 },
-    );
+    return await prisma.$transaction((tx) => desembolsarFactoringIndirectoEnTx(tx, datos), { timeout: 60000 });
   } catch (err) {
     manejarError(err, "desembolsar el factoring indirecto");
   }
+}
+
+/**
+ * Núcleo del desembolso, dentro de una transacción ya abierta: lo usa también la aceptación de una cesión entre empresas relacionadas, que crea el préstamo
+ * y lo desembolsa en una sola transacción. La cuota puede financiar solo una parte de la factura (cesión parcial): se canjea el capital de la cuota
+ * y el resto de la factura sigue por pagar a su proveedor.
+ */
+export async function desembolsarFactoringIndirectoEnTx(tx, { prestamoBancarioId, fechaDesembolso, tipoCambio, usuarioId }) {
+  const fecha = new Date(fechaDesembolso);
+  await tx.$queryRaw`SELECT id FROM "PrestamoBancario" WHERE id = ${BigInt(prestamoBancarioId)} FOR UPDATE`;
+  const prestamo = await tx.prestamoBancario.findUnique({
+    where: { id: BigInt(prestamoBancarioId) },
+    include: {
+      banco: { select: { id: true, nombre: true, enlaceEntidadComercialId: true } },
+      tipoPrestamo: { select: { esFactoringCompras: true } },
+      empresa: { select: { razonSocial: true } },
+      cuotas: { orderBy: { numeroCuota: "asc" } },
+    },
+  });
+  if (!prestamo) throw new NotFoundError("Préstamo bancario no encontrado.");
+  if (!prestamo.tipoPrestamo?.esFactoringCompras) throw new ValidationError(`El préstamo ${prestamo.numeroPrestamo} no es de factoring indirecto (compras).`);
+  if (prestamo.esSaldoInicial) throw new ValidationError("Un préstamo de saldo inicial no tiene desembolso que registrar.");
+  if (Number(prestamo.estadoId) !== ESTADO_PRESTAMO_BANCARIO.APROBADO) {
+    throw new ValidationError(`El préstamo ${prestamo.numeroPrestamo} no admite desembolso en su estado actual (debe estar APROBADO): ya fue desembolsado o está anulado.`);
+  }
+  const entidadBanco = entidadDeBanco(prestamo.banco);
+  if (!entidadBanco) {
+    throw new ValidationError(`El banco ${prestamo.banco.nombre} no tiene entidad comercial enlazada: enlácela en Bancos para registrar el desembolso.`);
+  }
+  const cuotas = prestamo.cuotas.filter((c) => c.cuentaPorPagarId);
+  if (cuotas.length === 0 || cuotas.length !== prestamo.cuotas.length) {
+    throw new ValidationError(`Las cuotas del préstamo ${prestamo.numeroPrestamo} deben corresponder cada una a una factura de compra: edite el préstamo y agregue sus facturas.`);
+  }
+
+  const facturas = await tx.cuentaPorPagar.findMany({
+    where: { id: { in: cuotas.map((c) => c.cuentaPorPagarId) } },
+    include: { proveedor: { select: { id: true, razonSocial: true } }, ordenCompra: { select: { numeroDocumento: true, numeroDocumentoFinal: true } } },
+  });
+  const extranjera = Number(prestamo.monedaId) !== MONEDA_SOLES;
+  const tc = extranjera ? num(tipoCambio) : 1;
+  if (extranjera && !(tc > 0)) throw new ValidationError("Ingrese el tipo de cambio de la fecha del desembolso para convertir el asiento a soles.");
+  const aSoles = (monto) => (extranjera ? r2(monto * tc) : r2(monto));
+
+  // Revalidación: las facturas pudieron cambiar desde que se creó el préstamo
+  for (const cuota of cuotas) {
+    const f = facturas.find((x) => String(x.id) === String(cuota.cuentaPorPagarId));
+    if (!f) throw new NotFoundError(`La factura de la cuota ${cuota.numeroCuota} ya no existe.`);
+    const etiqueta = etiquetaFactura(f);
+    if ([ESTADO_CUENTA_POR_PAGAR.ANULADO, ESTADO_CUENTA_POR_PAGAR.CANJEADO].includes(Number(f.estadoId))) {
+      throw new ValidationError(`La factura ${etiqueta} (cuota ${cuota.numeroCuota}) está anulada o ya fue canjeada.`);
+    }
+    if (num(f.montoPagado) > 0) throw new ValidationError(`La factura ${etiqueta} (cuota ${cuota.numeroCuota}) ya tiene pagos registrados: no puede canjearse.`);
+    if (Number(f.monedaId) !== Number(prestamo.monedaId)) throw new ValidationError(`La factura ${etiqueta} está en otra moneda que el préstamo.`);
+    if (num(cuota.montoCapital) > num(f.saldoPendiente) + 0.009) {
+      throw new ValidationError(
+        `La factura ${etiqueta} cambió de saldo (cuota ${num(cuota.montoCapital).toFixed(2)} / factura ${num(f.saldoPendiente).toFixed(2)}): edite las cuotas del préstamo antes de desembolsar.`,
+      );
+    }
+  }
+
+  const k = etiquetaMoneda(prestamo.monedaId);
+  const cuenta = await obtenerCuentas(tx, [CUENTAS_FACTORING_COMPRAS.facturasPorPagar[k], CUENTAS_FACTORING_COMPRAS.facturasFactoring[k]]);
+  const periodo = await obtenerPeriodoAbierto(tx, prestamo.empresaId, fecha, prestamo.empresa.razonSocial);
+  const submodulo = await tx.submoduloSistema.findFirst({ where: { nombreModeloOrigen: "PagoCuentaPorPagar", activo: true } });
+  if (!submodulo) throw new ValidationError('No existe el submódulo "PagoCuentaPorPagar" para registrar el asiento del canje.');
+  const medio = await obtenerMedioPagoCanje(tx, MEDIO_PAGO_FACTORING);
+  const personalId = await obtenerPersonalDeUsuario(tx, usuarioId);
+  const correlativo = await correlativoService.generarCorrelativo(prestamo.empresaId, tx);
+
+  const detalle = [];
+  const asientos = [];
+  let total = 0;
+  for (const cuota of cuotas) {
+    const f = facturas.find((x) => String(x.id) === String(cuota.cuentaPorPagarId));
+    const etiqueta = etiquetaFactura(f);
+    const saldoFactura = num(f.saldoPendiente);
+    // Se canjea el capital de la cuota (el saldo completo en un factoring normal; menos en una cesión parcial)
+    const saldo = num(cuota.montoCapital);
+
+    const pago = await tx.pagoCuentaPorPagar.create({
+      data: {
+        cuentaPorPagarId: f.id,
+        empresaId: f.empresaId,
+        fechaPago: fecha,
+        montoPagado: 0,
+        monedaPagoId: f.monedaId,
+        tipoCambio: tc,
+        montoAplicadoDeuda: saldo,
+        monedaDeudaId: f.monedaId,
+        medioPagoId: medio.id,
+        numeroOperacion: `FACTORING ${prestamo.numeroPrestamo}`.slice(0, 50),
+        movimientoCajaId: null,
+        observaciones: `Canje a factoring indirecto: préstamo ${prestamo.numeroPrestamo} - ${prestamo.banco.nombre} - factura ${etiqueta}`,
+        fechaContable: fecha,
+        periodoContableId: periodo.id,
+        creadoPor: personalId,
+        refOperacionEspecializadaMovCaja: correlativo,
+        prestamoBancarioId: prestamo.id,
+      },
+    });
+    const reclamo = await tx.cuentaPorPagar.updateMany({
+      where: { id: f.id, saldoPendiente: f.saldoPendiente },
+      data: {
+        montoPagado: r2(num(f.montoPagado) + saldo),
+        saldoPendiente: r2(saldoFactura - saldo),
+        estadoId: saldoFactura - saldo > 0.009 ? ESTADO_CUENTA_POR_PAGAR.PAGO_PARCIAL : ESTADO_CUENTA_POR_PAGAR.CANJEADO,
+      },
+    });
+    if (reclamo.count !== 1) throw new ValidationError(`La factura ${etiqueta} fue modificada por otro usuario. Recargue e intente nuevamente.`);
+
+    const comun = { numeroDocumentoOrigen: etiqueta, fechaDocumentoOrigen: f.fechaEmision, fechaVenceDocumentoOrigen: cuota.fechaVencimiento };
+    const asiento = await crearAsientoLetra(tx, {
+      empresaId: prestamo.empresaId,
+      periodo,
+      fecha,
+      glosa: `CANJE A FACTORING INDIRECTO DE LA FACTURA ${etiqueta} - ${f.proveedor.razonSocial} - PRESTAMO ${prestamo.numeroPrestamo} - ${prestamo.banco.nombre}`,
+      tipoLibroId: TIPO_LIBRO.DIARIO,
+      submodulo,
+      procesoOrigenId: pago.id,
+      monedaId: prestamo.monedaId,
+      tipoCambio: tc,
+      totalCabecera: aSoles(saldo),
+      usuarioId,
+      lineas: [
+        { ...comun, planCuentaId: cuenta(CUENTAS_FACTORING_COMPRAS.facturasPorPagar[k]).id, debe: aSoles(saldo), haber: 0, debeME: extranjera ? saldo : null, haberME: null, entidadComercialId: f.proveedorId },
+        { ...comun, planCuentaId: cuenta(CUENTAS_FACTORING_COMPRAS.facturasFactoring[k]).id, debe: 0, haber: aSoles(saldo), debeME: null, haberME: extranjera ? saldo : null, entidadComercialId: entidadBanco },
+      ],
+    });
+    asientos.push(asiento);
+    total = r2(total + saldo);
+    detalle.push({ cuota: cuota.numeroCuota, factura: etiqueta, proveedor: f.proveedor.razonSocial, monto: saldo, pagoId: pago.id });
+  }
+
+  // El préstamo financia exactamente las facturas canjeadas
+  await tx.prestamoBancario.update({
+    where: { id: prestamo.id },
+    data: { estadoId: ESTADO_PRESTAMO_BANCARIO.DESEMBOLSADO, fechaDesembolso: fecha, montoDesembolsado: total, saldoCapital: total },
+  });
+  return {
+    prestamo: { id: prestamo.id, numeroPrestamo: prestamo.numeroPrestamo },
+    operacion: correlativo,
+    total,
+    facturas: detalle,
+    asientos: asientos.map((a) => ({ id: a.id, numeroAsiento: a.numeroAsiento, glosa: a.glosa, totalDebe: Number(a.totalDebe), totalHaber: Number(a.totalHaber) })),
+  };
 }
 
 // ════════════════════════════════════════════════════════════

@@ -15,6 +15,7 @@ import { entidadDeBanco } from "../../utils/entidadBanco.js";
 import { CUENTAS_WARRANT, esPrestamoWarrant } from "../../utils/warrant.constants.js";
 import { armarAsientoInteresesNoDevengados, armarAsientoDevengoIntereses } from "./warrantPrestamo.service.js";
 import { saldoProvision, claveProvision } from "./provisionInteresFactoring.service.js";
+import { registrarCesionesAlDesembolsar } from "./cesionFactoringRelacionada.service.js";
 import { prepararDesembolsoFactoring, registrarDesembolsoFactoring, recomprarFacturasPorPagoCuota } from "./factoringPrestamo.service.js";
 
 /**
@@ -1387,6 +1388,9 @@ const procesarDesembolso = async (datos) => {
           etiquetaPrincipal: "Ingreso",
         });
 
+        // Facturas emitidas a otra empresa del grupo: nace la cesión PENDIENTE para que esa empresa la acepte (su deuda pasa de la cedente al banco)
+        const cesiones = factoring ? await registrarCesionesAlDesembolsar(tx, { prestamo, factoring, fechaDesembolso: ctx.fechaContable, usuarioId }) : [];
+
         return {
           success: true,
           message: `Desembolso del préstamo ${prestamo.numeroPrestamo} registrado exitosamente`,
@@ -1422,6 +1426,7 @@ const procesarDesembolso = async (datos) => {
               itf,
               comision,
               montoAcreditado: redondear2(montoIngreso),
+              ...(cesiones.length > 0 && { cesiones }),
               saldoFinalCuenta: respuesta.saldoFinalCuenta,
               movimientosCreados: respuesta.movimientosCreados,
             },

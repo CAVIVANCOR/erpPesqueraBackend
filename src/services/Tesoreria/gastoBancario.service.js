@@ -67,7 +67,17 @@ export async function registrar(datos) {
       const medioPago = await tx.medioPago.findUnique({ where: { id: Number(medioPagoId) } });
       if (!medioPago) throw new NotFoundError("Medio de pago no encontrado.");
       // Rol ITF_COMISION: el resolutor valida que exista, esté activo y sea un egreso de caja
-      const tipoMovimiento = await obtenerTipoPorRol(esDevolucion ? "DEVOLUCION_BANCO" : "ITF_COMISION", tx);
+      // Devolución del banco: el usuario elige el tipo de movimiento de INGRESO (como en las demás operaciones); si no lo envía, se usa el que tenga la función
+      // "Devolución del banco". El cargo (egreso) sigue usando la función ITF y comisión.
+      let tipoMovimiento;
+      if (esDevolucion && datos.tipoMovimientoId) {
+        tipoMovimiento = await tx.tipoMovEntregaRendir.findUnique({ where: { id: Number(datos.tipoMovimientoId) } });
+        if (!tipoMovimiento) throw new NotFoundError("El tipo de movimiento elegido no existe.");
+        if (!tipoMovimiento.activo) throw new ValidationError(`El tipo de movimiento "${tipoMovimiento.nombre}" está inactivo: elija otro.`);
+        if (!tipoMovimiento.esIngreso) throw new ValidationError(`El tipo de movimiento "${tipoMovimiento.nombre}" es de egreso: una devolución del banco es un ingreso, elija un tipo de ingreso.`);
+      } else {
+        tipoMovimiento = await obtenerTipoPorRol(esDevolucion ? "DEVOLUCION_BANCO" : "ITF_COMISION", tx);
+      }
 
       const monedaId = Number(cuenta.monedaId);
       const extranjera = monedaId !== MONEDA_SOLES_ID;

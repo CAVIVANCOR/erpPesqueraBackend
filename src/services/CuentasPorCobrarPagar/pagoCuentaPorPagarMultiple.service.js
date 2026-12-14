@@ -8,6 +8,7 @@ import {
 import correlativoService from "../Tesoreria/correlativoOperacionCaja.service.js";
 import periodoContableService from "../Contabilidad/periodoContable.service.js";
 import { TIPO_LIBRO } from "../../utils/tiposLibroContable.js";
+import { validarFacturaNoCedida } from "../Tesoreria/cesionFactoringRelacionada.service.js";
 import { ESTADO_ASIENTO_CONTABLE, ESTADO_CUENTA_POR_PAGAR } from "../../utils/estados.constants.js";
 
 /**
@@ -444,7 +445,9 @@ const procesarPagoMultiple = async (datos) => {
         // Se respeta el orden en que el usuario envió los documentos
         const cxps = idsItems.map((id) => cxpPorId.get(id));
 
-        for (const c of cxps) {
+        for (const [i, c] of cxps.entries()) {
+          // Factura cedida por el proveedor (empresa del grupo) al banco y pendiente de aceptación: la parte cedida se debe al banco
+          await validarFacturaNoCedida(tx, c, deCentimos(montosCent[i]));
           if ([ESTADOS_CXP.ANULADO, ESTADOS_CXP.CANJEADO].includes(Number(c.estadoId))) {
             throw new ValidationError(`El documento ${c.numeroOrdenCompra} está anulado o canjeado y no puede pagarse`);
           }

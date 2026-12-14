@@ -13,6 +13,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 import { registrarRetencionPercepcionDelPago } from "./retencionPercepcionPago.helper.js";
+import { validarFacturaNoCedida } from "../Tesoreria/cesionFactoringRelacionada.service.js";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -264,6 +265,9 @@ async function validarDatosPagoEspecializado(data, tx = null) {
   if (Number(cuentaPorPagar.saldoPendiente) <= 0) {
     throw new ValidationError('La cuenta por cobrar ya está completamente pagada.');
   }
+
+  // Factura cedida por el proveedor (empresa del grupo) al banco y pendiente de aceptación: la parte cedida se debe al banco
+  await validarFacturaNoCedida(db, cuentaPorPagar, data.montoAplicadoDeuda);
 
   // Advertencia de sobrepago (no bloquea la operación)
   if (Number(data.montoAplicadoDeuda) > Number(cuentaPorPagar.saldoPendiente)) {
