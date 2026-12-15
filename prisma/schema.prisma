@@ -2665,6 +2665,8 @@ model Empresa {
   cronogramasVencimiento CronogramaVencimiento[]
   provisionesBeneficio   ProvisionBeneficio[]
   prestamosPersonal               PrestamoPersonal[]
+  liquidacionesImpuesto   LiquidacionImpuesto[]
+  porcentajesRenta        PorcentajeRentaEmpresa[]
 
   @@index([monedaCalculosLiqId])
   @@index([regimenLaboralId])
@@ -5539,7 +5541,9 @@ model DeudaTributaria {
   // ========================================
   pagos                 PagoDeudaTributaria[]                                 // Pagos realizados a esta deuda
   asientosContables     AsientoContable[]                                     // Asientos contables generados por esta deuda
-
+  liquidacionesComoIgv    LiquidacionImpuesto[] @relation("LiquidacionDeudaIgv")
+  liquidacionesComoRenta  LiquidacionImpuesto[] @relation("LiquidacionDeudaRenta")
+  
   // ========================================
   // ÍNDICES PROFESIONALES
   // ========================================
@@ -7175,6 +7179,7 @@ model PeriodoContable {
   pagosPrestamoEntidad   PagoPrestamoEntidad[]
   ordenesCompraCreditoFiscal OrdenCompra[] @relation("OrdenCompraPeriodoCreditoFiscal")   // Compras cuyo IGV se usó en este periodo
   cierresPlanilla CierrePlanilla[]
+  liquidacionesImpuesto   LiquidacionImpuesto[]
 
   @@unique([empresaId, anio, mes])
   @@index([empresaId])
@@ -8282,6 +8287,111 @@ model PagoCuentaPorPagar {
   @@index([detraccionId])                                            // ✅ NUEVO
   @@index([refOperacionEspecializadaMovCaja])                        // ✅ NUEVO
 }
+
+
+
+
+// Liquidación mensual de impuestos (IGV y Renta de tercera categoría) de una empresa. Una por empresa y periodo contable.
+// Aprobada queda congelada (los importes ya no cambian si luego se edita un documento) y crea una deuda tributaria por IGV y otra por Renta.
+model LiquidacionImpuesto {
+  id                        BigInt                     @id @default(autoincrement())
+  empresaId                 BigInt
+  periodoContableId         BigInt
+  estado                    EstadoLiquidacionImpuesto  @default(BORRADOR)
+
+  // IGV
+  igvVentas                 Decimal   @default(0) @db.Decimal(18, 2)   // IGV de las ventas gravadas del periodo
+  igvCompras                Decimal   @default(0) @db.Decimal(18, 2)   // IGV de las compras (todas las tasas) usado en el periodo
+  igvResultante             Decimal   @default(0) @db.Decimal(18, 2)   // igvVentas - igvCompras, con céntimos
+  creditoMesAnterior        Decimal   @default(0) @db.Decimal(18, 2)   // saldo a favor del IGV del mes anterior (automático)
+  retencionesPeriodo        Decimal   @default(0) @db.Decimal(18, 2)   // retenciones de IGV que le hicieron los clientes en el periodo (automático)
+  retencionesAnteriores     Decimal   @default(0) @db.Decimal(18, 2)   // retenciones de meses anteriores aún sin aplicar
+  retencionesAplicadas      Decimal   @default(0) @db.Decimal(18, 2)   // lo que alcanzó a aplicarse contra el IGV de este mes
+  saldoRetencionesIgv       Decimal   @default(0) @db.Decimal(18, 2)   // retenciones que no se aplicaron y pasan al mes siguiente
+  igvAPagar                 Decimal   @default(0) @db.Decimal(18, 2)   // en soles enteros
+  saldoFavorIgv             Decimal   @default(0) @db.Decimal(18, 2)   // en soles enteros: pasa al mes siguiente
+
+  // RENTA (pago a cuenta de tercera categoría)
+  baseRenta                 Decimal   @default(0) @db.Decimal(18, 2)   // ventas gravadas (B.I.) + no gravadas, netas de notas de crédito
+  porcentajeRenta           Decimal   @default(0) @db.Decimal(7, 4)    // % vigente de la empresa al aprobar (foto: no cambia después)
+  rentaCalculada            Decimal   @default(0) @db.Decimal(18, 2)   // baseRenta x porcentajeRenta
+  retencionesRenta          Decimal   @default(0) @db.Decimal(18, 2)   // retenciones de renta del periodo (las escribe la contadora)
+  pagosAnticipadosRenta     Decimal   @default(0) @db.Decimal(18, 2)   // pagos anticipados (los escribe la contadora)
+  saldoFavorRentaAnterior   Decimal   @default(0) @db.Decimal(18, 2)   // saldo a favor de renta del mes anterior (automático; editable en el primer mes)
+  rentaAPagar               Decimal   @default(0) @db.Decimal(18, 2)   // en soles enteros
+  saldoFavorRenta           Decimal   @default(0) @db.Decimal(18, 2)   // en soles enteros: pasa al mes siguiente
+
+  totalAPagar               Decimal   @default(0) @db.Decimal(18, 2)   // igvAPagar + rentaAPagar
+
+  // Deudas generadas al aprobar (se pagan en Tesorería con el flujo de deudas tributarias)
+  deudaIgvId                BigInt?
+  deudaRentaId              BigInt?
+
+  observaciones             String?   @db.Text
+  aprobadaPor               BigInt?
+  aprobadaEn                DateTime?
+  reabiertaPor              BigInt?
+  reabiertaEn               DateTime?
+  motivoReapertura          String?   @db.Text
+
+  creadoEn                  DateTime  @default(now())
+  creadoPor                 BigInt?
+  actualizadoEn             DateTime  @updatedAt
+  actualizadoPor            BigInt?
+
+  empresa                   Empresa             @relation(fields: [empresaId], references: [id])
+  periodoContable           PeriodoContable     @relation(fields: [periodoContableId], references: [id])
+  deudaIgv                  DeudaTributaria?    @relation("LiquidacionDeudaIgv", fields: [deudaIgvId], references: [id])
+  deudaRenta                DeudaTributaria?    @relation("LiquidacionDeudaRenta", fields: [deudaRentaId], references: [id])
+  detalles                  LiquidacionImpuestoDet[]
+
+  @@unique([empresaId, periodoContableId])
+  @@index([empresaId, estado])
+}
+
+// Una fila por concepto de la liquidación (la tabla superior de su Excel): ventas gravadas, ventas no gravadas, compras por tasa y compras no gravadas
+model LiquidacionImpuestoDet {
+  id                  BigInt    @id @default(autoincrement())
+  liquidacionId       BigInt
+  concepto            String    @db.VarChar(30)                     // VENTAS_GRAVADAS | VENTAS_NO_GRAVADAS | COMPRAS_GRAVADAS | COMPRAS_NO_GRAVADAS
+  tasaIgv             Decimal?  @db.Decimal(5, 2)                   // 18.00 o 10.50 en las gravadas; vacío en las no gravadas
+  baseImponible       Decimal   @default(0) @db.Decimal(18, 2)
+  igv                 Decimal   @default(0) @db.Decimal(18, 2)
+  total               Decimal   @default(0) @db.Decimal(18, 2)
+  cantidadDocumentos  Int       @default(0)
+  orden               Int       @default(0)
+
+  liquidacion         LiquidacionImpuesto @relation(fields: [liquidacionId], references: [id], onDelete: Cascade)
+
+  @@index([liquidacionId])
+}
+
+// Porcentaje del pago a cuenta de Renta de cada empresa, con vigencia (cambia cuando la contadora lo reajusta)
+model PorcentajeRentaEmpresa {
+  id             BigInt    @id @default(autoincrement())
+  empresaId      BigInt
+  porcentaje     Decimal   @db.Decimal(7, 4)                        // 1.8200
+  vigenteDesde   DateTime  @db.Date
+  vigenteHasta   DateTime? @db.Date                                 // vacío = vigente sin fecha de término
+  observaciones  String?   @db.Text
+  activo         Boolean   @default(true)
+
+  creadoEn       DateTime  @default(now())
+  creadoPor      BigInt?
+  actualizadoEn  DateTime  @updatedAt
+  actualizadoPor BigInt?
+
+  empresa        Empresa   @relation(fields: [empresaId], references: [id])
+
+  @@index([empresaId, vigenteDesde])
+}
+
+enum EstadoLiquidacionImpuesto {
+  BORRADOR   // calculada o editable: se puede recalcular
+  APROBADA   // congelada: creó las deudas de IGV y Renta
+  ANULADA    // dejada sin efecto (sin deudas vivas)
+}
+
 
 
 // ============================================
