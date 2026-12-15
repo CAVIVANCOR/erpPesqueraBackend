@@ -67,6 +67,10 @@
   revisar TODOS los campos de fecha del payload antes de dar el trabajo por terminado.
 - Backend: los cálculos por fecha de los módulos de letras usan UTC (`getUTC*`); una fecha ISO de medianoche local cae en el mismo día UTC.
 
+- LIQUIDACION DE IMPUESTOS (`liquidacionImpuesto.service.js`, Contabilidad): IGV y pago a cuenta de Renta por empresa y periodo (BORRADOR > APROBADA). Ventas = PreFacturas facturadas fiscales (Registro de Ventas; NC restan; exportaciones, exoneradas e inafectas = no gravadas); compras = Registro de Compras del periodo (regla de detraccion) por tasa 18 / 10.5; retenciones de IGV = Retencion de ventas sin aplicar (comprobantes completos).
+  IGV = IGV ventas - IGV compras - credito anterior - retenciones; Renta = (B.I. gravadas + no gravadas) x % vigente (PorcentajeRentaEmpresa) - retenciones - pagos anticipados - saldo a favor. Redondeo SUNAT a soles enteros (Res. 025-2000: primer decimal >= 5 sube) SOLO al tributo. Los saldos a favor se arrastran de la liquidacion aprobada anterior.
+  Aprobar crea solo DEUDA (sin asiento) con el tipo de deuda tributaria activo cuya cuenta es 401111 (IGV) / 401711 (Renta), vence segun CronogramaVencimiento, usa el IGV de compras (declararPeriodoRegistroCompras) y marca las retenciones aplicadas. Reabrir exige deudas sin pagos y sin liquidacion posterior aprobada. Permisos: submodulo liquidacion-impuestos (aprobar = aprobar, reabrir = reactivar).
+
 ## Datos insertados por SQL (CRITICO: errores ya cometidos, no repetir)
 - La base de PRODUCCION es SQL_ASCII: una tilde enviada desde un cliente con otra codificacion queda como bytes invalidos en UTF-8 y rompe las consultas (se cayeron /modulos-sistema y /submodulos-sistema).
 - Todo script SQL, seed o dato de catalogo que se entregue va en MAYUSCULAS y SIN TILDES (ni enie: usar N), 100 % ASCII; nunca escapes U&, tildes ni caracteres no ASCII. Aplica a nombres, descripciones, glosas y mensajes del script. Solo las rutas y claves tecnicas conservan su formato (por ejemplo conciliacion-relacionadas).
