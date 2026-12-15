@@ -67,6 +67,11 @@
   revisar TODOS los campos de fecha del payload antes de dar el trabajo por terminado.
 - Backend: los cálculos por fecha de los módulos de letras usan UTC (`getUTC*`); una fecha ISO de medianoche local cae en el mismo día UTC.
 
+## Datos insertados por SQL (CRITICO: errores ya cometidos, no repetir)
+- La base de PRODUCCION es SQL_ASCII: una tilde enviada desde un cliente con otra codificacion queda como bytes invalidos en UTF-8 y rompe las consultas (se cayeron /modulos-sistema y /submodulos-sistema).
+- Todo script SQL, seed o dato de catalogo que se entregue va en MAYUSCULAS y SIN TILDES (ni enie: usar N), 100 % ASCII; nunca escapes U&, tildes ni caracteres no ASCII. Aplica a nombres, descripciones, glosas y mensajes del script. Solo las rutas y claves tecnicas conservan su formato (por ejemplo conciliacion-relacionadas).
+- NO crear archivos .sql en disco sin autorizacion explicita del usuario: los scripts SQL se entregan en el chat, listos para copiar y pegar.
+
 ## Forma de trabajo
 - Producción crítica: no ejecutar verificaciones innecesarias; sí probar con rollback cuando se toquen flujos contables.
 - Cuando el usuario pida aplicar una corrección (o confirme "procede"), se aplica directamente en los archivos, sin volver a pedir aprobación.

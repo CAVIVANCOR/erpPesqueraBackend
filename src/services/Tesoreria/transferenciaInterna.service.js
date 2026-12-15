@@ -357,6 +357,34 @@ async function validarDatosTransferenciaInterna(data, tx = null) {
   }
 
   // ========================================
+  // SENTIDO DE LOS TIPOS DE MOVIMIENTO: el panel de origen es un EGRESO y el de destino un INGRESO
+  // ========================================
+  // Un tipo de ingreso en la cuenta de origen registraba un retiro con nombre de ingreso (D 461101 / H caja) y dejaba el saldo al revés.
+  if (cuentaOrigen && data.tipoMovimientoEgresoId) {
+    const tipo = await db.tipoMovEntregaRendir.findUnique({ where: { id: Number(data.tipoMovimientoEgresoId) }, select: { nombre: true, esIngreso: true } });
+    if (tipo?.esIngreso) {
+      throw new ValidationError(
+        `El tipo de movimiento "${tipo.nombre}" es de INGRESO, pero se eligió en la Cuenta de Origen (EGRESO), que resta dinero de la cuenta. Si el dinero ENTRA, deje vacía la Cuenta de Origen y registre el ingreso en el panel Cuenta de Destino (INGRESO).`,
+      );
+    }
+  }
+  if (cuentaDestino && data.tipoMovimientoIngresoId) {
+    const tipo = await db.tipoMovEntregaRendir.findUnique({ where: { id: Number(data.tipoMovimientoIngresoId) }, select: { nombre: true, esIngreso: true } });
+    if (tipo && !tipo.esIngreso) {
+      throw new ValidationError(
+        `El tipo de movimiento "${tipo.nombre}" es de EGRESO, pero se eligió en la Cuenta de Destino (INGRESO). Elija un tipo de movimiento de ingreso.`,
+      );
+    }
+  }
+  // Ingreso directo (sin cuenta de origen): la contrapartida es 759901 (ingresos diversos o extraordinarios) o 461101/461102 (dinero de terceros)
+  if (cuentaDestino && !cuentaOrigen && data.contrapartidaIngreso !== 'TERCEROS') {
+    const otrosIngresos = await db.planCuentasContable.findFirst({ where: { codigoCuenta: '759901', activo: true }, select: { id: true } });
+    if (!otrosIngresos) {
+      throw new ValidationError('No existe la cuenta contable 759901 (otros ingresos de operación) o está inactiva: créela o actívela en el plan de cuentas para registrar ingresos diversos o extraordinarios.');
+    }
+  }
+
+  // ========================================
   // VALIDAR PRÉSTAMO ENTRE EMPRESAS RELACIONADAS
   // ========================================
   const tipoEgreso = Number(data.tipoMovimientoEgresoId || 0);
@@ -542,7 +570,8 @@ async function generarAsientosContablesTransferencia(
   esGerencial = false,
   esMismaEmpresa = false,
   tx,
-  prestamoRelacionado = null
+  prestamoRelacionado = null,
+  cuentaOtrosIngresos = null
 ) {
   try {
 
@@ -659,7 +688,8 @@ async function generarAsientosContablesTransferencia(
           esGerencial,
           esMismaEmpresa,
           tx,
-          prestamoRelacionado
+          prestamoRelacionado,
+          cuentaOtrosIngresos
         );
 
         if (!asiento && prestamoRelacionado &&
@@ -730,7 +760,8 @@ async function crearAsientoSegunTipo(
   esGerencial = false,
   esMismaEmpresa = false,
   tx,
-  prestamoRelacionado = null
+  prestamoRelacionado = null,
+  cuentaOtrosIngresos = null
 ) {
   // Tipos de movimiento por rol (ITF/comisión y préstamos entre relacionadas)
   const tipoItfComisionId = await obtenerIdTipoPorRolSinValidar('ITF_COMISION', tx);
@@ -999,8 +1030,9 @@ async function crearAsientoSegunTipo(
     
     const cuentaTerceros = monedaId === 1 ? cuentaTercerosSoles : cuentaTercerosDolares;
     cuentaDebe = movimiento.cuentaCorrienteOrigen?.cuentaContable?.id;
-    cuentaHaber = cuentaTerceros?.id;
-    glosa = `POR EL INGRESO ${movimiento.descripcion || 'DE TERCERO'}`;
+    // Ingresos diversos o extraordinarios: HABER 759901 (ambas monedas). Solo el dinero de terceros va a 461101/461102
+    cuentaHaber = (cuentaOtrosIngresos || cuentaTerceros)?.id;
+    glosa = `POR EL INGRESO ${movimiento.descripcion || (cuentaOtrosIngresos ? 'DIVERSO' : 'DE TERCERO')}`;
 
   }
   else {
@@ -1596,6 +1628,12 @@ export async function procesarTransferenciaInterna(data) {
         };
       }
 
+      // Ingreso directo de ingresos diversos o extraordinarios: la contrapartida es 759901 (por defecto); 'TERCEROS' mantiene 461101/461102
+      const cuentaOtrosIngresos =
+        !cuentaOrigen && cuentaDestino && data.contrapartidaIngreso !== 'TERCEROS'
+          ? await tx.planCuentasContable.findFirst({ where: { codigoCuenta: '759901', activo: true } })
+          : null;
+
       let asientosGenerados = [];
       if (movimientosParaAsientos.length > 0) {
         try {
@@ -1608,7 +1646,8 @@ export async function procesarTransferenciaInterna(data) {
             data.esGerencial || false,
             esMismaEmpresa,  // ✅ Pasar flag de misma empresa
             tx,
-            prestamoRelacionado
+            prestamoRelacionado,
+            cuentaOtrosIngresos
           );
 
           // ✅ ACTUALIZAR CAMPO asientosGenerados EN CADA MOVIMIENTO
