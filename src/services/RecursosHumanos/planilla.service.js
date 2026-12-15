@@ -43,6 +43,78 @@ const manejarError = (err, contexto) => {
   throw err;
 };
 
+/**
+ * Deudas con el personal de UN trabajador: agrupa sus conceptos por tipo de deuda (ingresos menos descuentos del mismo tipo).
+ *  - Las retenciones (AFP/ONP y 5ta) y los ingresos negativos (ajuste por días reales de vacaciones) no tienen deuda propia: reducen la deuda principal
+ *    (la de mayor monto, su remuneración principal).
+ *  - Un grupo cuyos descuentos superan a sus ingresos (p. ej. un adelanto o un ajuste de pago del tipo SUELDOS en una semana completa de vacaciones, sin
+ *    sueldo pero con ingreso VACACIONES) NO es un error mientras el neto del trabajador sea positivo: su déficit se compensa con la deuda principal, igual
+ *    que una retención. Solo si el neto total queda negativo se rechaza, indicando los descuentos que lo causan.
+ * @returns {Map<number,{centimos:number, filas:Array}>} tipoDeudaId -> monto en céntimos y filas de la boleta que lo forman
+ */
+export const agruparConceptosEnDeudas = (trabajador) => {
+  const porTipo = new Map();
+  let retencionesCentimos = 0;
+  const filasRetencion = [];
+  const nombre = `${trabajador.personal.apellidos} ${trabajador.personal.nombres}`;
+  for (const fila of trabajador.conceptos) {
+    const { tipoDeudaId, pasivoEsDelTrabajador } = fila.conceptoPlanilla;
+    const centimos = Math.round(Number(fila.monto) * 100);
+    // Retenciones de AFP/ONP y 5ta: no tienen tipo de deuda propio (su deuda es con la AFP/SUNAT y nace en el cierre mensual),
+    // pero SÍ reducen lo que se le debe pagar al trabajador: la deuda con el personal es por el neto.
+    if (fila.naturaleza === 'DESCUENTO' && esRetencionAlTrabajador(fila.conceptoPlanilla)) {
+      retencionesCentimos += centimos;
+      filasRetencion.push(fila);
+      continue;
+    }
+    // Ingreso NEGATIVO (ajuste por días reales de vacaciones): es una reducción de lo que se le debe, igual que una retención. Se descuenta de la
+    // deuda principal y no de su propio tipo de deuda (el del sueldo), que puede quedar sin ingresos en la quincena (todo el periodo de vacaciones).
+    if (fila.naturaleza === 'INGRESO' && centimos < 0) {
+      retencionesCentimos += -centimos;
+      filasRetencion.push(fila);
+      continue;
+    }
+    if (!tipoDeudaId || !pasivoEsDelTrabajador) continue;
+    const grupo = porTipo.get(Number(tipoDeudaId)) || { centimos: 0, filas: [] };
+    if (fila.naturaleza === 'INGRESO') grupo.centimos += centimos;
+    else if (fila.naturaleza === 'DESCUENTO') grupo.centimos -= centimos;
+    grupo.filas.push(fila);
+    porTipo.set(Number(tipoDeudaId), grupo);
+  }
+
+  // Déficit de los grupos con más descuentos que ingresos: se compensa con la deuda principal (la de mayor monto positivo)
+  const deficitarios = [...porTipo.values()].filter((g) => g.centimos < 0);
+  if (deficitarios.length > 0) {
+    const deficit = deficitarios.reduce((acc, g) => acc - g.centimos, 0);
+    const principalPositivo = [...porTipo.values()].filter((g) => g.centimos > 0).sort((a, b) => b.centimos - a.centimos)[0];
+    if (!principalPositivo || principalPositivo.centimos - retencionesCentimos < deficit) {
+      const descuentos = deficitarios.flatMap((g) => g.filas.filter((f) => f.naturaleza === 'DESCUENTO')).map((f) => `${f.conceptoPlanilla.codigo} ${Number(f.monto).toFixed(2)}`);
+      throw new ValidationError(
+        `Los descuentos de ${nombre} superan sus ingresos (neto negativo)${descuentos.length > 0 ? `: ${descuentos.join(', ')}` : ''}. Corrija la boleta antes de aprobar.`,
+      );
+    }
+    for (const g of deficitarios) {
+      principalPositivo.centimos += g.centimos;
+      principalPositivo.filas.push(...g.filas);
+      g.centimos = 0;
+      g.filas = [];
+    }
+  }
+
+  // Las retenciones se descuentan de la deuda de mayor monto del trabajador (su remuneración principal: sueldo o salario)
+  if (retencionesCentimos > 0) {
+    const principal = [...porTipo.values()].sort((a, b) => b.centimos - a.centimos)[0];
+    if (!principal || principal.centimos <= 0) {
+      throw new ValidationError(
+        `${nombre} tiene retenciones (AFP/ONP o 5ta) pero ningún ingreso con tipo de deuda al que descontarlas: revise su boleta.`,
+      );
+    }
+    principal.centimos -= retencionesCentimos;
+    principal.filas.push(...filasRetencion);
+  }
+  return porTipo;
+};
+
 const redondear = (valor) => Math.round((valor + Number.EPSILON) * 100) / 100;
 const aFecha = (valor, etiqueta) => {
   const fecha = new Date(valor);
@@ -540,50 +612,8 @@ const aprobarGerencia = async (id, sesionUsuarioId, claveGerente) => {
         // 1. Deudas con el personal: por trabajador y tipo de deuda, ingresos menos descuentos del mismo tipo
         const deudasCreadas = [];
         for (const trabajador of trabajadores) {
-          const porTipo = new Map();
-          let retencionesCentimos = 0;
-          const filasRetencion = [];
-          for (const fila of trabajador.conceptos) {
-            const { tipoDeudaId, pasivoEsDelTrabajador } = fila.conceptoPlanilla;
-            const centimos = Math.round(Number(fila.monto) * 100);
-            // Retenciones de AFP/ONP y 5ta: no tienen tipo de deuda propio (su deuda es con la AFP/SUNAT y nace en el cierre mensual),
-            // pero SÍ reducen lo que se le debe pagar al trabajador: la deuda con el personal es por el neto.
-            if (fila.naturaleza === 'DESCUENTO' && esRetencionAlTrabajador(fila.conceptoPlanilla)) {
-              retencionesCentimos += centimos;
-              filasRetencion.push(fila);
-              continue;
-            }
-            // Ingreso NEGATIVO (ajuste por días reales de vacaciones): es una reducción de lo que se le debe, igual que una retención. Se descuenta de la
-            // deuda principal y no de su propio tipo de deuda (el del sueldo), que puede quedar sin ingresos en la quincena (todo el periodo de vacaciones).
-            if (fila.naturaleza === 'INGRESO' && centimos < 0) {
-              retencionesCentimos += -centimos;
-              filasRetencion.push(fila);
-              continue;
-            }
-            if (!tipoDeudaId || !pasivoEsDelTrabajador) continue;
-            const grupo = porTipo.get(Number(tipoDeudaId)) || { centimos: 0, filas: [] };
-            if (fila.naturaleza === 'INGRESO') grupo.centimos += centimos;
-            else if (fila.naturaleza === 'DESCUENTO') grupo.centimos -= centimos;
-            grupo.filas.push(fila);
-            porTipo.set(Number(tipoDeudaId), grupo);
-          }
-          // Las retenciones se descuentan de la deuda de mayor monto del trabajador (su remuneración principal: sueldo o salario)
-          if (retencionesCentimos > 0) {
-            const principal = [...porTipo.values()].sort((a, b) => b.centimos - a.centimos)[0];
-            if (!principal || principal.centimos <= 0) {
-              throw new ValidationError(
-                `${trabajador.personal.apellidos} ${trabajador.personal.nombres} tiene retenciones (AFP/ONP o 5ta) pero ningún ingreso con tipo de deuda al que descontarlas: revise los conceptos de su boleta.`,
-              );
-            }
-            principal.centimos -= retencionesCentimos;
-            principal.filas.push(...filasRetencion);
-          }
+          const porTipo = agruparConceptosEnDeudas(trabajador);
           for (const [tipoDeudaId, grupo] of porTipo) {
-            if (grupo.centimos < 0) {
-              throw new ValidationError(
-                `Los descuentos de ${trabajador.personal.apellidos} ${trabajador.personal.nombres} superan sus ingresos: corrija la boleta antes de aprobar.`,
-              );
-            }
             if (grupo.centimos === 0) continue;
             const monto = grupo.centimos / 100;
             const deuda = await tx.deudaConPersonal.create({
