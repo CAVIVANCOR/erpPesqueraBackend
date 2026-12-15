@@ -20,7 +20,8 @@ const INCLUDE_BASE = {
   tipoDocumentoCliente: true,
   formaPago: true,
   motivoNotaCreditoDebito: true,
-  comprobanteModifica: { select: { id: true, numeroCompleto: true } },
+  // Documento que modifica una NC/ND: su tipo (FACTURA, BOLETA DE VENTA) se imprime antes del número en el PDF
+  comprobanteModifica: { select: { id: true, numeroCompleto: true, tipoComprobante: { select: { codigoSunat: true, descripcion: true } } } },
   detalles: { orderBy: { numeroLinea: 'asc' } },
   cuotas: { orderBy: { numeroCuota: 'asc' } },
 };
