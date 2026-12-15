@@ -254,6 +254,8 @@ const generar = async (data) => {
       throw new ValidationError('La periodicidad debe ser 7, 15 o 30 días, o vacía para una planilla por temporada o faena.');
     }
 
+    // GERENCIAL: planilla de los trabajadores a prueba (tipo de contrato gerencial), sin retenciones ni aportes; la normal es ORDINARIA
+    const tipoPlanilla = data.tipoPlanilla === 'GERENCIAL' ? 'GERENCIAL' : 'ORDINARIA';
     const empresa = await prisma.empresa.findUnique({ where: { id: empresaId }, select: { id: true, razonSocial: true, procesaPlanilla: true } });
     if (!empresa) throw new ValidationError('La empresa indicada no existe.');
     if (!empresa.procesaPlanilla) {
@@ -261,7 +263,7 @@ const generar = async (data) => {
     }
 
     const duplicada = await prisma.planilla.findFirst({
-      where: { empresaId, periodicidadDias, fechaInicio, fechaFin },
+      where: { empresaId, periodicidadDias, fechaInicio, fechaFin, tipoPlanilla },
     });
     if (duplicada) {
       throw new ConflictError(`Ya existe la planilla "${duplicada.descripcion}" con el mismo periodo y periodicidad. Regenérela en lugar de crear otra.`);
@@ -270,10 +272,10 @@ const generar = async (data) => {
     const usuarioId = data.creadoPor ? Number(data.creadoPor) : null;
     const id = await prisma.$transaction(
       async (tx) => {
-        const boletas = await calcularPlanilla(tx, { empresaId, fechaInicio, fechaFin, periodicidadDias });
+        const boletas = await calcularPlanilla(tx, { empresaId, fechaInicio, fechaFin, periodicidadDias, tipoPlanilla });
         const planilla = await tx.planilla.create({
           data: {
-            empresaId, descripcion, periodicidadDias, fechaInicio, fechaFin,
+            empresaId, descripcion, periodicidadDias, fechaInicio, fechaFin, tipoPlanilla,
             fechaPago: data.fechaPago ? aFecha(data.fechaPago, 'La fecha de pago') : null,
             estadoId: ESTADO_PLANILLA.PENDIENTE,
             generadaEn: new Date(),
@@ -632,7 +634,8 @@ const aprobarGerencia = async (id, sesionUsuarioId, claveGerente) => {
                 saldoPendiente: monto,
                 monedaId: moneda.id,
                 estadoId: ESTADO_DEUDA_PERSONAL_PENDIENTE,
-                esGerencial: false,
+                // La planilla gerencial genera deudas gerenciales: su asiento nace al pagar (DEBE gasto del tipo de deuda / HABER banco), en el libro gerencial
+                esGerencial: planilla.tipoPlanilla === 'GERENCIAL',
                 esSaldoInicial: false,
                 fechaContable,
                 periodoContableId: periodo.id,
@@ -793,7 +796,8 @@ const planillasAprobadasDelMes = async (empresaId, anio, mes, archivo) => {
   const inicioMes = new Date(Date.UTC(anio, mes - 1, 1));
   const finMes = new Date(Date.UTC(anio, mes, 0));
   const planillas = await prisma.planilla.findMany({
-    where: { empresaId, fechaFin: { gte: inicioMes, lt: new Date(Date.UTC(anio, mes, 1)) } },
+    // La planilla gerencial no se declara (PLAME/AFPnet): no entra en estos archivos ni exige su aprobación
+    where: { empresaId, tipoPlanilla: { not: 'GERENCIAL' }, fechaFin: { gte: inicioMes, lt: new Date(Date.UTC(anio, mes, 1)) } },
     select: { id: true, descripcion: true, estadoId: true },
   });
   if (planillas.length === 0) throw new ValidationError(`La empresa no tiene planillas que terminen en ${String(mes).padStart(2, '0')}/${anio}.`);

@@ -11,6 +11,7 @@ import { TIPO_LIBRO } from "../../utils/tiposLibroContable.js";
 import { ESTADO_ASIENTO_CONTABLE } from "../../utils/estados.constants.js";
 import { entidadDeBanco } from "../../utils/entidadBanco.js";
 import aprobacionGerenteService from "../Usuarios/aprobacionGerente.service.js";
+import { MODULO_RECURSOS_HUMANOS_ID } from "../../utils/planilla.constants.js";
 
 /**
  * ════════════════════════════════════════════════════════════════════════════
@@ -445,7 +446,7 @@ const procesarPagoMultiple = async (datos) => {
         include: {
           personal: {
             select: {
-              id: true, nombres: true, apellidos: true, numeroDocumento: true, enlaceEntidadComercialId: true, numeroCuenta: true, cci: true,
+              id: true, nombres: true, apellidos: true, numeroDocumento: true, enlaceEntidadComercialId: true, numeroCuenta: true, cci: true, centroCostoId: true,
               banco: { select: { nombre: true } },
             },
           },
@@ -680,6 +681,20 @@ const procesarPagoMultiple = async (datos) => {
       let descripcionMovimiento =
         (datos.descripcion && String(datos.descripcion).trim()) ||
         `PAGO DE ${tiposTexto} MES DE ${mesesTexto}`;
+      // Las deudas que nacen de una planilla (documento PLN-<id>) llevan en la glosa el nombre con el que se generó, para ubicar el pago en el libro y en el
+      // banco sin abrir cada deuda. Se lee el nombre vigente de la planilla; si ya está escrito en la glosa no se repite.
+      const idsPlanilla = [
+        ...new Set(
+          deudas
+            .filter((d) => Number(d.moduloOrigenId) === MODULO_RECURSOS_HUMANOS_ID && String(d.numeroDocumento || "").startsWith("PLN-") && d.origenId)
+            .map((d) => String(d.origenId)),
+        ),
+      ];
+      if (idsPlanilla.length > 0) {
+        const planillas = await tx.planilla.findMany({ where: { id: { in: idsPlanilla.map((id) => BigInt(id)) } }, select: { descripcion: true }, orderBy: { id: "asc" } });
+        const nombres = [...new Set(planillas.map((p) => String(p.descripcion).toUpperCase()))].filter((n) => !descripcionMovimiento.toUpperCase().includes(n));
+        if (nombres.length > 0) descripcionMovimiento += ` - PLANILLA: ${nombres.join(" / ")}`;
+      }
       if (numeroCheque) descripcionMovimiento += ` N° CHEQUE: ${numeroCheque}`;
 
       // ════════════════════════════════════════════════════════════
@@ -836,6 +851,17 @@ const procesarPagoMultiple = async (datos) => {
         creadoPor: usuarioId,
       };
 
+      // Deudas GERENCIALES cuyo tipo de deuda carga una cuenta de gasto (6x: p. ej. 621104 de la planilla gerencial): la línea del Debe lleva el centro de
+      // costo del trabajador (o el de la cuenta), como el resto de gastos de remuneraciones. Las deudas con pasivo 41.x no se tocan.
+      const cuentasDebe = new Map(
+        (
+          await tx.planCuentasContable.findMany({
+            where: { id: { in: [...new Set(deudas.map((d) => BigInt(d.tipoDeuda.cuentaContableId)))] } },
+            select: { id: true, codigoCuenta: true, centroCostoId: true },
+          })
+        ).map((c) => [String(c.id), c]),
+      );
+
       const asientos = [];
 
       // Egreso consolidado: DEBE = una línea por cuenta 41.x del tipo de deuda
@@ -847,8 +873,19 @@ const procesarPagoMultiple = async (datos) => {
             ...[...montoPorCuentaDebe.entries()].map(([clave, monto]) => {
               const [cuentaId, personalId] = clave.split("|");
               const persona = personasDelPago.find((p) => String(p.id) === personalId);
+              const cuentaDebe = cuentasDebe.get(String(cuentaId));
+              let centroCostoId = null;
+              if (esGerencial && String(cuentaDebe?.codigoCuenta || "").startsWith("6")) {
+                centroCostoId = persona?.centroCostoId ?? cuentaDebe.centroCostoId ?? null;
+                if (!centroCostoId) {
+                  throw new ValidationError(
+                    `${persona ? `${persona.apellidos} ${persona.nombres}`.trim() : "El trabajador"} no tiene centro de costo en su ficha de Personal y la cuenta ${cuentaDebe.codigoCuenta} tampoco: asígnelo para contabilizar el pago.`,
+                  );
+                }
+              }
               return {
                 cuentaId: BigInt(cuentaId),
+                centroCostoId,
                 monto,
                 // Pago a una entidad (AFP): la línea lleva esa entidad; pago directo: la entidad del trabajador
                 entidadComercialId: entidadElegida ? entidadElegida.id : persona?.enlaceEntidadComercialId ?? null,

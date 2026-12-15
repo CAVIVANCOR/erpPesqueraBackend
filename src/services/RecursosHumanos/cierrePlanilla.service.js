@@ -144,7 +144,8 @@ const validarMes = ({ empresaId, anio, mes }) => {
 const cargarMes = async ({ empresaId, anio, mes }) => {
   const { desde, hasta } = rangoMes(anio, mes);
   const planillas = await prisma.planilla.findMany({
-    where: { empresaId, fechaFin: { gte: desde, lt: hasta } },
+    // La planilla gerencial no se contabiliza en el cierre mensual: su asiento nace al pagar (DEBE 621104 / HABER banco) en el libro gerencial
+    where: { empresaId, tipoPlanilla: { not: 'GERENCIAL' }, fechaFin: { gte: desde, lt: hasta } },
     select: { id: true, descripcion: true, estadoId: true, fechaFin: true, cierrePlanillaId: true, tipoPlanilla: true },
     orderBy: { fechaFin: 'asc' },
   });

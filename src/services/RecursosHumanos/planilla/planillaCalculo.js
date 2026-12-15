@@ -174,6 +174,12 @@ export async function calcularPlanilla(tx, planilla) {
       esLocacionServicios: false,
       fechaInicio: { lte: fechaFin },
       OR: [{ fechaFin: null }, { fechaFin: { gte: fechaInicio } }],
+      // Planilla GERENCIAL (trabajadores a prueba, sin contrato formal): solo el personal cuyo tipo de contrato es gerencial (TipoContrato.esGerencial).
+      // Las planillas ordinarias y de liquidación los excluyen: no tienen AFP/ONP, EsSalud ni beneficios y se pagan por una planilla aparte.
+      personal:
+        planilla.tipoPlanilla === 'GERENCIAL'
+          ? { tipoContrato: { esGerencial: true } }
+          : { OR: [{ tipoContratoId: null }, { tipoContrato: { esGerencial: false } }] },
       // Planilla de liquidación: un solo trabajador, con el contrato que tenga vigente, sin importar su periodicidad de pago
       ...(planilla.soloPersonalId
         ? { personalId: Number(planilla.soloPersonalId) }
@@ -203,7 +209,7 @@ export async function calcularPlanilla(tx, planilla) {
   // Jornadas abiertas (marcas impares) o marcaciones sin importar bloquean la planilla hasta que RRHH las revise
   if (planilla.tipoPlanilla !== 'LIQUIDACION') await validarMarcacionesDelPeriodo(tx, planilla, contratos);
 
-  const [parametros, tarifas, conceptos] = await Promise.all([
+  const [parametros, tarifas, conceptosVigentes] = await Promise.all([
     parametroLegalService.obtenerVigentes(fechaFin, empresa?.regimenLaboralId),
     tarifaEntidadPensionService.obtenerVigentes(fechaFin),
     // Conceptos vigentes al cierre del periodo, en el orden en que deben calcularse
@@ -216,8 +222,16 @@ export async function calcularPlanilla(tx, planilla) {
       orderBy: [{ orden: 'asc' }, { codigo: 'asc' }],
     }),
   ]);
+  // Un concepto es GERENCIAL si su condición de aplicación menciona ES_GERENCIAL (p. ej. "ES_GERENCIAL = 1"): solo la planilla gerencial lo calcula y la
+  // ordinaria lo ignora. Así los conceptos gerenciales (pago a una cuenta de gasto, sin retenciones ni aportes) conviven con los ordinarios sin tocarlos.
+  const esPlanillaGerencial = planilla.tipoPlanilla === 'GERENCIAL';
+  const conceptos = conceptosVigentes.filter((c) => /ES_GERENCIAL/i.test(c.condicionAplica || '') === esPlanillaGerencial);
   if (conceptos.length === 0) {
-    throw new ValidationError('No hay conceptos de planilla vigentes. Cree los conceptos (sueldo, descuentos, aportes) en Conceptos de Planilla.');
+    throw new ValidationError(
+      esPlanillaGerencial
+        ? 'No hay conceptos gerenciales vigentes (jornal, feriado, vacaciones, descuentos con la condición ES_GERENCIAL = 1). Créelos en Conceptos de Planilla.'
+        : 'No hay conceptos de planilla vigentes. Cree los conceptos (sueldo, descuentos, aportes) en Conceptos de Planilla.',
+    );
   }
 
   const variablesLegales = Object.fromEntries(parametros.map((p) => [p.clave, Number(p.valor)]));
@@ -435,6 +449,11 @@ export async function calcularPlanilla(tx, planilla) {
   const boletas = [];
   for (const contrato of contratos) {
     const personal = contrato.personal;
+    if (esPlanillaGerencial && !contrato.esJornal) {
+      throw new ValidationError(
+        `${nombrePersonal(personal)} tiene un contrato que no es de jornal: la planilla gerencial paga por día laborado. Marque "Se paga por día (jornal)" en su contrato e indique el valor del día.`,
+      );
+    }
     // Mes calendario completo: se prorratea sobre los días del mes (28 a 31). En los demás periodos se usa el mes comercial (DIAS_BASE_MES)
     const mesCalendario = !contrato.esLocacionServicios && esMesCalendarioCompleto(planilla);
     const baseDias = mesCalendario ? diasCalendarioDelPeriodo(planilla) : diasBaseMes;
@@ -579,6 +598,7 @@ export async function calcularPlanilla(tx, planilla) {
       // Valor de un día de movilidad (movilidad fija ÷ días base del periodo, igual que la proporcional): la movilidad también se paga doble en un feriado trabajado
       MOVILIDAD_DIA: Number(contrato.movilidadFija || 0) / baseDias,
       ES_LOCACION: contrato.esLocacionServicios ? 1 : 0,
+      ES_GERENCIAL: esPlanillaGerencial ? 1 : 0,
       // Planilla de liquidación (cese): los conceptos *_TRUNCA suman lo ya provisionado (PROV_ACUM_*) y la parte del mes que no se provisionó
       ES_LIQUIDACION: esLiquidacion ? 1 : 0,
       // Saldo de préstamos al personal por descontar en la liquidación (soles); el concepto lo limita a lo que se le paga
