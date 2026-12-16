@@ -31,8 +31,9 @@ async function validarForaneas(data) {
 }
 
 // Prefijos que SUNAT exige a la serie según el tipo de comprobante: factura F, boleta B; las notas de crédito y de
-// débito empiezan con F o B según el comprobante que modifican (código del tipo de documento del ERP).
-const PREFIJOS_SERIE_ELECTRONICA = { FAC: ['F'], BV: ['B'], NC: ['F', 'B'], ND: ['F', 'B'] };
+// débito empiezan con F o B según el comprobante que modifican (código del tipo de documento del ERP). La guía de remisión
+// electrónica del remitente (GR, código SUNAT 09) usa series que empiezan con T (por ejemplo T001).
+const PREFIJOS_SERIE_ELECTRONICA = { FAC: ['F'], BV: ['B'], NC: ['F', 'B'], ND: ['F', 'B'], GR: ['T'] };
 
 /**
  * Valida una serie marcada como electrónica (SUNAT): formato de 4 caracteres con el prefijo del tipo de comprobante,
@@ -48,7 +49,7 @@ async function validarSerieElectronica(data, existente = null) {
   const prefijos = PREFIJOS_SERIE_ELECTRONICA[String(tipoDoc?.codigo || '').toUpperCase()];
   if (!prefijos) {
     throw new ValidationError(
-      `El tipo de documento "${tipoDoc?.descripcion || data.tipoDocumentoId}" no admite series electrónicas (solo factura, boleta, nota de crédito y nota de débito).`,
+      `El tipo de documento "${tipoDoc?.descripcion || data.tipoDocumentoId}" no admite series electrónicas (solo factura, boleta, nota de crédito, nota de débito y guía de remisión).`,
     );
   }
 
