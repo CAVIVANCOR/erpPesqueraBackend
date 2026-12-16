@@ -146,7 +146,9 @@ const INCLUDE_ORDEN_COMPLETO = {
 // Forma liviana de la lista de compras: todas las columnas propias de la OrdenCompra, pero de cada relación solo lo
 // que la pantalla muestra o usa en sus filtros. El resto se carga por id al abrir un documento o al exportar.
 const INCLUDE_ORDEN_LISTA = {
-  empresa: { select: { id: true, razonSocial: true } },
+  // entidadComercialId (direcciones de la empresa) y la serie con su tipo de almacén los necesita el diálogo de Generar Kardex
+  empresa: { select: { id: true, razonSocial: true, entidadComercialId: true } },
+  serieDoc: { select: { id: true, serie: true, tipoAlmacenId: true } },
   centroCosto: {
     select: {
       id: true,
