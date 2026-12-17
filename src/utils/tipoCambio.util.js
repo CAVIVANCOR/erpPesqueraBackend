@@ -95,17 +95,32 @@ export async function validarTipoCambio(tipoCambio, fechaDocumento) {
 }
 
 /**
+ * Tipo de cambio a guardar en la ficha de un documento. Una NC/ND (SUNAT 07/08) se valoriza al tipo de cambio del DÍA DEL
+ * DOCUMENTO AFECTADO, exista o no ese documento en el sistema: si no trae tipo de cambio, se consulta SUNAT con
+ * fechaDcmtoAfectoNCND (y no con la fecha de la NC/ND). Un tipo de cambio ya escrito se respeta.
+ * @param {Object} prismaClient - cliente Prisma (o transacción) para leer el tipo de documento final
+ * @param {Object} doc - { tipoCambio, fechaDocumento, tipoDocumentoFinalId, fechaDcmtoAfectoNCND }
+ */
+export async function validarTipoCambioDocumento(prismaClient, doc) {
+  let fechaReferencia = doc.fechaDocumento || new Date();
+  if (doc.tipoDocumentoFinalId && doc.fechaDcmtoAfectoNCND) {
+    const tipo = await prismaClient.tipoDocumento.findUnique({ where: { id: doc.tipoDocumentoFinalId }, select: { codigoSunat: true } });
+    if (["07", "08"].includes(tipo?.codigoSunat)) fechaReferencia = doc.fechaDcmtoAfectoNCND;
+  }
+  return validarTipoCambio(doc.tipoCambio, fechaReferencia);
+}
+
+/**
  * Determina el tipo de cambio EFECTIVO con el que un documento (OrdenCompra / PreFactura)
  * debe convertirse a soles en los Registros de Compras y Ventas SUNAT.
  *
  * Regla de negocio:
  *   - Documento en PEN                → TC = 1 (no hay conversión).
  *   - Factura / Boleta (01, 03) en ME → TC propio del documento (obtenido con su fechaFacturacion).
- *   - Nota de Crédito / Débito (07, 08) en ME → TC del DOCUMENTO AFECTADO (dcmtoAfectoNCND.tipoCambio),
- *     porque la NC/ND ajusta un comprobante anterior y debe valorizarse al mismo TC de ese
- *     comprobante (fecha de emisión del afectado = fechaDcmtoAfectoNCND). Si el afectado es
- *     externo al sistema o no tiene TC, se usa el TC propio de la NC/ND como fallback (que la
- *     Regeneración Masiva FASE 0 y los formularios ya obtienen con fechaDcmtoAfectoNCND).
+ *   - Nota de Crédito / Débito (07, 08) en ME → TC de SU ficha, que es el SUNAT del día del DOCUMENTO AFECTADO
+ *     (fechaDcmtoAfectoNCND; lo cargan los formularios y lo garantiza validarTipoCambioDocumento al guardar, exista o
+ *     no el afectado en el sistema). Así el TC que ve el usuario, el del asiento y el del reporte son el mismo.
+ *     Solo si la ficha no tiene TC (dato antiguo) se usa el del documento afectado como respaldo.
  *
  * El documento debe venir con las relaciones `moneda`, `tipoDocumentoFinal` y `dcmtoAfectoNCND`.
  *
@@ -120,14 +135,15 @@ export function obtenerTipoCambioEfectivo(doc) {
   const codigoSunat = doc?.tipoDocumentoFinal?.codigoSunat;
   const esNCND = codigoSunat === "07" || codigoSunat === "08";
 
+  // El TC de la ficha de la NC/ND es el que se muestra al usuario, el del asiento y el del reporte: los tres deben ser el mismo.
+  // Los formularios y el servidor lo valorizan al día del documento afectado (SUNAT, fechaDcmtoAfectoNCND), así que se usa tal cual.
+  const tcPropio = Number(doc?.tipoCambio || 0);
+  if (tcPropio > 0) return { tc: tcPropio, origen: "PROPIO" };
+
+  // Sin TC en la ficha (dato antiguo incompleto): el del documento afectado, si existe en el sistema
   if (esNCND) {
     const tcAfectado = Number(doc?.dcmtoAfectoNCND?.tipoCambio || 0);
     if (tcAfectado > 0) return { tc: tcAfectado, origen: "DOC_AFECTADO" };
   }
-
-  const tcPropio = Number(doc?.tipoCambio || 0);
-  return {
-    tc: tcPropio > 0 ? tcPropio : 1,
-    origen: esNCND ? "FALLBACK_NCND" : "PROPIO",
-  };
+  return { tc: 1, origen: esNCND ? "FALLBACK_NCND" : "PROPIO" };
 }

@@ -30,6 +30,9 @@ async function validarPagoDeudaTributaria(data) {
   if (data.deudaTributariaId) {
     const deuda = await prisma.deudaTributaria.findUnique({ where: { id: data.deudaTributariaId } });
     if (!deuda) throw new ValidationError('La deuda referenciada no existe.');
+    if (Number(deuda.estadoId) === ESTADOS_DEUDA_TRIBUTARIA.ANULADO) {
+      throw new ValidationError(`La deuda tributaria ${deuda.id} (periodo ${deuda.periodo}) está ANULADA: no se puede registrar un pago. Si se anuló al reabrir una liquidación de impuestos, apruebe de nuevo la liquidación para generar la deuda vigente.`);
+    }
   }
 
   if (data.medioPagoId) {

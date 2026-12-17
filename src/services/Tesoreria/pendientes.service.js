@@ -18,6 +18,7 @@ import {
 import { esPrestamoWarrant } from "../../utils/warrant.constants.js";
 import { estadoPorDescripcion as estadoPrestamoPersonal } from "../RecursosHumanos/prestamoPersonal.service.js";
 import { ESTADO_PRESTAMO_PERSONAL } from "../../utils/prestamoPersonal.constants.js";
+import { ESTADO_DEUDA_TRIBUTARIA_ANULADA } from "../../utils/liquidacionImpuesto.constants.js";
 /**
  * Servicio para consulta de documentos pendientes de cobro y pago
  * Para vista de Tesorería - Pendientes
@@ -881,8 +882,10 @@ const listarPendientes = async (filtros = {}) => {
     // ========================================
     let deudasTributarias = [];
     if (tipoDeuda === TIPO_DEUDA_TESORERIA.DEUDAS_TRIBUTARIAS) {
+      // Una deuda anulada (p. ej. al reabrir una liquidación de impuestos) no se puede pagar: nunca se lista
       const whereDeudasTrib = {
         saldoPendiente: { gt: 0 },
+        estadoId: { not: ESTADO_DEUDA_TRIBUTARIA_ANULADA },
       };
 
       if (empresaId) {
@@ -1702,6 +1705,7 @@ const obtenerResumen = async (empresaId = null) => {
       where: {
         ...where,
         saldoPendiente: { gt: 0 },
+        estadoId: { not: ESTADO_DEUDA_TRIBUTARIA_ANULADA },
       },
       _sum: {
         saldoPendiente: true,

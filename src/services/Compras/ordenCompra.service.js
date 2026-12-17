@@ -7,7 +7,7 @@ import {
 } from "../../utils/errors.js";
 import { resolverCuentaAnticipoProveedor } from "../../utils/cuentaAnticipoProveedor.js";
 import crearMovimientoAlmacenService from "../Almacen/crearMovimientoAlmacen.service.js";
-import { validarTipoCambio, obtenerTipoCambioEfectivo } from "../../utils/tipoCambio.util.js";
+import { validarTipoCambio, validarTipoCambioDocumento, obtenerTipoCambioEfectivo } from "../../utils/tipoCambio.util.js";
 import { ESTADO_ORDEN_COMPRA, ESTADO_PERIODO_CONTABLE, ESTADO_ASIENTO_CONTABLE, ESTADO_CUENTA_POR_PAGAR } from "../../utils/estados.constants.js";
 import {
   capturarCombinacionesAfectadas,
@@ -482,10 +482,12 @@ const crear = async (data) => {
     await validarForaneas(data);
 
     // ✅ Validar y obtener tipo de cambio si es necesario
-    const tipoCambioFinal = await validarTipoCambio(
-      data.tipoCambio,
-      data.fechaDocumento || new Date(),
-    );
+    const tipoCambioFinal = await validarTipoCambioDocumento(prisma, {
+      tipoCambio: data.tipoCambio,
+      fechaDocumento: data.fechaDocumento || new Date(),
+      tipoDocumentoFinalId: data.tipoDocumentoFinalId,
+      fechaDcmtoAfectoNCND: data.fechaDcmtoAfectoNCND,
+    });
 
     return await prisma.$transaction(async (tx) => {
       // ✅ Obtener empresa y serie en paralelo
@@ -644,10 +646,12 @@ const actualizar = async (id, data) => {
 
     // ✅ Validar y obtener tipo de cambio si es necesario
     if (data.hasOwnProperty("tipoCambio")) {
-      data.tipoCambio = await validarTipoCambio(
-        data.tipoCambio,
-        data.fechaDocumento || existe.fechaDocumento,
-      );
+      data.tipoCambio = await validarTipoCambioDocumento(prisma, {
+        tipoCambio: data.tipoCambio,
+        fechaDocumento: data.fechaDocumento || existe.fechaDocumento,
+        tipoDocumentoFinalId: data.tipoDocumentoFinalId ?? existe.tipoDocumentoFinalId,
+        fechaDcmtoAfectoNCND: data.fechaDcmtoAfectoNCND ?? existe.fechaDcmtoAfectoNCND,
+      });
     }
     const actualizado = await prisma.$transaction(async (tx) => {
       // ✅ Actualizar orden de compra

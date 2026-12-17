@@ -8,7 +8,7 @@ import {
   ConflictError,
 } from "../../utils/errors.js";
 import { resolverCuentaAnticipoCliente, obtenerIdsCuentasAnticipoCliente, cuentaDeIngresoDelDetalle } from "../../utils/cuentaAnticipoCliente.js";
-import { validarTipoCambio, obtenerTipoCambioEfectivo } from "../../utils/tipoCambio.util.js";
+import { validarTipoCambio, validarTipoCambioDocumento, obtenerTipoCambioEfectivo } from "../../utils/tipoCambio.util.js";
 import crearMovimientoAlmacenService from "../Almacen/crearMovimientoAlmacen.service.js";
 import {
   capturarCombinacionesAfectadas,
@@ -555,10 +555,12 @@ const crear = async (data) => {
     }
 
     // ✅ Validar y obtener tipo de cambio si es necesario
-    const tipoCambioFinal = await validarTipoCambio(
-      data.tipoCambio,
-      data.fechaDocumento || new Date(),
-    );
+    const tipoCambioFinal = await validarTipoCambioDocumento(prisma, {
+      tipoCambio: data.tipoCambio,
+      fechaDocumento: data.fechaDocumento || new Date(),
+      tipoDocumentoFinalId: data.tipoDocumentoFinalId,
+      fechaDcmtoAfectoNCND: data.fechaDcmtoAfectoNCND,
+    });
 
     // Usar transacción para generar número y actualizar correlativo atómicamente
     return await prisma.$transaction(async (tx) => {
@@ -861,10 +863,12 @@ const actualizar = async (id, data) => {
 
     // ✅ Validar y obtener tipo de cambio si es necesario
     if (data.hasOwnProperty("tipoCambio")) {
-      data.tipoCambio = await validarTipoCambio(
-        data.tipoCambio,
-        data.fechaDocumento || existente.fechaDocumento,
-      );
+      data.tipoCambio = await validarTipoCambioDocumento(prisma, {
+        tipoCambio: data.tipoCambio,
+        fechaDocumento: data.fechaDocumento || existente.fechaDocumento,
+        tipoDocumentoFinalId: data.tipoDocumentoFinalId ?? existente.tipoDocumentoFinalId,
+        fechaDcmtoAfectoNCND: data.fechaDcmtoAfectoNCND ?? existente.fechaDcmtoAfectoNCND,
+      });
     }
 
     // ✅ Validar que fechaDocumento y fechaVencimiento sean obligatorios

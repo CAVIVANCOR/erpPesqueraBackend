@@ -268,7 +268,8 @@ const listarPendientes = async (empresaId) => {
     return await prisma.deudaTributaria.findMany({
       where: {
         empresaId,
-        saldoPendiente: { gt: 0 }
+        saldoPendiente: { gt: 0 },
+        estadoId: { not: ESTADOS_DEUDA_TRIBUTARIA.ANULADO }
       },
       include: {
         tipoDeuda: {

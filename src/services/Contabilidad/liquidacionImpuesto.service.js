@@ -469,7 +469,16 @@ export async function reabrir(id, motivo, usuarioId) {
     }
     await prisma.$transaction(async (tx) => {
       for (const deuda of [liquidacion.deudaIgv, liquidacion.deudaRenta].filter(Boolean)) {
-        await tx.deudaTributaria.update({ where: { id: deuda.id }, data: { estadoId: ESTADO_DEUDA_TRIBUTARIA_ANULADA, actualizadoPor: usuarioId ? BigInt(usuarioId) : null } });
+        // Anulada = estado ANULADO y saldo 0: una deuda anulada nunca debe aparecer como pagable en Tesorería. El montoOriginal se conserva para auditoría.
+        await tx.deudaTributaria.update({
+          where: { id: deuda.id },
+          data: {
+            estadoId: ESTADO_DEUDA_TRIBUTARIA_ANULADA,
+            saldoPendiente: 0,
+            observaciones: `${deuda.observaciones || ""} | ANULADA POR REAPERTURA DE LA LIQUIDACION: ${String(motivo).trim().toUpperCase()}`.slice(0, 2000),
+            actualizadoPor: usuarioId ? BigInt(usuarioId) : null,
+          },
+        });
       }
       // Las retenciones que aplicó esta liquidación (misma fecha de aplicación que su aprobación) vuelven a estar disponibles
       await tx.retencion.updateMany({
