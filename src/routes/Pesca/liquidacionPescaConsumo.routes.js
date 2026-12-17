@@ -12,4 +12,12 @@ router.post('/novedad/:novedadId/embarcacion/:embarcacionId/calcular', controlle
 router.put('/novedad/:novedadId/embarcacion/:embarcacionId', controller.guardar);
 router.delete('/novedad/:novedadId/embarcacion/:embarcacionId', controller.eliminar);
 
+// Liquidaciones parciales: las faenas y gastos disponibles, el cálculo en vivo, crear, consultar, guardar y eliminar
+router.get('/novedad/:novedadId/embarcacion/:embarcacionId/parciales/disponibles', controller.disponiblesParcial);
+router.post('/novedad/:novedadId/embarcacion/:embarcacionId/parciales/calcular', controller.calcularParcial);
+router.post('/novedad/:novedadId/embarcacion/:embarcacionId/parciales', controller.crearParcial);
+router.get('/parcial/:id', controller.obtenerParcial);
+router.put('/parcial/:id', controller.guardarParcial);
+router.delete('/parcial/:id', controller.eliminarParcial);
+
 export default router;

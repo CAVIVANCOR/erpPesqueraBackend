@@ -23,3 +23,14 @@ export const obtener = responder((req) => liquidacionPescaConsumoService.calcula
 export const calcular = responder((req) => liquidacionPescaConsumoService.calcular(Number(req.params.novedadId), Number(req.params.embarcacionId), req.body));
 export const guardar = responder((req) => liquidacionPescaConsumoService.guardar(Number(req.params.novedadId), Number(req.params.embarcacionId), req.body, usuarioDe(req)));
 export const eliminar = responder((req) => liquidacionPescaConsumoService.eliminar(Number(req.params.novedadId), Number(req.params.embarcacionId)));
+
+// ── Liquidaciones PARCIALES (por las faenas y gastos que el usuario marca; sin katana ni número) ──
+export const disponiblesParcial = responder((req) =>
+  liquidacionPescaConsumoService.disponiblesParcial(Number(req.params.novedadId), Number(req.params.embarcacionId), req.query.liquidacionId ? Number(req.query.liquidacionId) : null),
+);
+// Recalcula una parcial con lo que se está editando (faenas y gastos marcados incluidos), sin guardar
+export const calcularParcial = responder((req) => liquidacionPescaConsumoService.calcularParcial(Number(req.params.novedadId), Number(req.params.embarcacionId), req.body));
+export const crearParcial = responder((req) => liquidacionPescaConsumoService.crearParcial(Number(req.params.novedadId), Number(req.params.embarcacionId), req.body, usuarioDe(req)), 201);
+export const obtenerParcial = responder((req) => liquidacionPescaConsumoService.obtenerParcial(Number(req.params.id)));
+export const guardarParcial = responder((req) => liquidacionPescaConsumoService.guardarParcial(Number(req.params.id), req.body, usuarioDe(req)));
+export const eliminarParcial = responder((req) => liquidacionPescaConsumoService.eliminarParcial(Number(req.params.id)));
