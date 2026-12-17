@@ -2064,7 +2064,7 @@ model DetMovsEntregaRendir {
   gastosAsociados      DetMovsEntregaRendir[] @relation("GastosDeAsignacion")
   gastosPlanificados   DetGastosPlanificados[]
   activoAfecto         Activo?              @relation("MovimientosEntregaRendirActivo", fields: [activoAfectoId], references: [id])
-
+  liquidacionesPescaConsumo  LiquidacionPescaConsumoMovimiento[]
   // ═══════════════════════════════════════════════════════════
   // ÍNDICES
   // ═══════════════════════════════════════════════════════════
@@ -4125,6 +4125,7 @@ model LiquidacionPescaConsumo {
   id                                 BigInt    @id @default(autoincrement())
   novedadPescaConsumoId              BigInt
   embarcacionId                      BigInt
+  esParcial                          Boolean   @default(false)   // true = liquidacion parcial de algunas faenas (sin katana ni numero); false = la liquidacion final de la embarcacion
   numeroLiquidacion                  String?   @db.VarChar(30)    // Manual, ej. "004-2026 FM"
   fechaLiquidacion                   DateTime?
   // Valores del calculo de ESTA liquidacion: se copian de la novedad al crearla y se pueden editar
@@ -4145,8 +4146,9 @@ model LiquidacionPescaConsumo {
   embarcacion          Embarcacion                   @relation(fields: [embarcacionId], references: [id])
   lineas               LiquidacionPescaConsumoLinea[]
   faenas               LiquidacionPescaConsumoFaena[]
+  movimientos          LiquidacionPescaConsumoMovimiento[]
 
-  @@unique([novedadPescaConsumoId, embarcacionId])
+  @@index([novedadPescaConsumoId, embarcacionId])
   @@index([embarcacionId])
 }
 
@@ -4181,6 +4183,20 @@ model LiquidacionPescaConsumoFaena {
   @@unique([liquidacionPescaConsumoId, faenaPescaConsumoId])
   @@index([faenaPescaConsumoId])
 }
+
+
+// Gastos y adelantos de la entrega a rendir (DetMovsEntregaRendir) que el usuario marco en una liquidacion parcial; un movimiento solo puede estar en una liquidacion
+model LiquidacionPescaConsumoMovimiento {
+  id                         BigInt    @id @default(autoincrement())
+  liquidacionPescaConsumoId  BigInt
+  detMovsEntregaRendirId     BigInt    @unique
+
+  liquidacion  LiquidacionPescaConsumo  @relation(fields: [liquidacionPescaConsumoId], references: [id], onDelete: Cascade)
+  movimiento   DetMovsEntregaRendir     @relation(fields: [detMovsEntregaRendirId], references: [id])
+
+  @@index([liquidacionPescaConsumoId])
+}
+
 
 
 model Pais {
