@@ -3527,7 +3527,7 @@ model FaenaPescaConsumo {
   calas                          CalaFaenaConsumo[]
   descargaFaenaConsumo           DescargaFaenaConsumo?
   accionesPrevias                DetAccionesPreviasFaenaConsumo[]
-
+  liquidacionesPescaConsumo      LiquidacionPescaConsumoFaena[]
 
 
   // Índices para performance
@@ -4144,6 +4144,7 @@ model LiquidacionPescaConsumo {
   novedadPescaConsumo  NovedadPescaConsumo           @relation(fields: [novedadPescaConsumoId], references: [id])
   embarcacion          Embarcacion                   @relation(fields: [embarcacionId], references: [id])
   lineas               LiquidacionPescaConsumoLinea[]
+  faenas               LiquidacionPescaConsumoFaena[]
 
   @@unique([novedadPescaConsumoId, embarcacionId])
   @@index([embarcacionId])
@@ -4164,6 +4165,23 @@ model LiquidacionPescaConsumoLinea {
   @@unique([liquidacionPescaConsumoId, descargaFaenaConsumoId])
   @@index([descargaFaenaConsumoId])
 }
+
+
+// Precios de UNA faena para ESTA liquidacion: solo lo que el usuario edito; vacio = el valor por defecto de la faena
+model LiquidacionPescaConsumoFaena {
+  id                         BigInt    @id @default(autoincrement())
+  liquidacionPescaConsumoId  BigInt
+  faenaPescaConsumoId        BigInt
+  precioGalonPetroleo        Decimal?  @db.Decimal(10, 2)   // Vacio = el precio del galon de la faena
+  precioKatanaPorKg          Decimal?  @db.Decimal(10, 2)   // Vacio = precio promedio por kg de lo descargado en la faena
+
+  liquidacion        LiquidacionPescaConsumo @relation(fields: [liquidacionPescaConsumoId], references: [id], onDelete: Cascade)
+  faenaPescaConsumo  FaenaPescaConsumo       @relation(fields: [faenaPescaConsumoId], references: [id])
+
+  @@unique([liquidacionPescaConsumoId, faenaPescaConsumoId])
+  @@index([faenaPescaConsumoId])
+}
+
 
 model Pais {
   id           BigInt         @id @default(autoincrement())
