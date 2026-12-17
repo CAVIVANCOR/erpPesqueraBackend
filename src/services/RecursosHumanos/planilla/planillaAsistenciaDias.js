@@ -157,7 +157,7 @@ export function clasificarDiasConHorario(rango, suspensiones, personalId, datos)
 
   const r = {
     laborados: 0, descansos: 0, faltas: 0, diasFalta: new Set(), sinResolver: [], sinHorario: [],
-    feriadosTrabajados: 0, descansosSustitutorios: 0, comision: 0, compensadasHoras: 0, minutosTardanza: 0, diasTarde: 0, horasExtra25: 0, horasExtra35: 0, horasExtra: 0, extraPorDia: [],
+    feriadosTrabajados: 0, feriadosEnDescanso: 0, descansosSustitutorios: 0, comision: 0, compensadasHoras: 0, minutosTardanza: 0, diasTarde: 0, horasExtra25: 0, horasExtra35: 0, horasExtra: 0, extraPorDia: [],
   };
   for (let d = rango.inicio; d <= rango.fin; d++) {
     if (suspendidos.has(d)) continue;
@@ -178,6 +178,9 @@ export function clasificarDiasConHorario(rango, suspensiones, personalId, datos)
       else r.descansos += 1;
       // Feriado del calendario trabajado en un horario que labora en feriados: candidato al pago doble (días completos, sin importar las horas)
       if (laborable && datos.calendario.get(texto)?.tipoDia === 'FERIADO') r.feriadosTrabajados += 1;
+      // Feriado del calendario trabajado en un horario que NO labora en feriados (p. ej. FLEXIBLE): no es candidato al pago doble de la
+      // planilla fiscal (se trata como descanso trabajado), pero la planilla gerencial sí lo paga doble; se informa aparte para esa decisión.
+      else if (!laborable && datos.calendario.get(texto)?.tipoDia === 'FERIADO') r.feriadosEnDescanso += 1;
       // Horas extra (solo reloj): las que exceden la jornada del horario o todas las de un día de descanso
       const extra = laborable ? Math.max(0, horas - Number(horario.dia.horasJornada)) : horas;
       if (extra > 0) {

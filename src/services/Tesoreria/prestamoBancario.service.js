@@ -614,6 +614,15 @@ const actualizar = async (id, data) => {
 
     await validarPrestamoBancario({ ...data, id });
 
+    // Un préstamo de SALDO INICIAL no se desembolsa en Tesorería: su estado lo recalcula el sistema desde las cuotas (vence, vigente, pagado),
+    // así que "Aprobado" se perdería al grabar y Tesorería Pendientes nunca lo listaría (solo lista préstamos normales). Se avisa en lugar de revertirlo en silencio.
+    const seraSaldoInicial = data.esSaldoInicial !== undefined ? Boolean(data.esSaldoInicial) : Boolean(existente.esSaldoInicial);
+    if (seraSaldoInicial && Number(data.estadoId) === ESTADO_PRESTAMO_BANCARIO.APROBADO && Number(existente.estadoId) !== ESTADO_PRESTAMO_BANCARIO.APROBADO) {
+      throw new ValidationError(
+        `El préstamo ${existente.numeroPrestamo} está marcado como "Saldo Inicial": el sistema calcula su estado según sus cuotas y no pasa por el desembolso de Tesorería, por eso "Aprobado" no se conserva. Si el dinero aún no se ha desembolsado y debe aparecer en Tesorería Pendientes, cambie "¿Es Saldo Inicial?" a "Préstamo Normal" y grabe.`,
+      );
+    }
+
     // Modalidad del interés del factoring (descontado por adelantado / diferido en las cuotas)
     const tipoPrestamoDef = await prisma.tipoPrestamo.findUnique({ where: { id: data.tipoPrestamoId }, select: { esFactoring: true, esFactoringCompras: true } });
     const tipoFactoring = tipoFactoringDe(tipoPrestamoDef);
@@ -830,33 +839,72 @@ const eliminar = async (id) => {
       where: { id },
       include: {
         cuotas: true,
-        desembolsos: true,
+        _count: {
+          select: {
+            pagosCuentaPorPagar: true,
+            pagosCuentaPorCobrar: true,
+            asientosContables: true,
+            prestamosRefinanciadores: true,
+            cesionesComoCedente: true,
+            cesionesComoDeudor: true,
+          },
+        },
       },
     });
 
     if (!existente) throw new NotFoundError("Préstamo bancario no encontrado");
 
-    // Validar que no tenga cuotas pagadas
+    // Cada bloqueo dice QUÉ lo impide y QUÉ hacer, para que el usuario pueda resolverlo sin adivinar
+    const numero = existente.numeroPrestamo;
     const cuotasPagadas = existente.cuotas.filter((c) =>
       [ESTADO_CUOTA_PRESTAMO.PAGADO, ESTADO_CUOTA_PRESTAMO.PAGO_PARCIAL].includes(Number(c.estadoCuotaId)),
     );
-    if (cuotasPagadas.length > 0) {
+    const pagosCuotas = await prisma.pagoCuotaPrestamo.count({ where: { cuotaPrestamo: { prestamoBancarioId: id } } });
+    if (cuotasPagadas.length > 0 || pagosCuotas > 0) {
       throw new ConflictError(
-        "No se puede eliminar el préstamo porque tiene cuotas pagadas.",
+        `No se puede eliminar el préstamo ${numero} porque tiene ${pagosCuotas || cuotasPagadas.length} pago(s) de cuotas registrados. Revierta primero esos pagos en Tesorería > Revertir Operación.`,
       );
     }
-
-    // Validar que no tenga desembolsos registrados
-    if (existente.desembolsos && existente.desembolsos.length > 0) {
+    if (existente.movimientoCajaDesembolsoId) {
       throw new ConflictError(
-        "No se puede eliminar el préstamo porque tiene desembolsos registrados.",
+        `No se puede eliminar el préstamo ${numero} porque ya tiene su desembolso registrado en caja. Revierta primero el desembolso en Tesorería > Revertir Operación; el préstamo volverá a Aprobado y podrá eliminarlo.`,
+      );
+    }
+    const { pagosCuentaPorPagar, pagosCuentaPorCobrar, asientosContables, prestamosRefinanciadores, cesionesComoCedente, cesionesComoDeudor } = existente._count;
+    if (pagosCuentaPorCobrar > 0 || pagosCuentaPorPagar > 0) {
+      throw new ConflictError(
+        `No se puede eliminar el préstamo ${numero} porque tiene ${pagosCuentaPorCobrar + pagosCuentaPorPagar} factura(s) canjeadas por factoring. Revierta primero la operación de desembolso del factoring en Tesorería > Revertir Operación.`,
+      );
+    }
+    if (cesionesComoCedente > 0 || cesionesComoDeudor > 0) {
+      throw new ConflictError(
+        `No se puede eliminar el préstamo ${numero} porque participa en una cesión de factoring entre empresas relacionadas. Revierta primero esa cesión en Contabilidad > Conciliación entre Relacionadas o su desembolso en Tesorería.`,
+      );
+    }
+    if (prestamosRefinanciadores > 0) {
+      throw new ConflictError(
+        `No se puede eliminar el préstamo ${numero} porque ${prestamosRefinanciadores} préstamo(s) lo refinancian. Elimine o modifique primero el préstamo que lo refinancia.`,
+      );
+    }
+    if (asientosContables > 0) {
+      throw new ConflictError(
+        `No se puede eliminar el préstamo ${numero} porque tiene ${asientosContables} asiento(s) contable(s) asociados. Elimine primero esos asientos en Contabilidad > Asientos Contables.`,
       );
     }
 
     // Guardar lineaCreditoId antes de eliminar
     const lineaCreditoId = existente.lineaCreditoId;
 
-    await prisma.prestamoBancario.delete({ where: { id } });
+    try {
+      await prisma.prestamoBancario.delete({ where: { id } });
+    } catch (errBorrado) {
+      if (errBorrado.code === "P2003") {
+        throw new ConflictError(
+          `No se puede eliminar el préstamo ${numero} porque otros registros del sistema lo tienen referenciado (${errBorrado.meta?.field_name || errBorrado.meta?.constraint || "relación"}). Revise sus operaciones en Tesorería y revierta las que dependan de él.`,
+        );
+      }
+      throw errBorrado;
+    }
 
     // ⭐ ACTUALIZAR SALDOS DE LÍNEA DE CRÉDITO (SI ESTABA VINCULADO)
     if (lineaCreditoId) {

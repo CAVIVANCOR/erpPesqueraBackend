@@ -505,9 +505,12 @@ export async function calcularPlanilla(tx, planilla) {
     const diasSinMovilidad = sumaDias((s) => !s.tipo.pagaMovilidad) + diasFaltas;
     // Jornalero: días laborados + domingos y feriados del periodo (si laboró) + vacaciones y licencias con goce.
     // Los demás: días cubiertos menos subsidios, licencias sin goce y faltas injustificadas.
+    // Gerencial: un feriado trabajado cuenta como día laborado (el horario flexible lo registra como descanso trabajado); así quien solo trabajó
+    // el feriado también cobra su día y el pago doble, en lugar de quedar sin boleta
+    const feriadosComoLaborados = esPlanillaGerencial ? asistencia?.feriadosEnDescanso || 0 : 0;
     const dias =
       asistencia && contrato.esJornal
-        ? asistencia.laborados + (asistencia.laborados > 0 ? asistencia.descansos : 0) + diasVacaciones + diasConGoce
+        ? asistencia.laborados + feriadosComoLaborados + (asistencia.laborados + feriadosComoLaborados > 0 ? asistencia.descansos - feriadosComoLaborados : 0) + diasVacaciones + diasConGoce
         : Math.max(0, diasCubiertos - diasSubsidiados - diasSinGoce - diasFaltas);
     if (dias <= 0) continue;
     const diasBasico = Math.max(0, dias - diasVacaciones);
@@ -584,7 +587,8 @@ export async function calcularPlanilla(tx, planilla) {
       HORAS_EXTRA_35: horasExtra35,
       HORAS_POR_COMPENSAR: pendienteCompensar,
       // Feriados del calendario trabajados (día completo) en un horario que labora en feriados, menos los compensados con descanso sustitutorio
-      DIAS_FERIADO_TRABAJADO: Math.max(0, (asistencia?.feriadosTrabajados || 0) - (asistencia?.descansosSustitutorios || 0)),
+      // En la planilla GERENCIAL todo feriado del calendario trabajado se paga doble, aunque el horario del trabajador no labore en feriados
+      DIAS_FERIADO_TRABAJADO: Math.max(0, (asistencia?.feriadosTrabajados || 0) + (esPlanillaGerencial ? asistencia?.feriadosEnDescanso || 0 : 0) - (asistencia?.descansosSustitutorios || 0)),
       // Valor de un día del trabajador (jornal, o remuneración básica entre los días base del mes) y empresa de la planilla (para conceptos de una sola empresa)
       TARIFA_DIA: tarifaDia,
       EMPRESA_ID: Number(planilla.empresaId),
