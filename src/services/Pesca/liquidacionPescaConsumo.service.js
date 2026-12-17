@@ -16,6 +16,9 @@ import { MONEDA_SOLES_ID } from "../../utils/letrasCambio.constants.js";
  *   BASE TRIPULANTES = utilidad × porcentaje base; menos los adelantos a tripulantes = TOTAL POR COBRAR.
  *   MOTORISTA = base ÷ cantidad de personal ÷ divisor.   PATRÓN = kg totales × precio por kg del patrón.
  *   TOTAL POR PAGAR = por cobrar + motorista + patrón.   KATANA = kg del rango (según las TN totales de la embarcación) × precio por kg.
+ *   PRECIOS POR FAENA: el petróleo y la katana se valorizan faena por faena. Los kg de katana del rango se reparten entre las faenas según sus kg
+ *   descargados. Precio de cada faena = el editado en esta liquidación (LiquidacionPescaConsumoFaena) > el editado a nivel de liquidación (aplica a
+ *   todas las faenas sin edición propia) > el de la faena (galón de la faena; katana = precio promedio por kg de lo que descargó esa faena).
  *
  * Todo valor del cálculo es editable: los que el usuario no toca salen de la descarga, la faena o la novedad (valor por defecto).
  */
@@ -66,7 +69,7 @@ const calcular = async (novedadId, embarcacionId, edicion = null) => {
       cargarFaenas(novedadId, embarcacionId),
       prisma.liquidacionPescaConsumo.findUnique({
         where: { novedadPescaConsumoId_embarcacionId: { novedadPescaConsumoId: BigInt(novedadId), embarcacionId: BigInt(embarcacionId) } },
-        include: { lineas: true },
+        include: { lineas: true, faenas: true },
       }),
     ]);
     if (faenas.length === 0) {
@@ -76,6 +79,10 @@ const calcular = async (novedadId, embarcacionId, edicion = null) => {
     const advertencias = [];
     const editadas = new Map((edicion?.lineas || []).map((l) => [String(l.descargaId), l]));
     const guardadas = new Map((guardada?.lineas || []).map((l) => [String(l.descargaFaenaConsumoId), l]));
+    // Precios editados por faena (petróleo y katana): lo que se está editando y, si no, lo guardado
+    const editadasFaena = new Map((edicion?.faenas || []).map((f) => [String(f.faenaId), f]));
+    const guardadasFaena = new Map((guardada?.faenas || []).map((f) => [String(f.faenaPescaConsumoId), f]));
+    const precioEditadoFaena = (faenaId, campo) => elegir(editadasFaena.get(String(faenaId))?.[campo], guardadasFaena.get(String(faenaId))?.[campo]);
 
     // ── INGRESOS: una fila por descarga ──
     const lineas = [];
@@ -151,7 +158,8 @@ const calcular = async (novedadId, embarcacionId, edicion = null) => {
       .filter((f) => n(f.combustibleConsumido) > 0)
       .map((f) => {
         const precioFaena = n(f.PrecioGalonPetroleoSoles);
-        const precioGalon = parametros.precioGalonPetroleo ?? precioFaena;
+        const editadoFaena = precioEditadoFaena(f.id, "precioGalonPetroleo");
+        const precioGalon = hayValor(editadoFaena) ? n(editadoFaena) : (parametros.precioGalonPetroleo ?? precioFaena);
         return {
           faenaId: f.id,
           fecha: f.fechaDescarga || f.fechaSalida,
@@ -162,7 +170,7 @@ const calcular = async (novedadId, embarcacionId, edicion = null) => {
         };
       });
     for (const l of petroleoLineas) {
-      if (l.precioGalon <= 0) advertencias.push(`La faena ${l.faenaId} consumió ${l.galones} galones de petróleo pero no tiene precio del galón: indíquelo en la faena o en esta liquidación.`);
+      if (l.precioGalon <= 0) advertencias.push(`La faena ${l.faenaId} consumió ${l.galones} galones de petróleo pero no tiene precio del galón: indíquelo en la faena o en la tabla "Precios por faena" de esta liquidación.`);
     }
     const totalPetroleo = r2(petroleoLineas.reduce((s, l) => s + l.total, 0));
     const totalGalones = r2(petroleoLineas.reduce((s, l) => s + l.galones, 0));
@@ -223,12 +231,53 @@ const calcular = async (novedadId, embarcacionId, edicion = null) => {
     const rango = rangos.find((r) => totalTm >= n(r.rangoInicialTn) && totalTm < n(r.rangoFinaTn)) || null;
     const katanaKg = rango ? n(rango.kgOtorgadoCalculo) : 0;
     if (!rango && totalTm > 0) advertencias.push(`Las ${totalTm} TN de la embarcación no caen en ningún rango de katana de la empresa: no se otorga katana.`);
+    // Kg e ingresos de cada faena (las descargas ya traen los valores editados): base del reparto de la katana y del precio promedio por defecto
+    const kgPorFaena = new Map();
+    const ingresoPorFaena = new Map();
+    for (const l of lineas) {
+      kgPorFaena.set(String(l.faenaId), (kgPorFaena.get(String(l.faenaId)) || 0) + l.kg);
+      ingresoPorFaena.set(String(l.faenaId), (ingresoPorFaena.get(String(l.faenaId)) || 0) + l.total);
+    }
+    const faenasConKg = faenas.filter((f) => (kgPorFaena.get(String(f.id)) || 0) > 0);
+    const ultimaConKg = faenasConKg.length > 0 ? String(faenasConKg[faenasConKg.length - 1].id) : null;
+    let kgKatanaPorRepartir = katanaKg;
+    const faenasPrecios = faenas.map((f) => {
+      const clave = String(f.id);
+      const kg = r3(kgPorFaena.get(clave) || 0);
+      const defectoKatana = kg > 0 ? r2((ingresoPorFaena.get(clave) || 0) / kg) : 0;
+      const editadoKatana = precioEditadoFaena(f.id, "precioKatanaPorKg");
+      const precioKatana = hayValor(editadoKatana) ? n(editadoKatana) : parametrosEditados.precioKatanaPorKg ? parametros.precioKatanaPorKg : defectoKatana;
+      // Reparto proporcional a los kg descargados; la última faena con kg toma el resto para que la suma sea exactamente la del rango
+      const kgKatana = kg <= 0 || totalKg <= 0 ? 0 : clave === ultimaConKg ? r3(kgKatanaPorRepartir) : r3((katanaKg * kg) / totalKg);
+      kgKatanaPorRepartir -= kgKatana;
+      const precioFaena = n(f.PrecioGalonPetroleoSoles);
+      const editadoGalon = precioEditadoFaena(f.id, "precioGalonPetroleo");
+      const precioGalon = hayValor(editadoGalon) ? n(editadoGalon) : (parametros.precioGalonPetroleo ?? precioFaena);
+      if (kgKatana > 0 && precioKatana <= 0) advertencias.push(`La faena ${f.id} recibe ${kgKatana} kg de katana pero no tiene precio por kg: indíquelo en la tabla "Precios por faena" de esta liquidación.`);
+      return {
+        faenaId: f.id,
+        fecha: f.fechaDescarga || f.fechaSalida,
+        kg,
+        tm: r3(kg / 1000),
+        galones: n(f.combustibleConsumido),
+        precioGalon,
+        precioGalonDefecto: precioFaena,
+        totalPetroleo: r2(n(f.combustibleConsumido) * precioGalon),
+        kgKatana,
+        precioKatana,
+        precioKatanaDefecto: defectoKatana,
+        totalKatana: r2(kgKatana * precioKatana),
+        editado: { precioGalonPetroleo: hayValor(editadoGalon), precioKatanaPorKg: hayValor(editadoKatana) },
+      };
+    });
+    const totalKatana = r2(faenasPrecios.reduce((suma, f) => suma + f.totalKatana, 0));
     const katana = {
       tnTotal: totalTm,
       rango: rango ? { inicial: n(rango.rangoInicialTn), final: n(rango.rangoFinaTn) } : null,
       kg: katanaKg,
-      precioPorKg: parametros.precioKatanaPorKg,
-      total: r2(katanaKg * parametros.precioKatanaPorKg),
+      // Precio promedio ponderado de las faenas (cada una se valoriza a su propio precio)
+      precioPorKg: katanaKg > 0 ? r2(totalKatana / katanaKg) : parametros.precioKatanaPorKg,
+      total: totalKatana,
     };
     const totalFinal = r2(totalPorPagar + katana.total);
 
@@ -260,6 +309,7 @@ const calcular = async (novedadId, embarcacionId, edicion = null) => {
       defectoParametros,
       ingresos: { lineas, totalCubetas, totalKg, totalTm, total: totalIngresos },
       petroleo: { lineas: petroleoLineas, totalGalones, total: totalPetroleo },
+      faenas: faenasPrecios,
       gastos: { grupos, lineas: gastos, total: totalGastos },
       adelantos: { lineas: adelantos, total: totalAdelantos },
       resumen: {
@@ -447,6 +497,17 @@ const guardar = async (novedadId, embarcacionId, data = {}, usuarioId = null) =>
       };
     });
 
+    // Precios editados por faena (petróleo y katana): solo se guardan las faenas con algún precio escrito
+    const faenasValidas = new Set(faenas.map((f) => String(f.id)));
+    const preciosFaena = (data.faenas || []).map((f) => {
+      if (!faenasValidas.has(String(f.faenaId))) throw new ValidationError(`La faena ${f.faenaId} no pertenece a esta embarcación en la novedad.`);
+      return {
+        faenaPescaConsumoId: BigInt(f.faenaId),
+        precioGalonPetroleo: aDecimalOpcional(f.precioGalonPetroleo, `El precio del galón de petróleo de la faena ${f.faenaId}`),
+        precioKatanaPorKg: aDecimalOpcional(f.precioKatanaPorKg, `El precio por kg de katana de la faena ${f.faenaId}`),
+      };
+    });
+
     await prisma.$transaction(async (tx) => {
       const cabecera = await tx.liquidacionPescaConsumo.upsert({
         where: { novedadPescaConsumoId_embarcacionId: { novedadPescaConsumoId: BigInt(novedadId), embarcacionId: BigInt(embarcacionId) } },
@@ -458,6 +519,11 @@ const guardar = async (novedadId, embarcacionId, data = {}, usuarioId = null) =>
       const conEdicion = lineas.filter((l) => hayValor(l.nroCubetas) || hayValor(l.kgPorCubeta) || hayValor(l.precioPorKg));
       if (conEdicion.length > 0) {
         await tx.liquidacionPescaConsumoLinea.createMany({ data: conEdicion.map((l) => ({ ...l, liquidacionPescaConsumoId: cabecera.id })) });
+      }
+      await tx.liquidacionPescaConsumoFaena.deleteMany({ where: { liquidacionPescaConsumoId: cabecera.id } });
+      const faenasConPrecio = preciosFaena.filter((f) => hayValor(f.precioGalonPetroleo) || hayValor(f.precioKatanaPorKg));
+      if (faenasConPrecio.length > 0) {
+        await tx.liquidacionPescaConsumoFaena.createMany({ data: faenasConPrecio.map((f) => ({ ...f, liquidacionPescaConsumoId: cabecera.id })) });
       }
     });
     return await calcular(novedadId, embarcacionId);
