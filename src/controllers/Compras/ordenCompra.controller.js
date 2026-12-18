@@ -180,10 +180,11 @@ export const regenerarKardex = async (req, res, next) => {
       return res.status(401).json({ error: 'Usuario no autenticado' });
     }
 
-    const resultado = await ordenCompraService.regenerarKardex(
-      Number(id),
-      Number(usuarioId)
-    );
+    // Con el diálogo (almacén, direcciones, concepto...): se elimina el movimiento actual y se crea el nuevo con lo elegido.
+    // Sin datos (regeneración masiva): se rehace con los datos del movimiento actual y de la orden.
+    const resultado = req.body?.almacenId
+      ? await ordenCompraService.regenerarKardexConDatos(Number(id), req.body, Number(usuarioId))
+      : await ordenCompraService.regenerarKardex(Number(id), Number(usuarioId));
 
     res.json(toJSONBigInt(resultado));
   } catch (error) {

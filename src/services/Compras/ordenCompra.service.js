@@ -1742,236 +1742,275 @@ const obtenerDireccionProveedor = async (proveedorId, tx) => {
   return direcciones[0].id;
 };
 
+/**
+ * Crea el movimiento de ingreso a almacén de una orden de compra con lo elegido en el diálogo, DENTRO de una transacción ya abierta
+ * (la usan Generar Kardex y Regenerar Kardex). Además de crear el movimiento, la orden recibe la dirección de destino elegida
+ * como su dirección de recepción de almacén: lo que se decide al generar el kardex queda también en la compra.
+ */
+const crearKardexIngresoEnTransaccion = async (tx, id, datosKardex, usuarioId) => {
+  // ========================================
+  // PASO 1: OBTENER Y VALIDAR ORDEN DE COMPRA
+  // ========================================
+  const orden = await tx.ordenCompra.findUnique({
+    where: { id },
+    include: {
+      empresa: true,
+      serieDoc: true,
+      detalles: {
+        include: {
+          producto: {
+            include: {
+              unidadMedida: true,
+            },
+          },
+        },
+      },
+    },
+  });
+
+  if (!orden) throw new NotFoundError("OrdenCompra no encontrada");
+
+  // Validar que la orden esté en estado válido para generar kardex
+  const estadoId = Number(orden.estadoId);
+  const estadosValidos = [
+    ESTADO_ORDEN_COMPRA.APROBADO,
+    ESTADO_ORDEN_COMPRA.PARTICIONADA,
+    ESTADO_ORDEN_COMPRA.FACTURADA,
+  ];
+  if (!estadosValidos.includes(estadoId)) {
+    throw new ValidationError(
+      "Solo se puede generar movimiento para órdenes APROBADAS, PARTICIONADAS o FACTURADAS",
+    );
+  }
+
+  if (orden.movIngresoAlmacenId) {
+    throw new ValidationError(
+      "Esta orden ya tiene un movimiento de almacén generado",
+    );
+  }
+
+  if (!orden.detalles || orden.detalles.length === 0) {
+    throw new ValidationError(
+      "La orden no tiene detalles para generar el movimiento",
+    );
+  }
+
+  // ========================================
+  // PASO 2: VALIDAR DATOS DEL DIÁLOGO
+  // ========================================
+  if (!datosKardex.almacenId) {
+    throw new ValidationError("Debe seleccionar un almacén");
+  }
+
+  if (!datosKardex.conceptoMovAlmacenId) {
+    throw new ValidationError("Debe seleccionar un concepto de movimiento");
+  }
+
+  if (!datosKardex.dirOrigenId) {
+    throw new ValidationError("Debe seleccionar una dirección de origen");
+  }
+
+  if (!datosKardex.dirDestinoId) {
+    throw new ValidationError("Debe seleccionar una dirección de destino");
+  }
+
+  if (!datosKardex.fechaIngreso) {
+    throw new ValidationError("Debe especificar la fecha de ingreso");
+  }
+
+  if (!datosKardex.estadoId) {
+    throw new ValidationError("Debe seleccionar un estado de mercadería");
+  }
+
+  if (!datosKardex.estadoCalidadId) {
+    throw new ValidationError("Debe seleccionar un estado de calidad");
+  }
+
+  // ========================================
+  // PASO 3: OBTENER CONCEPTO Y TIPO DE DOCUMENTO
+  // ========================================
+  const concepto = await tx.conceptoMovAlmacen.findUnique({
+    where: { id: datosKardex.conceptoMovAlmacenId },
+  });
+
+  if (!concepto) {
+    throw new ValidationError("El concepto de movimiento no existe");
+  }
+
+  // ========================================
+  // PASO 4: OBTENER RESPONSABLE DE ALMACÉN
+  // ========================================
+  const parametroAprobador = await tx.parametroAprobador.findFirst({
+    where: {
+      empresaId: orden.empresaId,
+      moduloSistemaId: Number(6), // ALMACÉN
+      cesado: false,
+    },
+  });
+
+  if (!parametroAprobador || !parametroAprobador.personalRespId) {
+    throw new ValidationError(
+      "No se encontró responsable de almacén configurado",
+    );
+  }
+
+  // ========================================
+  // PASO 5: TIPO DE DOCUMENTO Y SERIE DEL MOVIMIENTO DE ALMACÉN
+  // ========================================
+  // El movimiento de ingreso es un documento de ALMACÉN (vale de ingreso), no el comprobante de la compra (factura): su tipo de
+  // documento lo envía el diálogo y su serie es la del tipo de almacén del almacén elegido (001 materia prima, 002 producto final...).
+  if (!datosKardex.tipoDocumentoAlmacen) {
+    throw new ValidationError("Falta el tipo de documento de almacén del ingreso (vale de ingreso): vuelva a abrir el diálogo de generación.");
+  }
+  const tipoDocumentoIdMovimiento = Number(datosKardex.tipoDocumentoAlmacen);
+  const tipoDocumentoMovimiento = await tx.tipoDocumento.findUnique({ where: { id: tipoDocumentoIdMovimiento } });
+  if (!tipoDocumentoMovimiento || tipoDocumentoMovimiento.esParaAlmacen !== true) {
+    throw new ValidationError(`El tipo de documento ${tipoDocumentoIdMovimiento} no es un documento de almacén: no se puede usar para el ingreso.`);
+  }
+  const almacenMovimiento = await tx.almacen.findUnique({
+    where: { id: BigInt(datosKardex.almacenId) },
+    include: { tipoAlmacen: { select: { nombre: true } } },
+  });
+  if (!almacenMovimiento) throw new ValidationError("El almacén seleccionado no existe");
+  const serieMovAlmacen = await tx.serieDoc.findFirst({
+    where: {
+      empresaId: orden.empresaId,
+      tipoDocumentoId: tipoDocumentoIdMovimiento,
+      tipoAlmacenId: almacenMovimiento.tipoAlmacenId,
+      activo: true,
+    },
+    orderBy: { id: "asc" },
+  });
+  if (!serieMovAlmacen) {
+    throw new ValidationError(
+      `No hay una serie activa de ${tipoDocumentoMovimiento.descripcion} para almacenes de tipo ${almacenMovimiento.tipoAlmacen?.nombre || almacenMovimiento.tipoAlmacenId} en esta empresa: créela en Series de Documento (tipo de documento ${tipoDocumentoMovimiento.descripcion}, tipo de almacén ${almacenMovimiento.tipoAlmacen?.nombre || ""}).`,
+    );
+  }
+
+  // ========================================
+  // PASO 6: PREPARAR CABECERA DEL MOVIMIENTO
+  // ========================================
+  const cabecera = {
+    empresaId: orden.empresaId,
+    almacenId: datosKardex.almacenId,
+    tipoDocumentoId: tipoDocumentoIdMovimiento,
+    conceptoMovAlmacenId: datosKardex.conceptoMovAlmacenId,
+    serieDocId: serieMovAlmacen.id,
+    fechaDocumento: datosKardex.fechaDocumento || new Date(),
+    entidadComercialId: orden.proveedorId,
+    estadoDocAlmacenId: Number(30), // PENDIENTE
+    esCustodia: false,
+    personalRespAlmacen: parametroAprobador.personalRespId,
+    ordenCompraId: orden.id,
+    unidadNegocioId: orden.unidadNegocioId, // ⭐ HEREDADO de OrdenCompra
+    dirOrigenId: datosKardex.dirOrigenId,
+    dirDestinoId: datosKardex.dirDestinoId,
+    // Guía de remisión que entrega el proveedor (opcional): su número y su fecha
+    numGuiaSunat: datosKardex.numGuiaSunat ? String(datosKardex.numGuiaSunat).trim().toUpperCase().slice(0, 40) : null,
+    fechaGuiaSunat: datosKardex.fechaGuiaSunat ? new Date(datosKardex.fechaGuiaSunat) : null,
+    observaciones: datosKardex.observaciones || `Ingreso por Orden de Compra ${orden.numeroDocumento}`,
+  };
+
+  // ========================================
+  // PASO 7: PREPARAR DETALLES DEL MOVIMIENTO
+  // ========================================
+  const detalles = orden.detalles.map((det) => ({
+    productoId: det.productoId,
+    cantidad: det.cantidad,
+    peso: calcularPesoDetalle(det),
+    lote: datosKardex.lote || "",
+    fechaProduccion: null, // ⭐ NULL para compras
+    fechaVencimiento: datosKardex.fechaVencimiento || null,
+    fechaIngreso: datosKardex.fechaIngreso,
+    nroSerie: "",
+    nroContenedor: "",
+    estadoMercaderiaId: Number(datosKardex.estadoId),
+    estadoCalidadId: Number(datosKardex.estadoCalidadId),
+    entidadComercialId: orden.proveedorId,
+    esCustodia: false,
+    empresaId: orden.empresaId,
+    costoUnitario: det.precioUnitario || 0,
+    ...calcularDatosComerciales(det),
+    // Descripción complementaria de la línea de compra (sin las notas internas de la importación SIRE ni la marca de anticipos)
+    observaciones: observacionImprimible(det.observaciones),
+    detalleReqCompraId: det.detalleReqCompraId || null,
+    ubicacionFisicaDestinoId: datosKardex.ubicacionFisicaId ? Number(datosKardex.ubicacionFisicaId) : null, // ⭐ AGREGAR ESTA LÍNEA
+  }));
+
+  // ========================================
+  // PASO 8: CREAR MOVIMIENTO DE ALMACÉN (SIN KARDEX - PENDIENTE)
+  // ========================================
+  const resultado =
+    await crearMovimientoAlmacenService.crearMovimientoAlmacenCompleto(
+      cabecera,
+      detalles,
+      usuarioId,
+      tx, // Pasar la transacción actual
+    );
+
+  // ========================================
+  // PASO 9: ACTUALIZAR ORDEN DE COMPRA
+  // ========================================
+  const ordenActualizada = await tx.ordenCompra.update({
+    where: { id },
+    data: {
+      movIngresoAlmacenId: resultado.movimiento.id,
+      // La dirección de destino elegida al generar el kardex pasa a ser la dirección de recepción de almacén de la compra
+      direccionRecepcionAlmacenId: datosKardex.dirDestinoId ? BigInt(datosKardex.dirDestinoId) : undefined,
+      actualizadoEn: new Date(),
+    },
+    include: {
+      empresa: true,
+      tipoDocumento: true,
+      proveedor: true,
+      detalles: {
+        include: {
+          producto: true,
+        },
+      },
+    },
+  });
+
+  return {
+    orden: ordenActualizada,
+    movimientoId: resultado.movimiento.id, // ⭐ RETORNAR ID PARA REDIRECCIÓN
+    movimiento: resultado.movimiento,
+  };
+};
+
 const generarKardex = async (id, datosKardex, usuarioId) => {
   try {
-    return await prisma.$transaction(async (tx) => {
-      // ========================================
-      // PASO 1: OBTENER Y VALIDAR ORDEN DE COMPRA
-      // ========================================
-      const orden = await tx.ordenCompra.findUnique({
-        where: { id },
-        include: {
-          empresa: true,
-          serieDoc: true,
-          detalles: {
-            include: {
-              producto: {
-                include: {
-                  unidadMedida: true,
-                },
-              },
-            },
-          },
-        },
-      });
+    return await prisma.$transaction((tx) => crearKardexIngresoEnTransaccion(tx, id, datosKardex, usuarioId), { timeout: 60000, maxWait: 10000 });
+  } catch (err) {
+    if (err instanceof NotFoundError || err instanceof ValidationError)
+      throw err;
+    if (err.code && err.code.startsWith("P"))
+      throw new DatabaseError("Error de base de datos", err.message);
+    throw err;
+  }
+};
 
-      if (!orden) throw new NotFoundError("OrdenCompra no encontrada");
-
-      // Validar que la orden esté en estado válido para generar kardex
-      const estadoId = Number(orden.estadoId);
-      const estadosValidos = [
-        ESTADO_ORDEN_COMPRA.APROBADO,
-        ESTADO_ORDEN_COMPRA.PARTICIONADA,
-        ESTADO_ORDEN_COMPRA.FACTURADA,
-      ];
-      if (!estadosValidos.includes(estadoId)) {
-        throw new ValidationError(
-          "Solo se puede generar movimiento para órdenes APROBADAS, PARTICIONADAS o FACTURADAS",
-        );
-      }
-
-      if (orden.movIngresoAlmacenId) {
-        throw new ValidationError(
-          "Esta orden ya tiene un movimiento de almacén generado",
-        );
-      }
-
-      if (!orden.detalles || orden.detalles.length === 0) {
-        throw new ValidationError(
-          "La orden no tiene detalles para generar el movimiento",
-        );
-      }
-
-      // ========================================
-      // PASO 2: VALIDAR DATOS DEL DIÁLOGO
-      // ========================================
-      if (!datosKardex.almacenId) {
-        throw new ValidationError("Debe seleccionar un almacén");
-      }
-
-      if (!datosKardex.conceptoMovAlmacenId) {
-        throw new ValidationError("Debe seleccionar un concepto de movimiento");
-      }
-
-      if (!datosKardex.dirOrigenId) {
-        throw new ValidationError("Debe seleccionar una dirección de origen");
-      }
-
-      if (!datosKardex.dirDestinoId) {
-        throw new ValidationError("Debe seleccionar una dirección de destino");
-      }
-
-      if (!datosKardex.fechaIngreso) {
-        throw new ValidationError("Debe especificar la fecha de ingreso");
-      }
-
-      if (!datosKardex.estadoId) {
-        throw new ValidationError("Debe seleccionar un estado de mercadería");
-      }
-
-      if (!datosKardex.estadoCalidadId) {
-        throw new ValidationError("Debe seleccionar un estado de calidad");
-      }
-
-      // ========================================
-      // PASO 3: OBTENER CONCEPTO Y TIPO DE DOCUMENTO
-      // ========================================
-      const concepto = await tx.conceptoMovAlmacen.findUnique({
-        where: { id: datosKardex.conceptoMovAlmacenId },
-      });
-
-      if (!concepto) {
-        throw new ValidationError("El concepto de movimiento no existe");
-      }
-
-      // ========================================
-      // PASO 4: OBTENER RESPONSABLE DE ALMACÉN
-      // ========================================
-      const parametroAprobador = await tx.parametroAprobador.findFirst({
-        where: {
-          empresaId: orden.empresaId,
-          moduloSistemaId: Number(6), // ALMACÉN
-          cesado: false,
-        },
-      });
-
-      if (!parametroAprobador || !parametroAprobador.personalRespId) {
-        throw new ValidationError(
-          "No se encontró responsable de almacén configurado",
-        );
-      }
-
-      // ========================================
-      // PASO 5: TIPO DE DOCUMENTO Y SERIE DEL MOVIMIENTO DE ALMACÉN
-      // ========================================
-      // El movimiento de ingreso es un documento de ALMACÉN (vale de ingreso), no el comprobante de la compra (factura): su tipo de
-      // documento lo envía el diálogo y su serie es la del tipo de almacén del almacén elegido (001 materia prima, 002 producto final...).
-      if (!datosKardex.tipoDocumentoAlmacen) {
-        throw new ValidationError("Falta el tipo de documento de almacén del ingreso (vale de ingreso): vuelva a abrir el diálogo de generación.");
-      }
-      const tipoDocumentoIdMovimiento = Number(datosKardex.tipoDocumentoAlmacen);
-      const tipoDocumentoMovimiento = await tx.tipoDocumento.findUnique({ where: { id: tipoDocumentoIdMovimiento } });
-      if (!tipoDocumentoMovimiento || tipoDocumentoMovimiento.esParaAlmacen !== true) {
-        throw new ValidationError(`El tipo de documento ${tipoDocumentoIdMovimiento} no es un documento de almacén: no se puede usar para el ingreso.`);
-      }
-      const almacenMovimiento = await tx.almacen.findUnique({
-        where: { id: BigInt(datosKardex.almacenId) },
-        include: { tipoAlmacen: { select: { nombre: true } } },
-      });
-      if (!almacenMovimiento) throw new ValidationError("El almacén seleccionado no existe");
-      const serieMovAlmacen = await tx.serieDoc.findFirst({
-        where: {
-          empresaId: orden.empresaId,
-          tipoDocumentoId: tipoDocumentoIdMovimiento,
-          tipoAlmacenId: almacenMovimiento.tipoAlmacenId,
-          activo: true,
-        },
-        orderBy: { id: "asc" },
-      });
-      if (!serieMovAlmacen) {
-        throw new ValidationError(
-          `No hay una serie activa de ${tipoDocumentoMovimiento.descripcion} para almacenes de tipo ${almacenMovimiento.tipoAlmacen?.nombre || almacenMovimiento.tipoAlmacenId} en esta empresa: créela en Series de Documento (tipo de documento ${tipoDocumentoMovimiento.descripcion}, tipo de almacén ${almacenMovimiento.tipoAlmacen?.nombre || ""}).`,
-        );
-      }
-
-      // ========================================
-      // PASO 6: PREPARAR CABECERA DEL MOVIMIENTO
-      // ========================================
-      const cabecera = {
-        empresaId: orden.empresaId,
-        almacenId: datosKardex.almacenId,
-        tipoDocumentoId: tipoDocumentoIdMovimiento,
-        conceptoMovAlmacenId: datosKardex.conceptoMovAlmacenId,
-        serieDocId: serieMovAlmacen.id,
-        fechaDocumento: datosKardex.fechaDocumento || new Date(),
-        entidadComercialId: orden.proveedorId,
-        estadoDocAlmacenId: Number(30), // PENDIENTE
-        esCustodia: false,
-        personalRespAlmacen: parametroAprobador.personalRespId,
-        ordenCompraId: orden.id,
-        unidadNegocioId: orden.unidadNegocioId, // ⭐ HEREDADO de OrdenCompra
-        dirOrigenId: datosKardex.dirOrigenId,
-        dirDestinoId: datosKardex.dirDestinoId,
-        // Guía de remisión que entrega el proveedor (opcional): su número y su fecha
-        numGuiaSunat: datosKardex.numGuiaSunat ? String(datosKardex.numGuiaSunat).trim().toUpperCase().slice(0, 40) : null,
-        fechaGuiaSunat: datosKardex.fechaGuiaSunat ? new Date(datosKardex.fechaGuiaSunat) : null,
-        observaciones: datosKardex.observaciones || `Ingreso por Orden de Compra ${orden.numeroDocumento}`,
-      };
-
-      // ========================================
-      // PASO 7: PREPARAR DETALLES DEL MOVIMIENTO
-      // ========================================
-      const detalles = orden.detalles.map((det) => ({
-        productoId: det.productoId,
-        cantidad: det.cantidad,
-        peso: calcularPesoDetalle(det),
-        lote: datosKardex.lote || "",
-        fechaProduccion: null, // ⭐ NULL para compras
-        fechaVencimiento: datosKardex.fechaVencimiento || null,
-        fechaIngreso: datosKardex.fechaIngreso,
-        nroSerie: "",
-        nroContenedor: "",
-        estadoMercaderiaId: Number(datosKardex.estadoId),
-        estadoCalidadId: Number(datosKardex.estadoCalidadId),
-        entidadComercialId: orden.proveedorId,
-        esCustodia: false,
-        empresaId: orden.empresaId,
-        costoUnitario: det.precioUnitario || 0,
-        ...calcularDatosComerciales(det),
-        // Descripción complementaria de la línea de compra (sin las notas internas de la importación SIRE ni la marca de anticipos)
-        observaciones: observacionImprimible(det.observaciones),
-        detalleReqCompraId: det.detalleReqCompraId || null,
-        ubicacionFisicaDestinoId: datosKardex.ubicacionFisicaId ? Number(datosKardex.ubicacionFisicaId) : null, // ⭐ AGREGAR ESTA LÍNEA
-      }));
-
-      // ========================================
-      // PASO 8: CREAR MOVIMIENTO DE ALMACÉN (SIN KARDEX - PENDIENTE)
-      // ========================================
-      const resultado =
-        await crearMovimientoAlmacenService.crearMovimientoAlmacenCompleto(
-          cabecera,
-          detalles,
-          usuarioId,
-          tx, // Pasar la transacción actual
-        );
-
-      // ========================================
-      // PASO 9: ACTUALIZAR ORDEN DE COMPRA
-      // ========================================
-      const ordenActualizada = await tx.ordenCompra.update({
-        where: { id },
-        data: {
-          movIngresoAlmacenId: resultado.movimiento.id,
-          actualizadoEn: new Date(),
-        },
-        include: {
-          empresa: true,
-          tipoDocumento: true,
-          proveedor: true,
-          detalles: {
-            include: {
-              producto: true,
-            },
-          },
-        },
-      });
-
-      return {
-        orden: ordenActualizada,
-        movimientoId: resultado.movimiento.id, // ⭐ RETORNAR ID PARA REDIRECCIÓN
-        movimiento: resultado.movimiento,
-      };
-    });
+/**
+ * Regenera el kardex con lo que el usuario elige de nuevo en el diálogo: en una sola transacción elimina el movimiento de almacén actual
+ * (con su kardex y saldos) y crea el nuevo. Si algo falla (dato faltante, serie inexistente, movimiento que no se puede eliminar),
+ * no se cambia nada y el mensaje dice qué corregir.
+ */
+const regenerarKardexConDatos = async (id, datosKardex, usuarioId) => {
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        const orden = await tx.ordenCompra.findUnique({ where: { id }, select: { movIngresoAlmacenId: true } });
+        if (!orden) throw new NotFoundError("OrdenCompra no encontrada");
+        if (!orden.movIngresoAlmacenId) {
+          throw new ValidationError("La orden no tiene un movimiento de almacén generado: use Generar Kardex.");
+        }
+        const { default: eliminarMovimientoAlmacenService } = await import("../Almacen/eliminarMovimientoAlmacen.service.js");
+        await tx.ordenCompra.update({ where: { id }, data: { movIngresoAlmacenId: null, actualizadoEn: new Date() } });
+        await eliminarMovimientoAlmacenService.eliminarMovimientoAlmacenCompleto(orden.movIngresoAlmacenId, tx);
+        return crearKardexIngresoEnTransaccion(tx, id, datosKardex, usuarioId);
+      },
+      { timeout: 60000, maxWait: 10000 },
+    );
   } catch (err) {
     if (err instanceof NotFoundError || err instanceof ValidationError)
       throw err;
@@ -2044,6 +2083,28 @@ const regenerarKardex = async (id, usuarioId) => {
       const detallePrevioBase = movimientoPrevio?.detalles?.[0] || null;
 
       // ========================================
+      // PASO 1.7: VALIDAR DIRECCIÓN Y CONCEPTO (ANTES de eliminar nada)
+      // ========================================
+      // El destino sale del movimiento que se regenera; solo si no lo tenía se usa la dirección de recepción de la orden
+      const dirDestinoRegenerar = movimientoPrevio?.dirDestinoId || orden.direccionRecepcionAlmacenId;
+      if (!dirDestinoRegenerar) {
+        throw new ValidationError(
+          "No se puede regenerar: ni el movimiento actual ni la orden tienen dirección de destino. Use el botón Regenerar Kardex de la orden para elegir las direcciones, el almacén y el concepto; se actualizarán en el movimiento y en la compra.",
+        );
+      }
+      const direccion = await tx.direccionEntidad.findUnique({ where: { id: dirDestinoRegenerar } });
+      if (!direccion) {
+        throw new ValidationError("La dirección de destino del movimiento no existe");
+      }
+
+      const conceptoRegenerar = movimientoPrevio?.conceptoMovAlmacenId || direccion.conceptoAlmacenCompraId;
+      if (!conceptoRegenerar) {
+        throw new ValidationError(
+          "No se puede regenerar: el movimiento no tiene concepto y la dirección de destino no tiene concepto de almacén de compra. Elíjalo con el botón Regenerar Kardex de la orden.",
+        );
+      }
+
+      // ========================================
       // PASO 2: LIBERAR LA REFERENCIA AL MOVIMIENTO (el estado de la orden NO se modifica)
       // ========================================
       await tx.ordenCompra.update({
@@ -2064,31 +2125,6 @@ const regenerarKardex = async (id, usuarioId) => {
         orden.movIngresoAlmacenId,
         tx,
       );
-
-      // ========================================
-      // PASO 4: VALIDAR DIRECCIÓN Y CONCEPTO
-      // ========================================
-      if (!orden.direccionRecepcionAlmacenId) {
-        throw new ValidationError(
-          "La orden no tiene dirección de recepción configurada",
-        );
-      }
-
-      const direccion = await tx.direccionEntidad.findUnique({
-        where: { id: orden.direccionRecepcionAlmacenId },
-      });
-
-      if (!direccion) {
-        throw new ValidationError("La dirección de recepción no existe");
-      }
-
-      const conceptoRegenerar =
-        movimientoPrevio?.conceptoMovAlmacenId || direccion.conceptoAlmacenCompraId;
-      if (!conceptoRegenerar) {
-        throw new ValidationError(
-          "La dirección de recepción no tiene concepto de almacén de compra configurado",
-        );
-      }
 
       // ========================================
       // PASO 5: OBTENER RESPONSABLE DE ALMACÉN
@@ -2155,7 +2191,7 @@ const regenerarKardex = async (id, usuarioId) => {
         esCustodia: false,
         personalRespAlmacen: parametroAprobador.personalRespId,
         dirOrigenId: movimientoPrevio?.dirOrigenId || direccionOrigenId,
-        dirDestinoId: movimientoPrevio?.dirDestinoId || orden.direccionRecepcionAlmacenId,
+        dirDestinoId: dirDestinoRegenerar,
         // La guía del proveedor ya registrada se conserva al regenerar
         numGuiaSunat: movimientoPrevio?.numGuiaSunat || null,
         fechaGuiaSunat: movimientoPrevio?.fechaGuiaSunat || null,
@@ -6569,6 +6605,7 @@ export default {
   anular,
   reactivarDocumentoOrdenCompra,
   generarKardex,
+  regenerarKardexConDatos,
   regenerarKardex,
   partirOrdenCompra,
   generarDesdeRequerimiento,
