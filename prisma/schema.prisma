@@ -4174,6 +4174,7 @@ model LiquidacionPescaConsumoFaena {
   id                         BigInt    @id @default(autoincrement())
   liquidacionPescaConsumoId  BigInt
   faenaPescaConsumoId        BigInt
+  galonesPetroleo            Decimal?  @db.Decimal(10, 2)   // Galones consumidos de la faena, ingresados en la liquidacion (vacio = el dato de la faena, que es aproximado)
   precioGalonPetroleo        Decimal?  @db.Decimal(10, 2)   // Vacio = el precio del galon de la faena
   precioKatanaPorKg          Decimal?  @db.Decimal(10, 2)   // Vacio = precio promedio por kg de lo descargado en la faena
 
