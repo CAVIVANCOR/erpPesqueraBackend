@@ -14,7 +14,7 @@ import { esSuperUsuario } from "../../utils/checkSuperUsuario.js";
  *  - Los asientos a eliminar deben ser todos de Rendición de Gastos (submódulo 134).
  *  - Ninguna otra tabla (descubierta en el catálogo de PostgreSQL) puede referenciar la OC, la CxP o sus pagos.
  */
-const SUBMODULO_RENDICION_GASTOS = 134;
+export const SUBMODULO_RENDICION_GASTOS = 134;
 const PREFIJO_PAGO_AUTOMATICO = "PAGO DESDE RENDICI";
 
 // Referencias permitidas: las propias de lo que se elimina. Cualquier otra referencia bloquea la reversión.

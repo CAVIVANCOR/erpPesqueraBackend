@@ -1,6 +1,8 @@
 import prisma from "../../config/prismaClient.js";
 import { NotFoundError, ValidationError, DatabaseError } from "../../utils/errors.js";
 import { MONEDA_SOLES_ID } from "../../utils/letrasCambio.constants.js";
+import { ESTADO_PERIODO_CONTABLE } from "../../utils/estados.constants.js";
+import { SUBMODULO_RENDICION_GASTOS } from "./revertirDocumentosRendicion.service.js";
 
 /**
  * ════════════════════════════════════════════════════════════════════════════
@@ -60,26 +62,55 @@ const cargarFaenas = (novedadId, embarcacionId) =>
 // tripulantes y validados por Tesorería. El módulo se busca por nombre (no se escribe su id).
 const MODULO_GASTOS_PESCA_CONSUMO = "PESCA DE CONSUMO";
 
-const cargarMovimientos = async (novedadId, embarcacionId) => {
+// Modelos de documento de origen de un gasto urgente que todavía no pertenece a la pesca: COMPRAS (la orden de compra que lo generó) o
+// TESORERÍA (el gasto apunta a sí mismo). Se identifican por el modelo de su módulo de origen, no por un id fijo.
+const MODELOS_ORIGEN_GASTO_URGENTE = ["OrdenCompra", "DetMovsEntregaRendir"];
+
+/**
+ * Gastos y adelantos de la entrega a rendir (DetMovsEntregaRendir, el modelo único de entregas a rendir) que pueden entrar a la liquidación:
+ *  - PROPIOS: del módulo PESCA DE CONSUMO con el id de la novedad como documento origen y de la embarcación (se identifica por su ACTIVO,
+ *    DetMovsEntregaRendir.activoAfectoId; el campo embarcacionId está en desuso y solo se acepta en registros antiguos).
+ *  - CANDIDATOS: gastos urgentes (sin asignación) de la misma empresa cuyo origen es COMPRAS o TESORERÍA; el usuario elige cuáles aplicar y,
+ *    al guardar la liquidación parcial, se les asigna origen de Pesca de Consumo, la novedad y el activo de la embarcación.
+ * En ambos casos: marcados para la liquidación de tripulantes y validados por Tesorería. El módulo se busca por nombre (no se escribe su id).
+ */
+const cargarGastos = async (novedad, embarcacion) => {
   const modulo = await prisma.moduloSistema.findFirst({ where: { nombre: MODULO_GASTOS_PESCA_CONSUMO }, select: { id: true } });
   if (!modulo) {
     throw new ValidationError(`No existe el módulo "${MODULO_GASTOS_PESCA_CONSUMO}" en el catálogo de módulos del sistema: no se pueden ubicar los gastos de la entrega a rendir. Verifique el catálogo en Maestros > Módulos del sistema.`);
   }
-  return prisma.detMovsEntregaRendir.findMany({
-    where: {
-      moduloOrigenId: modulo.id,
-      documentoOrigenId: BigInt(novedadId),
-      embarcacionId: BigInt(embarcacionId),
-      formaParteCalculoLiquidacionTripulantes: true,
-      validadoTesoreria: true,
-    },
-    orderBy: [{ fechaMovimiento: "asc" }, { id: "asc" }],
-    include: {
-      producto: { select: { descripcionBase: true, descripcionExtendida: true } },
-      tipoMovimiento: { select: { nombre: true, esIngreso: true, categoria: { select: { nombre: true } } } },
-      moneda: { select: { simbolo: true } },
-    },
-  });
+  const base = { formaParteCalculoLiquidacionTripulantes: true, validadoTesoreria: true };
+  const orden = [{ fechaMovimiento: "asc" }, { id: "asc" }];
+  const include = {
+    producto: { select: { descripcionBase: true, descripcionExtendida: true } },
+    tipoMovimiento: { select: { nombre: true, esIngreso: true, categoria: { select: { nombre: true } } } },
+    moneda: { select: { simbolo: true } },
+    moduloOrigen: { select: { nombre: true } },
+    activoAfecto: { select: { nombre: true } },
+  };
+  const [propios, candidatos] = await Promise.all([
+    prisma.detMovsEntregaRendir.findMany({
+      where: { ...base, moduloOrigenId: modulo.id, documentoOrigenId: novedad.id, OR: [{ activoAfectoId: embarcacion.activoId }, { embarcacionId: embarcacion.id }] },
+      orderBy: orden,
+      include,
+    }),
+    prisma.detMovsEntregaRendir.findMany({
+      where: {
+        ...base,
+        empresaId: novedad.empresaId,
+        asignacionOrigenId: null,
+        moduloOrigen: { modeloDocumentoOrigen: { in: MODELOS_ORIGEN_GASTO_URGENTE } },
+        // Solo egresos que no sean la entrega de fondos (asignación) en sí
+        tipoMovimiento: {
+          esIngreso: false,
+          OR: [{ categoriaId: null }, { categoria: { OR: [{ codigoSistema: null }, { codigoSistema: { not: "GASTOS_A_RENDIR" } }] } }],
+        },
+      },
+      orderBy: orden,
+      include,
+    }),
+  ]);
+  return { propios, candidatos, moduloPescaConsumoId: modulo.id };
 };
 
 const esEnSoles = (mov) => !hayValor(mov.monedaId) || Number(mov.monedaId) === MONEDA_SOLES_ID;
@@ -97,15 +128,16 @@ const cargarContexto = async (novedadId, embarcacionId) => {
   const embarcacion = await prisma.embarcacion.findUnique({ where: { id: BigInt(embarcacionId) }, include: { activo: { select: { nombre: true } } } });
   if (!embarcacion) throw new NotFoundError(`La embarcación ${embarcacionId} no existe.`);
 
-  const [faenas, liquidaciones, movimientos] = await Promise.all([
+  const [faenas, liquidaciones, gastos] = await Promise.all([
     cargarFaenas(novedadId, embarcacionId),
     prisma.liquidacionPescaConsumo.findMany({
       where: { novedadPescaConsumoId: BigInt(novedadId), embarcacionId: BigInt(embarcacionId) },
       orderBy: { id: "asc" },
       include: { lineas: true, faenas: true, movimientos: true },
     }),
-    cargarMovimientos(novedadId, embarcacionId),
+    cargarGastos(novedad, embarcacion),
   ]);
+  const { propios: movimientos, candidatos, moduloPescaConsumoId } = gastos;
   if (faenas.length === 0) {
     throw new ValidationError(`La embarcación ${embarcacion.activo?.nombre || embarcacion.matricula} no tiene faenas en la novedad "${novedad.nombre}": no hay nada que liquidar.`);
   }
@@ -118,7 +150,20 @@ const cargarContexto = async (novedadId, embarcacionId) => {
     p.faenas.forEach((f) => parcialDeFaena.set(String(f.faenaPescaConsumoId), p));
     p.movimientos.forEach((m) => parcialDeMovimiento.set(String(m.detMovsEntregaRendirId), p));
   }
-  return { novedad, embarcacion, faenas, movimientos, final, parciales, parcialDeFaena, parcialDeMovimiento };
+  // Un gasto urgente que otra liquidación parcial ya tomó ya es "propio" de la novedad (se le reasignó el origen): no se ofrece de nuevo
+  const idsPropios = new Set(movimientos.map((m) => String(m.id)));
+  return {
+    novedad,
+    embarcacion,
+    faenas,
+    movimientos,
+    candidatos: candidatos.filter((c) => !idsPropios.has(String(c.id)) && !parcialDeMovimiento.has(String(c.id))),
+    moduloPescaConsumoId,
+    final,
+    parciales,
+    parcialDeFaena,
+    parcialDeMovimiento,
+  };
 };
 
 const nombreEmbarcacion = (embarcacion) => embarcacion.activo?.nombre || embarcacion.matricula;
@@ -485,15 +530,20 @@ const validarSeleccionParcial = (ctx, parcialActual, faenaIds, movimientoIds) =>
     const duenio = ctx.parcialDeFaena.get(id);
     if (duenio && duenio.id !== parcialActual?.id) throw new ValidationError(`La faena ${id} ya está en la liquidación parcial ${duenio.orden}: quítela de allí antes de incluirla en otra.`);
   }
-  const movsValidos = new Set(ctx.movimientos.filter((m) => !m.tipoMovimiento?.esIngreso && esEnSoles(m)).map((m) => String(m.id)));
+  // Gastos propios de la novedad y gastos urgentes sin origen de pesca (estos últimos se reasignan al guardar)
+  const elegibles = [...ctx.movimientos, ...ctx.candidatos].filter((m) => !m.tipoMovimiento?.esIngreso && esEnSoles(m));
+  const movsValidos = new Set(elegibles.map((m) => String(m.id)));
   for (const id of movsSel) {
     if (!movsValidos.has(id)) {
-      throw new ValidationError(`El movimiento ${id} no se puede incluir: debe ser un gasto o adelanto en soles de esta embarcación, marcado para la liquidación de tripulantes y validado por Tesorería.`);
+      throw new ValidationError(`El movimiento ${id} no se puede incluir: debe ser un gasto o adelanto en soles de esta embarcación (o un gasto urgente de la empresa sin origen de pesca), marcado para la liquidación de tripulantes y validado por Tesorería.`);
     }
     const duenio = ctx.parcialDeMovimiento.get(id);
     if (duenio && duenio.id !== parcialActual?.id) throw new ValidationError(`El movimiento ${id} ya está en la liquidación parcial ${duenio.orden}: quítelo de allí antes de incluirlo en otra.`);
   }
-  return { faenasSel, movsSel };
+  // Los que aún no son de la novedad (gastos urgentes) se reasignarán a Pesca de Consumo al guardar
+  const propios = new Set(ctx.movimientos.map((m) => String(m.id)));
+  const aReasignar = movsSel.filter((id) => !propios.has(id));
+  return { faenasSel, movsSel, aReasignar };
 };
 
 /**
@@ -508,11 +558,11 @@ const calcularParcial = async (novedadId, embarcacionId, edicion = {}) => {
     if (edicion?.liquidacionId && !parcial) throw new NotFoundError(`La liquidación parcial ${edicion.liquidacionId} no existe en esta embarcación y novedad.`);
     const faenaIds = edicion?.faenaIds ?? parcial?.faenas.map((f) => f.faenaPescaConsumoId) ?? [];
     const movimientoIds = edicion?.movimientoIds ?? parcial?.movimientos.map((m) => m.detMovsEntregaRendirId) ?? [];
-    const { faenasSel, movsSel } = validarSeleccionParcial(ctx, parcial, faenaIds, movimientoIds);
+    const { faenasSel, movsSel, aReasignar } = validarSeleccionParcial(ctx, parcial, faenaIds, movimientoIds);
 
     const advertencias = [];
     const faenas = ctx.faenas.filter((f) => faenasSel.includes(String(f.id)));
-    const movimientos = ctx.movimientos.filter((m) => movsSel.includes(String(m.id)));
+    const movimientos = [...ctx.movimientos, ...ctx.candidatos].filter((m) => movsSel.includes(String(m.id)));
     const lineas = calcularLineasIngresos(faenas, parcial, edicion, advertencias, "");
     const bloque = calcularBloque({ novedad: ctx.novedad, liq: parcial, edicion, faenas, movimientos, lineas, promedioKatana: 0, prefijo: "", advertencias });
     if (lineas.length === 0) advertencias.push("Las faenas marcadas no tienen descargas: no hay ingresos en esta liquidación parcial.");
@@ -543,6 +593,10 @@ const calcularParcial = async (novedadId, embarcacionId, edicion = {}) => {
       parametrosEditados: bloque.parametrosEditados,
       defectoParametros: bloque.defectoParametros,
       seleccion: { faenaIds: faenas.map((f) => f.id), movimientoIds: movimientos.map((m) => m.id) },
+      // Gastos urgentes marcados que al guardar pasarán a Pesca de Consumo + esta novedad + el activo de la embarcación
+      reasignaciones: movimientos
+        .filter((m) => aReasignar.includes(String(m.id)))
+        .map((m) => ({ movimientoId: m.id, concepto: m.descripcion || m.tipoMovimiento?.nombre || "", origenActual: m.moduloOrigen?.nombre || "", activoActual: m.activoAfecto?.nombre || "" })),
       ingresos: { lineas, totalCubetas: bloque.totalCubetas, totalKg: bloque.totalKg, totalTm: bloque.totalTm, total: bloque.resumen.totalIngresos },
       petroleo: { lineas: bloque.petroleoLineas, totalGalones: bloque.resumen.totalGalones, total: bloque.resumen.totalPetroleo },
       gastos: { grupos: agruparGastos(bloque.gastos), lineas: bloque.gastos, total: bloque.resumen.totalGastos },
@@ -580,7 +634,24 @@ const disponiblesParcial = async (novedadId, embarcacionId, liquidacionId = null
       const duenio = mapa.get(String(id));
       return !duenio || duenio.id === actual?.id;
     };
+    // Gastos que esta parcial ya reasignó: se muestran como tales para que el usuario sepa que se pueden deshacer quitándolos
+    const reasignados = new Set((actual?.movimientos || []).filter((m) => m.origenReasignado).map((m) => String(m.detMovsEntregaRendirId)));
+    const fila = (m, sinOrigen) => ({
+      id: m.id,
+      fecha: m.fechaMovimiento,
+      grupo: m.tipoMovimiento?.categoria?.nombre || m.tipoMovimiento?.nombre || "OTROS GASTOS",
+      concepto: m.descripcion || m.tipoMovimiento?.nombre || "",
+      monto: r2(m.monto),
+      esAdelanto: esAdelanto(m),
+      // Gasto urgente sin origen de pesca: al incluirlo pasa a Pesca de Consumo + novedad + activo de la embarcación
+      sinOrigen,
+      reasignado: reasignados.has(String(m.id)),
+      origenActual: m.moduloOrigen?.nombre || "",
+      activoActual: m.activoAfecto?.nombre || "",
+    });
+    const elegible = (m) => !m.tipoMovimiento?.esIngreso && esEnSoles(m);
     return {
+      embarcacion: nombreEmbarcacion(ctx.embarcacion),
       faenas: ctx.faenas
         .filter((f) => libre(ctx.parcialDeFaena, f.id))
         .map((f) => ({
@@ -591,16 +662,10 @@ const disponiblesParcial = async (novedadId, embarcacionId, liquidacionId = null
           cubetas: n(f.descargaFaenaConsumo?.nroCubetas),
           galones: n(f.combustibleConsumido),
         })),
-      movimientos: ctx.movimientos
-        .filter((m) => !m.tipoMovimiento?.esIngreso && esEnSoles(m) && libre(ctx.parcialDeMovimiento, m.id))
-        .map((m) => ({
-          id: m.id,
-          fecha: m.fechaMovimiento,
-          grupo: m.tipoMovimiento?.categoria?.nombre || m.tipoMovimiento?.nombre || "OTROS GASTOS",
-          concepto: m.descripcion || m.tipoMovimiento?.nombre || "",
-          monto: r2(m.monto),
-          esAdelanto: esAdelanto(m),
-        })),
+      movimientos: [
+        ...ctx.movimientos.filter((m) => elegible(m) && libre(ctx.parcialDeMovimiento, m.id)).map((m) => fila(m, false)),
+        ...ctx.candidatos.filter((m) => elegible(m) && libre(ctx.parcialDeMovimiento, m.id)).map((m) => fila(m, true)),
+      ].sort((a, b) => new Date(a.fecha || 0) - new Date(b.fecha || 0)),
     };
   } catch (err) {
     manejarError(err, "listar las faenas y los gastos disponibles para la liquidación parcial");
@@ -826,11 +891,96 @@ const eliminar = async (novedadId, embarcacionId) => {
 };
 
 /**
+ * Cambia el activo (dimensión analítica) de un gasto en sus documentos ya generados: la orden de compra de la rendición y las líneas de gasto
+ * de sus asientos. Solo la dimensión analítica; no cambia cuentas, importes ni el movimiento de caja. Un periodo contable cerrado no se toca.
+ *  - aplicar: la OC pasa al activo nuevo y las líneas del asiento que llevaban el activo anterior también.
+ *  - deshacer: lo que tenga el activo nuevo vuelve al anterior.
+ */
+const propagarActivoGasto = async (tx, detMovId, { nuevo, anterior, deshacer }) => {
+  const ordenes = await tx.ordenCompra.findMany({
+    where: { submoduloOrigenId: SUBMODULO_RENDICION_GASTOS, procesoOrigenId: Number(detMovId) },
+    select: { id: true },
+  });
+  const asientos = await tx.asientoContable.findMany({
+    where: {
+      OR: [
+        { ordenesCompra: { some: { id: { in: ordenes.map((o) => o.id) } } } },
+        { submoduloOrigenId: SUBMODULO_RENDICION_GASTOS, procesoOrigenId: Number(detMovId) },
+      ],
+    },
+    select: { id: true, numeroAsiento: true, periodoContable: { select: { estadoId: true, nombrePeriodo: true } } },
+  });
+  const cerrados = asientos.filter((a) => [ESTADO_PERIODO_CONTABLE.CERRADO, ESTADO_PERIODO_CONTABLE.BLOQUEADO].includes(Number(a.periodoContable?.estadoId)));
+  if (cerrados.length > 0) {
+    throw new ValidationError(
+      `No se puede cambiar el activo del gasto ${detMovId}: sus asientos (${cerrados.map((a) => `${a.numeroAsiento} - ${a.periodoContable?.nombrePeriodo || "periodo cerrado"}`).join(", ")}) pertenecen a un periodo contable cerrado. Reabra el periodo o no incluya este gasto en la liquidación.`,
+    );
+  }
+  const ordenIds = ordenes.map((o) => o.id);
+  const asientoIds = asientos.map((a) => a.id);
+  // Las líneas del asiento solo cambian si ya llevaban el activo anterior del gasto (así se hizo su asiento); las que nunca tuvieron activo siguen sin él
+  if (deshacer) {
+    if (ordenIds.length > 0) await tx.ordenCompra.updateMany({ where: { id: { in: ordenIds }, activoAfectoId: nuevo }, data: { activoAfectoId: anterior } });
+    if (asientoIds.length > 0 && anterior) await tx.detalleAsientoContable.updateMany({ where: { asientoContableId: { in: asientoIds }, activoId: nuevo }, data: { activoId: anterior } });
+    return;
+  }
+  if (ordenIds.length > 0) await tx.ordenCompra.updateMany({ where: { id: { in: ordenIds } }, data: { activoAfectoId: nuevo } });
+  if (asientoIds.length > 0 && anterior) {
+    await tx.detalleAsientoContable.updateMany({ where: { asientoContableId: { in: asientoIds }, activoId: anterior }, data: { activoId: nuevo } });
+  }
+};
+
+/** Gasto urgente sin origen de pesca ► pasa a Pesca de Consumo + novedad + activo de la embarcación. Devuelve lo anterior para poder deshacerlo. */
+const reasignarOrigenGasto = async (tx, ctx, movimientoId, usuarioId) => {
+  const mov = await tx.detMovsEntregaRendir.findUnique({ where: { id: BigInt(movimientoId) }, include: { moduloOrigen: { select: { modeloDocumentoOrigen: true } } } });
+  if (!mov || !MODELOS_ORIGEN_GASTO_URGENTE.includes(mov.moduloOrigen?.modeloDocumentoOrigen)) {
+    throw new ValidationError(`El gasto ${movimientoId} cambió de origen mientras se guardaba la liquidación: vuelva a abrir la liquidación parcial y márquelo de nuevo.`);
+  }
+  const activoNuevo = ctx.embarcacion.activoId;
+  await propagarActivoGasto(tx, mov.id, { nuevo: activoNuevo, anterior: mov.activoAfectoId, deshacer: false });
+  await tx.detMovsEntregaRendir.update({
+    where: { id: mov.id },
+    data: { moduloOrigenId: ctx.moduloPescaConsumoId, documentoOrigenId: ctx.novedad.id, activoAfectoId: activoNuevo, actualizadoPorId: usuarioId },
+  });
+  return { origenReasignado: true, moduloOrigenIdAnterior: mov.moduloOrigenId, documentoOrigenIdAnterior: mov.documentoOrigenId, activoAfectoIdAnterior: mov.activoAfectoId };
+};
+
+/** Deshace la reasignación de un gasto: vuelve a su origen, activo y documentos anteriores (no hace nada si nunca se reasignó). */
+const restaurarOrigenGasto = async (tx, fila, usuarioId) => {
+  if (!fila.origenReasignado) return;
+  const mov = await tx.detMovsEntregaRendir.findUnique({ where: { id: fila.detMovsEntregaRendirId }, select: { id: true, activoAfectoId: true } });
+  if (!mov) return;
+  await propagarActivoGasto(tx, mov.id, { nuevo: mov.activoAfectoId, anterior: fila.activoAfectoIdAnterior, deshacer: true });
+  await tx.detMovsEntregaRendir.update({
+    where: { id: mov.id },
+    data: { moduloOrigenId: fila.moduloOrigenIdAnterior, documentoOrigenId: fila.documentoOrigenIdAnterior, activoAfectoId: fila.activoAfectoIdAnterior, actualizadoPorId: usuarioId },
+  });
+};
+
+/**
+ * Deja los gastos de la parcial iguales a lo marcado: los quitados se restauran (si se habían reasignado) y los agregados se reasignan
+ * (si eran gastos urgentes sin origen de pesca). Las filas que ya estaban conservan lo anterior guardado para poder deshacerlo luego.
+ */
+const sincronizarMovimientos = async (tx, ctx, liquidacionId, parcialActual, movsSel, aReasignar, usuarioId) => {
+  const existentes = parcialActual?.movimientos || [];
+  const marcados = new Set(movsSel);
+  for (const fila of existentes.filter((f) => !marcados.has(String(f.detMovsEntregaRendirId)))) {
+    await restaurarOrigenGasto(tx, fila, usuarioId);
+    await tx.liquidacionPescaConsumoMovimiento.delete({ where: { id: fila.id } });
+  }
+  const yaIncluidos = new Set(existentes.map((f) => String(f.detMovsEntregaRendirId)));
+  for (const id of movsSel.filter((x) => !yaIncluidos.has(x))) {
+    const reasignacion = aReasignar.includes(id) ? await reasignarOrigenGasto(tx, ctx, id, usuarioId) : {};
+    await tx.liquidacionPescaConsumoMovimiento.create({ data: { liquidacionPescaConsumoId: liquidacionId, detMovsEntregaRendirId: BigInt(id), ...reasignacion } });
+  }
+};
+
+/**
  * Crea (parcialActual = null) o actualiza una liquidación PARCIAL: las faenas y los gastos que el usuario marcó, sus parámetros,
  * sus precios de petróleo por faena y sus líneas de ingresos editadas. Una parcial no lleva katana ni número.
  */
 const persistirParcial = async (ctx, novedadId, embarcacionId, parcialActual, data, usuarioId) => {
-  const { faenasSel, movsSel } = validarSeleccionParcial(ctx, parcialActual, data.faenaIds, data.movimientoIds);
+  const { faenasSel, movsSel, aReasignar } = validarSeleccionParcial(ctx, parcialActual, data.faenaIds, data.movimientoIds);
   const p = data.parametros || {};
   const campos = {
     fechaLiquidacion: hayValor(data.fechaLiquidacion) ? new Date(data.fechaLiquidacion) : null,
@@ -865,19 +1015,16 @@ const persistirParcial = async (ctx, novedadId, embarcacionId, parcialActual, da
       : await tx.liquidacionPescaConsumo.create({ data: { novedadPescaConsumoId: BigInt(novedadId), embarcacionId: BigInt(embarcacionId), esParcial: true, ...campos, creadoPor: usuarioId, actualizadoPor: usuarioId } });
     await tx.liquidacionPescaConsumoLinea.deleteMany({ where: { liquidacionPescaConsumoId: cabecera.id } });
     await tx.liquidacionPescaConsumoFaena.deleteMany({ where: { liquidacionPescaConsumoId: cabecera.id } });
-    await tx.liquidacionPescaConsumoMovimiento.deleteMany({ where: { liquidacionPescaConsumoId: cabecera.id } });
     // Una fila por faena marcada: indica que la faena pertenece a esta parcial y guarda su precio del galón si se editó
     await tx.liquidacionPescaConsumoFaena.createMany({
       data: faenasSel.map((id) => ({ liquidacionPescaConsumoId: cabecera.id, faenaPescaConsumoId: BigInt(id), precioGalonPetroleo: preciosGalon.get(id) ?? null })),
     });
-    if (movsSel.length > 0) {
-      await tx.liquidacionPescaConsumoMovimiento.createMany({ data: movsSel.map((id) => ({ liquidacionPescaConsumoId: cabecera.id, detMovsEntregaRendirId: BigInt(id) })) });
-    }
+    await sincronizarMovimientos(tx, ctx, cabecera.id, parcialActual, movsSel, aReasignar, usuarioId);
     if (lineas.length > 0) {
       await tx.liquidacionPescaConsumoLinea.createMany({ data: lineas.map((l) => ({ ...l, liquidacionPescaConsumoId: cabecera.id })) });
     }
     return cabecera.id;
-  });
+  }, { timeout: 60000, maxWait: 10000 });
   return calcularParcial(novedadId, embarcacionId, { liquidacionId: cabeceraId });
 };
 
@@ -902,13 +1049,21 @@ const guardarParcial = async (liquidacionId, data = {}, usuarioId = null) => {
   }
 };
 
-/** Elimina una liquidación parcial: sus faenas y gastos vuelven a quedar disponibles (y a la final, si no se marcan en otra parcial). */
-const eliminarParcial = async (liquidacionId) => {
+/** Elimina una liquidación parcial: sus faenas quedan libres y los gastos urgentes que reasignó vuelven a su origen y activo anteriores. */
+const eliminarParcial = async (liquidacionId, usuarioId = null) => {
   try {
-    const fila = await prisma.liquidacionPescaConsumo.findUnique({ where: { id: BigInt(liquidacionId) }, include: { _count: { select: { faenas: true, movimientos: true } } } });
+    const fila = await prisma.liquidacionPescaConsumo.findUnique({ where: { id: BigInt(liquidacionId) }, include: { movimientos: true, _count: { select: { faenas: true } } } });
     if (!fila || !fila.esParcial) throw new NotFoundError(`La liquidación parcial ${liquidacionId} no existe.`);
-    await prisma.liquidacionPescaConsumo.delete({ where: { id: fila.id } });
-    return { eliminado: true, faenasLiberadas: fila._count.faenas, movimientosLiberados: fila._count.movimientos };
+    await prisma.$transaction(async (tx) => {
+      for (const movimiento of fila.movimientos) await restaurarOrigenGasto(tx, movimiento, usuarioId);
+      await tx.liquidacionPescaConsumo.delete({ where: { id: fila.id } });
+    }, { timeout: 60000, maxWait: 10000 });
+    return {
+      eliminado: true,
+      faenasLiberadas: fila._count.faenas,
+      movimientosLiberados: fila.movimientos.length,
+      gastosRestaurados: fila.movimientos.filter((m) => m.origenReasignado).length,
+    };
   } catch (err) {
     manejarError(err, "eliminar la liquidación parcial");
   }

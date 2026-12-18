@@ -33,4 +33,4 @@ export const calcularParcial = responder((req) => liquidacionPescaConsumoService
 export const crearParcial = responder((req) => liquidacionPescaConsumoService.crearParcial(Number(req.params.novedadId), Number(req.params.embarcacionId), req.body, usuarioDe(req)), 201);
 export const obtenerParcial = responder((req) => liquidacionPescaConsumoService.obtenerParcial(Number(req.params.id)));
 export const guardarParcial = responder((req) => liquidacionPescaConsumoService.guardarParcial(Number(req.params.id), req.body, usuarioDe(req)));
-export const eliminarParcial = responder((req) => liquidacionPescaConsumoService.eliminarParcial(Number(req.params.id)));
+export const eliminarParcial = responder((req) => liquidacionPescaConsumoService.eliminarParcial(Number(req.params.id), usuarioDe(req)));
