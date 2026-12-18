@@ -4187,16 +4187,21 @@ model LiquidacionPescaConsumoFaena {
 
 // Gastos y adelantos de la entrega a rendir (DetMovsEntregaRendir) que el usuario marco en una liquidacion parcial; un movimiento solo puede estar en una liquidacion
 model LiquidacionPescaConsumoMovimiento {
-  id                         BigInt    @id @default(autoincrement())
-  liquidacionPescaConsumoId  BigInt
-  detMovsEntregaRendirId     BigInt    @unique
+  id                             BigInt    @id @default(autoincrement())
+  liquidacionPescaConsumoId      BigInt
+  detMovsEntregaRendirId         BigInt    @unique
+  // Gasto urgente sin origen de pesca: al incluirlo en la liquidacion se le asigna Pesca de Consumo + novedad + activo de la embarcacion.
+  // Se guarda lo anterior para poder deshacerlo (quitar el gasto de la parcial o eliminar la parcial lo devuelve a su origen).
+  origenReasignado               Boolean   @default(false)
+  moduloOrigenIdAnterior         BigInt?
+  documentoOrigenIdAnterior      BigInt?
+  activoAfectoIdAnterior         BigInt?
 
   liquidacion  LiquidacionPescaConsumo  @relation(fields: [liquidacionPescaConsumoId], references: [id], onDelete: Cascade)
   movimiento   DetMovsEntregaRendir     @relation(fields: [detMovsEntregaRendirId], references: [id])
 
   @@index([liquidacionPescaConsumoId])
 }
-
 
 
 model Pais {
