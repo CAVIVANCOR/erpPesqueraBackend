@@ -1852,35 +1852,35 @@ const generarKardex = async (id, datosKardex, usuarioId) => {
       }
 
       // ========================================
-      // PASO 5: OBTENER SERIE DE DOCUMENTO (MISMA SERIE QUE LA ORDEN)
+      // PASO 5: TIPO DE DOCUMENTO Y SERIE DEL MOVIMIENTO DE ALMACÉN
       // ========================================
-      if (!orden.serieDoc || !orden.serieDoc.serie) {
-        throw new ValidationError(
-          "La orden de compra no tiene serie configurada",
-        );
+      // El movimiento de ingreso es un documento de ALMACÉN (vale de ingreso), no el comprobante de la compra (factura): su tipo de
+      // documento lo envía el diálogo y su serie es la del tipo de almacén del almacén elegido (001 materia prima, 002 producto final...).
+      if (!datosKardex.tipoDocumentoAlmacen) {
+        throw new ValidationError("Falta el tipo de documento de almacén del ingreso (vale de ingreso): vuelva a abrir el diálogo de generación.");
       }
-
-      // Usar tipoDocumentoId de la orden o del concepto (priorizar orden)
-      const tipoDocumentoIdMovimiento = orden.tipoDocumentoId || concepto.tipoDocumentoId;
-
-      if (!tipoDocumentoIdMovimiento) {
-        throw new ValidationError(
-          "No se puede generar movimiento: la orden y el concepto no tienen tipo de documento configurado"
-        );
+      const tipoDocumentoIdMovimiento = Number(datosKardex.tipoDocumentoAlmacen);
+      const tipoDocumentoMovimiento = await tx.tipoDocumento.findUnique({ where: { id: tipoDocumentoIdMovimiento } });
+      if (!tipoDocumentoMovimiento || tipoDocumentoMovimiento.esParaAlmacen !== true) {
+        throw new ValidationError(`El tipo de documento ${tipoDocumentoIdMovimiento} no es un documento de almacén: no se puede usar para el ingreso.`);
       }
-
+      const almacenMovimiento = await tx.almacen.findUnique({
+        where: { id: BigInt(datosKardex.almacenId) },
+        include: { tipoAlmacen: { select: { nombre: true } } },
+      });
+      if (!almacenMovimiento) throw new ValidationError("El almacén seleccionado no existe");
       const serieMovAlmacen = await tx.serieDoc.findFirst({
         where: {
           empresaId: orden.empresaId,
           tipoDocumentoId: tipoDocumentoIdMovimiento,
-          serie: orden.serieDoc.serie, // ⭐ MISMA SERIE QUE LA ORDEN
+          tipoAlmacenId: almacenMovimiento.tipoAlmacenId,
           activo: true,
         },
+        orderBy: { id: "asc" },
       });
-
       if (!serieMovAlmacen) {
         throw new ValidationError(
-          `No se encontró una serie activa para el tipo de documento ${tipoDocumentoIdMovimiento} con la serie "${orden.serieDoc.serie}"`,
+          `No hay una serie activa de ${tipoDocumentoMovimiento.descripcion} para almacenes de tipo ${almacenMovimiento.tipoAlmacen?.nombre || almacenMovimiento.tipoAlmacenId} en esta empresa: créela en Series de Documento (tipo de documento ${tipoDocumentoMovimiento.descripcion}, tipo de almacén ${almacenMovimiento.tipoAlmacen?.nombre || ""}).`,
         );
       }
 
@@ -1902,6 +1902,9 @@ const generarKardex = async (id, datosKardex, usuarioId) => {
         unidadNegocioId: orden.unidadNegocioId, // ⭐ HEREDADO de OrdenCompra
         dirOrigenId: datosKardex.dirOrigenId,
         dirDestinoId: datosKardex.dirDestinoId,
+        // Guía de remisión que entrega el proveedor (opcional): su número y su fecha
+        numGuiaSunat: datosKardex.numGuiaSunat ? String(datosKardex.numGuiaSunat).trim().toUpperCase().slice(0, 40) : null,
+        fechaGuiaSunat: datosKardex.fechaGuiaSunat ? new Date(datosKardex.fechaGuiaSunat) : null,
         observaciones: datosKardex.observaciones || `Ingreso por Orden de Compra ${orden.numeroDocumento}`,
       };
 
@@ -2112,18 +2115,21 @@ const regenerarKardex = async (id, usuarioId) => {
         );
       }
 
-      const serieMovAlmacen = await tx.serieDoc.findFirst({
-        where: {
-          empresaId: orden.empresaId,
-          tipoDocumentoId: Number(13), // Nota de Ingreso
-          serie: orden.serieDoc.serie,
-          activo: true,
-        },
-      });
+      // Se conserva el tipo de documento y la serie del movimiento que se regenera (la serie depende del tipo de almacén: 001 materia prima,
+      // 002 producto final...); solo si ya no existe o está inactiva se busca por el número de serie de la orden
+      const tipoDocumentoRegenerado = movimientoPrevio?.tipoDocumentoId ? Number(movimientoPrevio.tipoDocumentoId) : Number(13); // Vale de ingreso
+      const seriePrevia = movimientoPrevio?.serieDocId
+        ? await tx.serieDoc.findFirst({ where: { id: movimientoPrevio.serieDocId, activo: true } })
+        : null;
+      const serieMovAlmacen =
+        seriePrevia ||
+        (await tx.serieDoc.findFirst({
+          where: { empresaId: orden.empresaId, tipoDocumentoId: tipoDocumentoRegenerado, serie: orden.serieDoc.serie, activo: true },
+        }));
 
       if (!serieMovAlmacen) {
         throw new ValidationError(
-          `No se encontró una serie de Nota de Ingreso activa para la empresa ${orden.empresaId} con la serie "${orden.serieDoc.serie}"`,
+          `No se encontró una serie activa del vale de ingreso para la empresa ${orden.empresaId} con la serie "${orden.serieDoc.serie}": créela en Series de Documento.`,
         );
       }
 
@@ -2140,7 +2146,7 @@ const regenerarKardex = async (id, usuarioId) => {
       // ========================================
       const cabecera = {
         empresaId: orden.empresaId,
-        tipoDocumentoId: Number(13), // Nota de Ingreso
+        tipoDocumentoId: tipoDocumentoRegenerado,
         conceptoMovAlmacenId: conceptoRegenerar,
         serieDocId: serieMovAlmacen.id,
         fechaDocumento: movimientoPrevio?.fechaDocumento || new Date(),
@@ -2150,6 +2156,9 @@ const regenerarKardex = async (id, usuarioId) => {
         personalRespAlmacen: parametroAprobador.personalRespId,
         dirOrigenId: movimientoPrevio?.dirOrigenId || direccionOrigenId,
         dirDestinoId: movimientoPrevio?.dirDestinoId || orden.direccionRecepcionAlmacenId,
+        // La guía del proveedor ya registrada se conserva al regenerar
+        numGuiaSunat: movimientoPrevio?.numGuiaSunat || null,
+        fechaGuiaSunat: movimientoPrevio?.fechaGuiaSunat || null,
         ordenCompraId: orden.id,
         unidadNegocioId: orden.unidadNegocioId, // ⭐ AGREGAR ESTA LÍNEA
         observaciones: `Ingreso por Orden de Compra ${orden.numeroDocumento} (REGENERADO)`,

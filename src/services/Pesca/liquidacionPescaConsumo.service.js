@@ -256,17 +256,27 @@ const calcularBloque = ({ novedad, liq, edicion, faenas, movimientos, lineas, pr
     const precioFaena = n(f.PrecioGalonPetroleoSoles);
     const editado = elegir(editadasFaena.get(String(f.id))?.precioGalonPetroleo, guardadasFaena.get(String(f.id))?.precioGalonPetroleo);
     const precioGalon = hayValor(editado) ? n(editado) : (parametros.precioGalonPetroleo ?? precioFaena);
+    // Galones consumidos: los ingresa el usuario en la liquidación (los datos de la faena y de la descarga son aproximados y solo sirven de referencia)
+    const editadoGalones = elegir(editadasFaena.get(String(f.id))?.galonesPetroleo, guardadasFaena.get(String(f.id))?.galonesPetroleo);
+    const galones = hayValor(editadoGalones) ? n(editadoGalones) : n(f.combustibleConsumido);
     return {
       faenaId: f.id,
       fecha: f.fechaDescarga || f.fechaSalida,
-      galones: n(f.combustibleConsumido),
+      galones,
+      galonesDefecto: n(f.combustibleConsumido),
+      // Referencia (aproximada) de la descarga: lo abastecido para la faena y lo calculado por recorrido en millas
+      referenciaAbastecido: n(f.descargaFaenaConsumo?.combustibleAbastecidoGalones),
+      referenciaCalculado: n(f.descargaFaenaConsumo?.combustibleConsumido),
       precioGalon,
       precioGalonFaena: precioFaena,
-      total: r2(n(f.combustibleConsumido) * precioGalon),
+      total: r2(galones * precioGalon),
       editado: hayValor(editado),
+      editadoGalones: hayValor(editadoGalones),
     };
   });
-  const petroleoLineas = faenasPetroleo.filter((f) => f.galones > 0).map(({ editado, ...linea }) => linea);
+  const petroleoLineas = faenasPetroleo
+    .filter((f) => f.galones > 0)
+    .map(({ editado, editadoGalones, galonesDefecto, referenciaAbastecido, referenciaCalculado, ...linea }) => linea);
   for (const l of petroleoLineas) {
     if (l.precioGalon <= 0) advertencias.push(`${prefijo}La faena ${l.faenaId} consumió ${l.galones} galones de petróleo pero no tiene precio del galón: indíquelo en la faena o en la tabla "Precios por faena" de esta liquidación.`);
   }
@@ -342,6 +352,9 @@ const filaFaena = (faena, { bloque, ingresosFaena, kgFaena, katana = null, dueni
     tm: r3(kgFaena / 1000),
     ingresos: r2(ingresosFaena),
     galones: petroleo.galones,
+    galonesDefecto: petroleo.galonesDefecto,
+    referenciaAbastecido: petroleo.referenciaAbastecido,
+    referenciaCalculado: petroleo.referenciaCalculado,
     precioGalon: petroleo.precioGalon,
     precioGalonDefecto: petroleo.precioGalonFaena,
     totalPetroleo: petroleo.total,
@@ -354,7 +367,7 @@ const filaFaena = (faena, { bloque, ingresosFaena, kgFaena, katana = null, dueni
     liquidacionId: duenio?.id ?? null,
     parcialOrden: duenio?.orden ?? null,
     // El petróleo se edita donde está la faena (parcial o final); la katana solo en la liquidación final
-    editado: { precioGalonPetroleo: petroleo.editado, precioKatanaPorKg: katana?.editado ?? false },
+    editado: { galonesPetroleo: petroleo.editadoGalones, precioGalonPetroleo: petroleo.editado, precioKatanaPorKg: katana?.editado ?? false },
   };
 };
 
@@ -844,11 +857,12 @@ const guardar = async (novedadId, embarcacionId, data = {}, usuarioId = null) =>
     const preciosFaena = (data.faenas || []).map((f) => {
       if (!faenasValidas.has(String(f.faenaId))) throw new ValidationError(`La faena ${f.faenaId} no pertenece a esta embarcación en la novedad.`);
       const parcialDeLaFaena = ctx.parcialDeFaena.get(String(f.faenaId));
-      if (parcialDeLaFaena && hayValor(f.precioGalonPetroleo)) {
-        throw new ValidationError(`El precio del galón de la faena ${f.faenaId} se edita en su liquidación parcial ${parcialDeLaFaena.orden}, no en la final.`);
+      if (parcialDeLaFaena && (hayValor(f.precioGalonPetroleo) || hayValor(f.galonesPetroleo))) {
+        throw new ValidationError(`Los galones y el precio del galón de la faena ${f.faenaId} se editan en su liquidación parcial ${parcialDeLaFaena.orden}, no en la final.`);
       }
       return {
         faenaPescaConsumoId: BigInt(f.faenaId),
+        galonesPetroleo: aDecimalOpcional(f.galonesPetroleo, `Los galones de petróleo de la faena ${f.faenaId}`),
         precioGalonPetroleo: aDecimalOpcional(f.precioGalonPetroleo, `El precio del galón de petróleo de la faena ${f.faenaId}`),
         precioKatanaPorKg: aDecimalOpcional(f.precioKatanaPorKg, `El precio por kg de katana de la faena ${f.faenaId}`),
       };
@@ -865,7 +879,7 @@ const guardar = async (novedadId, embarcacionId, data = {}, usuarioId = null) =>
         await tx.liquidacionPescaConsumoLinea.createMany({ data: conEdicion.map((l) => ({ ...l, liquidacionPescaConsumoId: cabecera.id })) });
       }
       await tx.liquidacionPescaConsumoFaena.deleteMany({ where: { liquidacionPescaConsumoId: cabecera.id } });
-      const faenasConPrecio = preciosFaena.filter((f) => hayValor(f.precioGalonPetroleo) || hayValor(f.precioKatanaPorKg));
+      const faenasConPrecio = preciosFaena.filter((f) => hayValor(f.galonesPetroleo) || hayValor(f.precioGalonPetroleo) || hayValor(f.precioKatanaPorKg));
       if (faenasConPrecio.length > 0) {
         await tx.liquidacionPescaConsumoFaena.createMany({ data: faenasConPrecio.map((f) => ({ ...f, liquidacionPescaConsumoId: cabecera.id })) });
       }
@@ -1005,7 +1019,13 @@ const persistirParcial = async (ctx, novedadId, embarcacionId, parcialActual, da
   const preciosGalon = new Map(
     (data.faenas || []).map((f) => {
       if (!faenasSel.includes(String(f.faenaId))) throw new ValidationError(`La faena ${f.faenaId} no está marcada en esta liquidación parcial: no se puede guardar su precio del galón.`);
-      return [String(f.faenaId), aDecimalOpcional(f.precioGalonPetroleo, `El precio del galón de petróleo de la faena ${f.faenaId}`)];
+      return [
+        String(f.faenaId),
+        {
+          precio: aDecimalOpcional(f.precioGalonPetroleo, `El precio del galón de petróleo de la faena ${f.faenaId}`),
+          galones: aDecimalOpcional(f.galonesPetroleo, `Los galones de petróleo de la faena ${f.faenaId}`),
+        },
+      ];
     }),
   );
 
@@ -1017,7 +1037,12 @@ const persistirParcial = async (ctx, novedadId, embarcacionId, parcialActual, da
     await tx.liquidacionPescaConsumoFaena.deleteMany({ where: { liquidacionPescaConsumoId: cabecera.id } });
     // Una fila por faena marcada: indica que la faena pertenece a esta parcial y guarda su precio del galón si se editó
     await tx.liquidacionPescaConsumoFaena.createMany({
-      data: faenasSel.map((id) => ({ liquidacionPescaConsumoId: cabecera.id, faenaPescaConsumoId: BigInt(id), precioGalonPetroleo: preciosGalon.get(id) ?? null })),
+      data: faenasSel.map((id) => ({
+        liquidacionPescaConsumoId: cabecera.id,
+        faenaPescaConsumoId: BigInt(id),
+        galonesPetroleo: preciosGalon.get(id)?.galones ?? null,
+        precioGalonPetroleo: preciosGalon.get(id)?.precio ?? null,
+      })),
     });
     await sincronizarMovimientos(tx, ctx, cabecera.id, parcialActual, movsSel, aReasignar, usuarioId);
     if (lineas.length > 0) {
