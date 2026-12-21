@@ -626,7 +626,7 @@ export async function anularCanje({ letraId, usuarioId }) {
   }
 }
 
-export default { listarDocumentosCanjeables, canjear, anularCanje };
+export default { listarDocumentosCanjeables, canjear, anularCanje, regenerarAsientoCanje };
 
 /**
  * Regenera el asiento del canje de UNA letra con las reglas vigentes (DEBE 421201 / HABER 423101 por el monto canjeado de cada factura).
