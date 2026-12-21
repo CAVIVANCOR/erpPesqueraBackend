@@ -55,6 +55,46 @@ import {
 
 const esPagar = (tipoLetra) => tipoLetra === TIPO_LETRA.PAGAR;
 
+// Cuenta del IGV retenido por la empresa como agente de retención (se acredita al canjear un saldo inicial con retención pendiente)
+const CUENTA_IGV_RETENIDO = "401141";
+
+/**
+ * Retención de IGV pendiente de cada cuenta por pagar (compras en las que la empresa es agente de retención).
+ *
+ * La CxP guarda el total bruto de la factura y la retención aparte (documento Retencion), pero lo que la empresa debe al proveedor es el NETO:
+ * la compra acredita 421201 por el total menos la retención y 401141 por la retención. Por eso la letra se emite por el neto y el canje solo
+ * puede cubrir saldo - retención pendiente; la retención se aplica a la factura en el mismo canje y su comprobante se registra después.
+ * Devuelve un Map: id de la CxP -> { retencionId, retencionSoles, retencionDoc, tasa } (retencionDoc en la moneda de la factura).
+ */
+const retencionesPendientesPorCxP = async (db, empresaId, cuentas) => {
+  const mapa = new Map();
+  const conRetencion = cuentas.filter((c) => c.tieneRetencion && c.ordenCompraId);
+  if (conRetencion.length === 0) return mapa;
+  const empresa = await db.empresa.findUnique({ where: { id: BigInt(empresaId) }, select: { soyAgenteRetencion: true } });
+  if (!empresa?.soyAgenteRetencion) return mapa;
+
+  const ordenesIds = conRetencion.map((c) => c.ordenCompraId);
+  const [retenciones, ordenes] = await Promise.all([
+    db.retencion.findMany({ where: { ordenCompraId: { in: ordenesIds }, origenOperacionComprasVentas: true, saldoPendiente: { gt: 0 } } }),
+    db.ordenCompra.findMany({ where: { id: { in: ordenesIds } }, select: { id: true, tipoCambio: true } }),
+  ]);
+  for (const c of conRetencion) {
+    const retencion = retenciones.find((r) => String(r.ordenCompraId) === String(c.ordenCompraId));
+    if (!retencion) continue;
+    const retencionSoles = num(retencion.saldoPendiente);
+    let retencionDoc = retencionSoles;
+    if (Number(c.monedaId) !== MONEDA_SOLES_ID) {
+      const tc = num(ordenes.find((o) => String(o.id) === String(c.ordenCompraId))?.tipoCambio);
+      if (!(tc > 0)) {
+        throw new ValidationError(`La compra de la factura con retención (CxP ${c.id}) no tiene tipo de cambio: no se puede calcular la retención en la moneda de la factura. Corrija el tipo de cambio de la compra.`);
+      }
+      retencionDoc = r2(retencionSoles / tc);
+    }
+    mapa.set(String(c.id), { retencionId: retencion.id, retencionSoles, retencionDoc: Math.min(r2(retencionDoc), num(c.saldoPendiente)), tasa: retencion.tasaRetencion });
+  }
+  return mapa;
+};
+
 const incluirLetra = {
   moneda: { select: { id: true, simbolo: true, codigoSunat: true } },
   estado: { select: { id: true, descripcion: true, severityColor: true } },
@@ -91,19 +131,26 @@ export async function listarDocumentosCanjeables({ tipoLetra, empresaId, entidad
         include: { ...incluir, ordenCompra: { select: { numeroDocumento: true, numeroDocumentoFinal: true, fechaFacturacion: true } } },
         orderBy: [{ fechaVencimiento: "asc" }, { id: "asc" }],
       });
-      return lista.map((c) => ({
-        id: c.id,
-        numeroDocumento: c.ordenCompra?.numeroDocumentoFinal || c.ordenCompra?.numeroDocumento || c.numeroOrdenCompra,
-        fechaEmision: c.fechaEmision,
-        fechaVencimiento: c.fechaVencimiento,
-        monedaId: c.monedaId,
-        simbolo: c.moneda?.simbolo || "",
-        montoTotal: num(c.montoTotal),
-        saldoPendiente: num(c.saldoPendiente),
-        tieneDetraccion: c.tieneDetraccion,
-        tieneRetencion: c.tieneRetencion,
-        tienePercepcion: c.tienePercepcion,
-      }));
+      const retenciones = await retencionesPendientesPorCxP(prisma, empresaId, lista);
+      return lista.map((c) => {
+        const retencion = retenciones.get(String(c.id));
+        return {
+          id: c.id,
+          numeroDocumento: c.ordenCompra?.numeroDocumentoFinal || c.ordenCompra?.numeroDocumento || c.numeroOrdenCompra,
+          fechaEmision: c.fechaEmision,
+          fechaVencimiento: c.fechaVencimiento,
+          monedaId: c.monedaId,
+          simbolo: c.moneda?.simbolo || "",
+          montoTotal: num(c.montoTotal),
+          // Saldo a canjear = saldo de la factura menos la retención de IGV pendiente (la letra se emite por el neto)
+          saldoPendiente: r2(num(c.saldoPendiente) - (retencion?.retencionDoc || 0)),
+          saldoFactura: num(c.saldoPendiente),
+          retencionPendiente: retencion?.retencionDoc || 0,
+          tieneDetraccion: c.tieneDetraccion,
+          tieneRetencion: c.tieneRetencion,
+          tienePercepcion: c.tienePercepcion,
+        };
+      });
     }
     const lista = await prisma.cuentaPorCobrar.findMany({
       where: { ...comun, clienteId: BigInt(entidadId) },
@@ -223,8 +270,17 @@ export async function canjear(datos) {
         throw new ValidationError("Ingrese el tipo de cambio de la fecha de emisión para convertir el asiento a soles.");
       }
 
+      // ── Retención de IGV pendiente (solo compras): la letra se emite por el saldo neto de retención ──
+      const retenciones = pagar ? await retencionesPendientesPorCxP(tx, empresaId, documentos) : new Map();
+      const retencionDe = (d) => retenciones.get(String(d.id)) || null;
+
       // ── Letras ─────────────────────────────────────────────
-      const saldosCent = documentos.map((d) => aCentimos(d.saldoPendiente));
+      const saldosCent = documentos.map((d) => aCentimos(d.saldoPendiente) - aCentimos(retencionDe(d)?.retencionDoc || 0));
+      documentos.forEach((d, i) => {
+        if (saldosCent[i] <= 0n) {
+          throw new ValidationError(`La factura ${nombreDoc(d)} no tiene saldo para canjear: su saldo (${num(d.saldoPendiente).toFixed(2)}) es igual a su retención pendiente.`);
+        }
+      });
       const montosCent = letras.map((l, i) => {
         const monto = num(l.monto);
         if (!(monto > 0)) throw new ValidationError(`El monto de la letra ${i + 1} debe ser mayor a cero.`);
@@ -237,8 +293,12 @@ export async function canjear(datos) {
       const totalFacturas = saldosCent.reduce((a, b) => a + b, 0n);
       const totalLetras = montosCent.reduce((a, b) => a + b, 0n);
       if (totalFacturas !== totalLetras) {
+        const retenidas = documentos.filter((d) => retencionDe(d));
+        const aviso = retenidas.length
+          ? ` Ese total ya descuenta la retención de IGV pendiente de ${retenidas.map((d) => `${nombreDoc(d)} (${retencionDe(d).retencionDoc.toFixed(2)})`).join(", ")}: la letra se emite por el neto.`
+          : "";
         throw new ValidationError(
-          `El total de las letras (${deCentimos(totalLetras).toFixed(2)}) debe ser igual al total de las facturas canjeadas (${deCentimos(totalFacturas).toFixed(2)}).`,
+          `El total de las letras (${deCentimos(totalLetras).toFixed(2)}) debe ser igual al total de las facturas canjeadas (${deCentimos(totalFacturas).toFixed(2)}).${aviso}`,
         );
       }
 
@@ -263,7 +323,9 @@ export async function canjear(datos) {
       const periodo = await obtenerPeriodoAbierto(tx, empresaId, fechaEmision, empresa.razonSocial);
       const personalId = await obtenerPersonalDeUsuario(tx, usuarioId);
       const cuentasDef = CUENTAS_LETRA[tipoLetra];
-      const cuenta = await obtenerCuentas(tx, [cuentasDef.documento[monedaId], cuentasDef.letra[monedaId]]);
+      // Saldo inicial con retención: la compra de un año anterior no registró la retención (421201 quedó por el bruto), se registra al canjear
+      const hayRetencionSaldoInicial = documentos.some((d) => d.esSaldoInicial && retencionDe(d));
+      const cuenta = await obtenerCuentas(tx, [cuentasDef.documento[monedaId], cuentasDef.letra[monedaId], ...(hayRetencionSaldoInicial ? [CUENTA_IGV_RETENIDO] : [])]);
       const cuentaDocumento = cuenta(cuentasDef.documento[monedaId]);
       const cuentaLetra = cuenta(cuentasDef.letra[monedaId]);
       const auditoria = usuarioId ? BigInt(usuarioId) : null;
@@ -303,11 +365,16 @@ export async function canjear(datos) {
       // ── Respaldo de cada letra y cancelación de las facturas por canje ──
       const asignaciones = asignarFacturasALetras(saldosCent, montosCent);
       const totalPorDocumento = new Map();
+      // Retención aplicada a cada factura: se registra una sola vez, en el primer pago de canje de esa factura (y en la primera letra de su asiento)
+      const retencionAplicada = new Map();
       for (const a of asignaciones) {
         const documento = documentos[a.docIdx];
         const letra = letrasCreadas[a.letraIdx];
         const monto = deCentimos(a.cent);
         totalPorDocumento.set(documento.id, (totalPorDocumento.get(documento.id) || 0n) + a.cent);
+        const retencion = retencionDe(documento);
+        const retencionEstePago = retencion && !retencionAplicada.has(documento.id) ? retencion : null;
+        if (retencionEstePago) retencionAplicada.set(documento.id, { letraIdx: a.letraIdx, ...retencion });
 
         const pagoData = {
           empresaId: documento.empresaId,
@@ -315,10 +382,12 @@ export async function canjear(datos) {
           montoPagado: 0,
           monedaPagoId: documento.monedaId,
           tipoCambio,
-          montoAplicadoDeuda: monto,
+          // La retención es parte de lo que cancela la factura: la letra cubre el neto y la retención se aplica sin movimiento de dinero
+          montoAplicadoDeuda: r2(monto + (retencionEstePago?.retencionDoc || 0)),
           monedaDeudaId: documento.monedaId,
-          tieneRetencion: false,
-          montoRetencion: 0,
+          tieneRetencion: Boolean(retencionEstePago),
+          montoRetencion: retencionEstePago ? retencionEstePago.retencionSoles : 0,
+          ...(retencionEstePago ? { porcentajeRetencion: num(retencionEstePago.tasa) } : {}),
           tienePercepcion: false,
           montoPercepcion: 0,
           medioPagoId: medioCanje.id,
@@ -348,7 +417,8 @@ export async function canjear(datos) {
       }
 
       for (const documento of documentos) {
-        const canjeado = deCentimos(totalPorDocumento.get(documento.id) || 0n);
+        // Lo que se descuenta de la factura: lo canjeado por letras más su retención de IGV (aplicada sin dinero)
+        const canjeado = r2(deCentimos(totalPorDocumento.get(documento.id) || 0n) + (retencionAplicada.get(documento.id)?.retencionDoc || 0));
         const modelo = pagar ? tx.cuentaPorPagar : tx.cuentaPorCobrar;
         const reclamo = await modelo.updateMany({
           where: { id: documento.id, saldoPendiente: documento.saldoPendiente },
@@ -388,8 +458,38 @@ export async function canjear(datos) {
             monto,
           };
         });
+        // Saldo inicial con retención pendiente: se reconoce la retención (DEBE 421201 / HABER 401141) junto con el canje, una sola vez por factura
+        const lineasRetencion = [];
+        for (const [docId, ret] of retencionAplicada) {
+          const documento = documentos.find((d) => d.id === docId);
+          if (ret.letraIdx !== i || !documento?.esSaldoInicial) continue;
+          lineasRetencion.push(
+            {
+              planCuentaId: cuentaDocumento.id,
+              entidadComercialId: entidadId,
+              numeroDocumentoOrigen: nombreDoc(documento),
+              fechaDocumentoOrigen: documento.fechaEmision,
+              fechaVenceDocumentoOrigen: documento.fechaVencimiento,
+              debe: ret.retencionSoles,
+              haber: 0,
+              debeME: extranjera ? ret.retencionDoc : null,
+              haberME: null,
+            },
+            {
+              planCuentaId: cuenta(CUENTA_IGV_RETENIDO).id,
+              entidadComercialId: entidadId,
+              numeroDocumentoOrigen: nombreDoc(documento),
+              fechaDocumentoOrigen: documento.fechaEmision,
+              debe: 0,
+              haber: ret.retencionSoles,
+              debeME: null,
+              haberME: extranjera ? ret.retencionDoc : null,
+            },
+          );
+        }
         // PAGAR: facturas al DEBE y letra al HABER. COBRAR: letra al DEBE y facturas al HABER.
         const lineas = [
+          ...lineasRetencion,
           ...lineasFacturas.map((f) => ({
             ...f,
             debe: pagar ? aSoles(f.monto) : 0,
@@ -418,7 +518,8 @@ export async function canjear(datos) {
             procesoOrigenId: letra.id,
             monedaId,
             tipoCambio,
-            totalCabecera: montoLetra,
+            // Con las líneas de retención del saldo inicial el total del asiento es mayor al de la letra: se calcula desde las líneas
+            totalCabecera: lineasRetencion.length > 0 ? undefined : montoLetra,
             lineas,
             usuarioId,
           }),
@@ -498,13 +599,17 @@ export async function anularCanje({ letraId, usuarioId }) {
 
       // Pagos de canje, respaldos y facturas
       const documentos = letras.flatMap((l) => l.documentos);
+      const pagosCanje = documentos.map((d) => d.pagoCanjeCxPId || d.pagoCanjeCxCId).filter(Boolean);
+      // Se devuelve a cada factura lo que el canje le descontó: lo canjeado y, si hubo, su retención (ambos están en el pago de canje)
+      const filasPagoCanje = pagar
+        ? await tx.pagoCuentaPorPagar.findMany({ where: { id: { in: pagosCanje } }, select: { cuentaPorPagarId: true, montoAplicadoDeuda: true } })
+        : await tx.pagoCuentaPorCobrar.findMany({ where: { id: { in: pagosCanje } }, select: { cuentaPorCobrarId: true, montoAplicadoDeuda: true } });
       const canjeadoPorFactura = new Map();
-      for (const d of documentos) {
-        const clave = String(d.cuentaPorPagarId || d.cuentaPorCobrarId);
-        canjeadoPorFactura.set(clave, (canjeadoPorFactura.get(clave) || 0) + num(d.montoCanjeado));
+      for (const f of filasPagoCanje) {
+        const clave = String(f.cuentaPorPagarId || f.cuentaPorCobrarId);
+        canjeadoPorFactura.set(clave, (canjeadoPorFactura.get(clave) || 0) + num(f.montoAplicadoDeuda));
       }
       await tx.letraCambioDocumento.deleteMany({ where: { id: { in: documentos.map((d) => d.id) } } });
-      const pagosCanje = documentos.map((d) => d.pagoCanjeCxPId || d.pagoCanjeCxCId).filter(Boolean);
       if (pagar) await tx.pagoCuentaPorPagar.deleteMany({ where: { id: { in: pagosCanje } } });
       else await tx.pagoCuentaPorCobrar.deleteMany({ where: { id: { in: pagosCanje } } });
 
