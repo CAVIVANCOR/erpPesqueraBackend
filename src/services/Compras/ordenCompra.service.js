@@ -3140,6 +3140,14 @@ async function crearRetencionDesdeOrdenCompra(ordenCompra, totales, tx, personal
 
   const observacion = generarObservacionRetencionCompra(ordenCompra, totales);
 
+  // Tipo de retención del catálogo SUNAT: se asigna solo si hay UNA coincidencia activa con la tasa (p. ej. "TASA GENERAL 3%");
+  // si hay varias o ninguna queda sin tipo y se elige al registrar el comprobante, como antes
+  const tiposPorTasa = await tx.tipoRetencionPercepcion.findMany({
+    where: { tipo: "RETENCION", activo: true, tasa: Number(totales.porcentajeRetencion) },
+    select: { id: true },
+  });
+  const tipoRetencionId = tiposPorTasa.length === 1 ? tiposPorTasa[0].id : null;
+
   await tx.retencion.create({
     data: {
       empresaId: ordenCompra.empresaId,
@@ -3147,6 +3155,7 @@ async function crearRetencionDesdeOrdenCompra(ordenCompra, totales, tx, personal
       origenOperacionComprasVentas: true, // true = COMPRA
       entidadComercialId: ordenCompra.proveedorId,
       tasaRetencion: totales.porcentajeRetencion,
+      ...(tipoRetencionId ? { tipoRetencionId } : {}),
       tipoDocumentoId: ordenCompra.tipoDocumentoId,
       numeroDocumento: ordenCompra.numeroDocumento,
       fechaEmision: ordenCompra.fechaDocumento,
