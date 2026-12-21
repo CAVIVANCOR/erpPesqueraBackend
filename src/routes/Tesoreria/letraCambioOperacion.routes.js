@@ -24,6 +24,7 @@ router.post('/proceso/vencimientos', autenticarJWT, checkPermission('letra-cambi
 
 router.get('/:id', autenticarJWT, checkPermission('letra-cambio', 'ver'), letraCambioOperacionController.obtenerDetalle);
 router.post('/:id/anular-canje', autenticarJWT, checkPermission('letra-cambio', 'eliminar'), letraCambioOperacionController.anularCanje);
+router.post('/:id/regenerar-asiento', autenticarJWT, checkPermission('letra-cambio', 'editar'), letraCambioOperacionController.regenerarAsientoCanje);
 router.post('/:id/revertir-refinanciacion', autenticarJWT, checkPermission('letra-cambio', 'eliminar'), letraCambioOperacionController.revertirRefinanciacion);
 
 export default router;

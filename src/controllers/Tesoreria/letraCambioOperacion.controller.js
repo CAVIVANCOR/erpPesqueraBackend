@@ -74,6 +74,15 @@ export async function anularCanje(req, res, next) {
   }
 }
 
+export async function regenerarAsientoCanje(req, res, next) {
+  try {
+    const data = await letraCambioCanjeService.regenerarAsientoCanje({ letraId: Number(req.params.id), usuarioId: req.user?.id || null });
+    res.json(toJSONBigInt({ success: true, data }));
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function refinanciar(req, res, next) {
   try {
     const data = await letraCambioRefinanciacionService.refinanciar({ ...req.body, usuarioId: req.user?.id || null });

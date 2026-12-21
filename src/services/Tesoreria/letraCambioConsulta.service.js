@@ -102,6 +102,8 @@ export async function obtenerDetalle(id, db = prisma) {
         moraPagada: num(letra.moraPagada),
         saldoCapital: num(letra.saldoCapital),
         puedeAnularCanje: letra.pagos.length === 0 && !letra.renovada && !letra.letraRenovadaId && !letra.protestada && Number(letra.estadoId) !== Number(estados.ANULADA),
+        // Letras nacidas de un canje de facturas (no de una refinanciación) y no anuladas: su asiento se puede rehacer mientras siga pendiente
+        puedeRegenerarAsiento: !letra.letraRenovadaId && Number(letra.estadoId) !== Number(estados.ANULADA),
         puedePagar: num(letra.saldoCapital) > TOLERANCIA && ![estados.PAGADA, estados.ANULADA, estados.REFINANCIADA].some((e) => Number(e) === Number(letra.estadoId)),
         puedeRefinanciar: num(letra.saldoCapital) > TOLERANCIA && ![estados.PAGADA, estados.ANULADA, estados.REFINANCIADA].some((e) => Number(e) === Number(letra.estadoId)),
       },
