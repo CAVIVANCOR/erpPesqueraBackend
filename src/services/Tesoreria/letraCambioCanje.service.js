@@ -330,6 +330,20 @@ export async function canjear(datos) {
       const cuentaLetra = cuenta(cuentasDef.letra[monedaId]);
       const auditoria = usuarioId ? BigInt(usuarioId) : null;
 
+      // ── Número de cada letra: el que escribe el usuario (letra física o del banco) o el correlativo automático ──
+      // Un número escrito no puede repetirse en el mismo canje ni en otra letra vigente de la empresa; una letra anulada libera su número.
+      const numerosManuales = letras.map((l) => String(l.numeroDocumento || "").trim().toUpperCase());
+      for (const [i, numero] of numerosManuales.entries()) {
+        if (!numero) continue;
+        if (numero.length > 40) throw new ValidationError(`El N° de la letra ${i + 1} excede los 40 caracteres.`);
+        if (numerosManuales.indexOf(numero) !== i) throw new ValidationError(`El N° de letra ${numero} está repetido en este canje: cada letra debe tener su propio número.`);
+        const existente = await tx.letraCambio.findFirst({
+          where: { empresaId: BigInt(empresaId), tipoLetra, numeroDocumento: numero, estadoId: { not: estados.ANULADA } },
+          select: { id: true },
+        });
+        if (existente) throw new ValidationError(`Ya existe una letra ${esPagar(tipoLetra) ? "por pagar" : "por cobrar"} con el N° ${numero}. Use otro número o anule el canje de esa letra.`);
+      }
+
       // ── Crear letras con su número ─────────────────────────
       const letrasCreadas = [];
       for (const [i, l] of letras.entries()) {
@@ -353,11 +367,12 @@ export async function canjear(datos) {
             creadoPor: auditoria,
           },
         });
-        const numero = numeroLetraDesdeId(tipoLetra, creada.id);
+        const numero = numerosManuales[i] || numeroLetraDesdeId(tipoLetra, creada.id);
+        const [serieNumero, ...restoNumero] = numero.split("-");
         letrasCreadas.push(
           await tx.letraCambio.update({
             where: { id: creada.id },
-            data: { numeroDocumento: numero, numSerieDoc: numero.split("-")[0], numCorreDoc: numero.split("-")[1] },
+            data: { numeroDocumento: numero, numSerieDoc: restoNumero.length ? serieNumero : null, numCorreDoc: restoNumero.length ? restoNumero.join("-") : serieNumero },
           }),
         );
       }
