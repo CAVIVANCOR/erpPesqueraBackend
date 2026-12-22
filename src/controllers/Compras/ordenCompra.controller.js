@@ -60,7 +60,7 @@ export async function eliminar(req, res, next) {
   try {
     const id = Number(req.params.id);
     const usuarioId = req.user?.id ? BigInt(req.user.id) : null;
-    const resultado = await ordenCompraService.eliminar(id, usuarioId);
+    const resultado = await ordenCompraService.eliminar(id, usuarioId, null, { confirmarEliminarMovimientos: ["1", "true"].includes(String(req.query.confirmarMovimientos)) });
     res.status(200).json(toJSONBigInt(resultado));
   } catch (err) {
     next(err);
@@ -170,6 +170,26 @@ export async function generarDesdeRequerimiento(req, res, next) {
     next(err);
   }
 }
+
+export const obtenerRecepciones = async (req, res, next) => {
+  try {
+    const resultado = await ordenCompraService.obtenerRecepciones(Number(req.params.id), {
+      excluirMovimientoId: req.query.excluirMovimientoId || null,
+    });
+    res.json(toJSONBigInt(resultado));
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const eliminarIngreso = async (req, res, next) => {
+  try {
+    const resultado = await ordenCompraService.eliminarIngresoOrdenCompra(Number(req.params.id), req.params.movimientoId);
+    res.json(toJSONBigInt(resultado));
+  } catch (error) {
+    next(error);
+  }
+};
 
 export const regenerarKardex = async (req, res, next) => {
   try {

@@ -218,6 +218,85 @@ const filtroTipoLibroLista = (tipoLibro) => {
   return {};
 };
 
+
+const ESTADOS_CON_RECEPCION = [ESTADO_ORDEN_COMPRA.APROBADO, ESTADO_ORDEN_COMPRA.PARTICIONADA, ESTADO_ORDEN_COMPRA.FACTURADA];
+
+/**
+ * Estado de recepción de cada orden para la lista de compras: SIN_RECIBIR, PARCIAL, COMPLETA o EXCESO. Solo aplica a órdenes aprobadas (o ya
+ * facturadas) con productos cuya subfamilia lleva kardex; el resto no tiene control de recepción (null). Se calcula con tres consultas
+ * agrupadas para todas las órdenes, no orden por orden.
+ */
+const resumenRecepcionOrdenes = async (ordenes) => {
+  const candidatas = ordenes.filter((o) => ESTADOS_CON_RECEPCION.includes(Number(o.estadoId)));
+  const resultado = new Map();
+  if (candidatas.length === 0) return resultado;
+  const ids = candidatas.map((o) => Number(o.id));
+
+  const [lineas, recibidos, ingresos] = await Promise.all([
+    prisma.detalleOrdenCompra.findMany({
+      where: { ordenCompraId: { in: ids }, producto: { subfamilia: { llevaKardex: true } } },
+      select: { ordenCompraId: true, productoId: true, cantidad: true, producto: { select: { descripcionBase: true } } },
+    }),
+    prisma.$queryRaw`
+      SELECT o.id AS "ordenId", d."productoId" AS "productoId", SUM(d.cantidad)::float8 AS cantidad
+      FROM "OrdenCompra" o
+      JOIN "MovimientoAlmacen" m ON (m."ordenCompraId" = o.id OR o."movIngresoAlmacenId" = m.id)
+      JOIN "DetalleMovimientoAlmacen" d ON d."movimientoAlmacenId" = m.id
+      WHERE o.id = ANY(${ids})
+      GROUP BY o.id, d."productoId"`,
+    prisma.$queryRaw`
+      SELECT o.id AS "ordenId", COUNT(DISTINCT m.id)::int AS ingresos
+      FROM "OrdenCompra" o
+      JOIN "MovimientoAlmacen" m ON (m."ordenCompraId" = o.id OR o."movIngresoAlmacenId" = m.id)
+      WHERE o.id = ANY(${ids})
+      GROUP BY o.id`,
+  ]);
+
+  const pedidoPorOrden = new Map();
+  lineas.forEach((l) => {
+    const orden = String(l.ordenCompraId);
+    if (!pedidoPorOrden.has(orden)) pedidoPorOrden.set(orden, new Map());
+    const productos = pedidoPorOrden.get(orden);
+    const actual = productos.get(String(l.productoId)) || { descripcion: l.producto?.descripcionBase || `Producto ${l.productoId}`, pedido: 0 };
+    actual.pedido += Number(l.cantidad || 0);
+    productos.set(String(l.productoId), actual);
+  });
+  const recibidoPorOrden = new Map();
+  recibidos.forEach((r) => {
+    const orden = String(r.ordenId);
+    if (!recibidoPorOrden.has(orden)) recibidoPorOrden.set(orden, new Map());
+    recibidoPorOrden.get(orden).set(String(r.productoId), Number(r.cantidad || 0));
+  });
+  const ingresosPorOrden = new Map(ingresos.map((i) => [String(i.ordenId), Number(i.ingresos)]));
+
+  for (const orden of candidatas) {
+    const productos = pedidoPorOrden.get(String(orden.id));
+    if (!productos || productos.size === 0) continue; // sin productos de kardex: no se controla
+    const recibidoOrden = recibidoPorOrden.get(String(orden.id)) || new Map();
+    const faltantes = [];
+    let exceso = 0;
+    let fraccion = 0;
+    productos.forEach((info, productoId) => {
+      const recibido = recibidoOrden.get(productoId) || 0;
+      const pendiente = Math.max(0, info.pedido - recibido);
+      if (pendiente > TOLERANCIA_CANTIDAD) faltantes.push({ descripcion: info.descripcion, pendiente: r4(pendiente) });
+      exceso += Math.max(0, recibido - info.pedido);
+      fraccion += info.pedido > 0 ? Math.min(recibido, info.pedido) / info.pedido : 1;
+    });
+    const nIngresos = ingresosPorOrden.get(String(orden.id)) || 0;
+    const estado = nIngresos === 0 ? "SIN_RECIBIR" : faltantes.length > 0 ? "PARCIAL" : exceso > TOLERANCIA_CANTIDAD ? "EXCESO" : "COMPLETA";
+    resultado.set(String(orden.id), {
+      estado,
+      porcentaje: Math.round((fraccion / productos.size) * 100),
+      ingresos: nIngresos,
+      exceso: r4(exceso),
+      faltantes: faltantes.slice(0, 5),
+      totalFaltantes: faltantes.length,
+    });
+  }
+  return resultado;
+};
+
 /**
  * Lista de órdenes de compra. Sin filtros devuelve la forma histórica completa (compatibilidad). Con filtros (empresa,
  * rango de fechaDocumento y/o tipo de libro) filtra en la base de datos y devuelve la forma liviana, sin tope de rango.
@@ -242,7 +321,10 @@ const listar = async (filtros = {}) => {
       orderBy: { fechaDocumento: "desc" },
     });
 
-    return filtrada ? ordenes : agregarMontosPEN(ordenes);
+    // Estado de recepción de la mercadería de cada orden (para el semáforo y el filtro de la lista)
+    const recepciones = await resumenRecepcionOrdenes(ordenes);
+    const resultado = filtrada ? ordenes : agregarMontosPEN(ordenes);
+    return resultado.map((o) => ({ ...o, recepcion: recepciones.get(String(o.id)) || null }));
   } catch (err) {
     if (err.code && err.code.startsWith("P"))
       throw new DatabaseError("Error de base de datos", err.message);
@@ -1004,7 +1086,7 @@ const calcularTotalesEImpuestos = async (ordenCompraId, tx = prisma, descuentoNo
 };
 
 
-const eliminar = async (id, usuarioId, transaccion = null) => {
+const eliminar = async (id, usuarioId, transaccion = null, opciones = {}) => {
   try {
     const ejecutarEnTransaccion = async (tx) => {
       // PASO 1: VALIDACIONES PREVIAS
@@ -1041,6 +1123,21 @@ const eliminar = async (id, usuarioId, transaccion = null) => {
 
       if (Number(ordenCompra.estadoId) === ESTADO_ORDEN_COMPRA.ANULADO) {
         throw new ValidationError("No se puede eliminar una orden anulada");
+      }
+
+      // INGRESOS DE ALMACÉN de la orden: eliminarla los elimina, y eso exige que el usuario lo confirme antes (con sus números para que los revise)
+      const ingresosOrden = await tx.movimientoAlmacen.findMany({
+        where: { OR: [{ ordenCompraId: id }, ...(ordenCompra.movIngresoAlmacenId ? [{ id: ordenCompra.movIngresoAlmacenId }] : [])] },
+        select: { id: true, numeroDocumento: true, numGuiaSunat: true },
+        orderBy: { id: "asc" },
+      });
+      if (ingresosOrden.length > 0 && !opciones.confirmarEliminarMovimientos) {
+        const error = new ConflictError(
+          `La orden ${ordenCompra.numeroDocumento || id} tiene ${ingresosOrden.length} movimiento(s) de almacén. Al eliminarla también se eliminarán esos movimientos, con su kardex, y se recalcularán los saldos de stock. ¿Desea continuar?`,
+        );
+        error.codigo = "OC_CON_MOVIMIENTOS";
+        error.problemas = ingresosOrden.map((m) => `Movimiento ${m.id} - ${m.numeroDocumento || "sin número"}${m.numGuiaSunat ? ` - guía ${m.numGuiaSunat}` : ""}`);
+        throw error;
       }
 
       // VALIDACIÓN: una compra con pagos no se puede eliminar
@@ -1178,21 +1275,25 @@ const eliminar = async (id, usuarioId, transaccion = null) => {
         resultados.cuentasPorPagar = 1;
       }
 
-      // PASO 8: ELIMINAR MOVIMIENTO DE ALMACÉN
-      if (ordenCompra.movIngresoAlmacenId) {
+      // PASO 8: ELIMINAR LOS MOVIMIENTOS DE ALMACÉN (la orden puede tener varios ingresos parciales)
+      if (ingresosOrden.length > 0) {
         const { default: eliminarMovimientoAlmacenService } =
           await import("../Almacen/eliminarMovimientoAlmacen.service.js");
-        const resultadoMov = await eliminarMovimientoAlmacenService
-          .eliminarMovimientoAlmacenCompleto(
-            ordenCompra.movIngresoAlmacenId,
-            tx
-          );
-
-        resultados.movimientosAlmacen = 1;
-        resultados.detallesMovAlmacen = resultadoMov.resultados.detallesEliminados;
-        resultados.kardexEliminados = resultadoMov.resultados.kardexEliminados;
-        resultados.saldosDetRegenerados = resultadoMov.resultados.saldosDetRegenerados;
-        resultados.saldosGenRegenerados = resultadoMov.resultados.saldosGenRegenerados;
+        // La orden apunta a uno de ellos: se suelta antes de borrarlos
+        await tx.ordenCompra.update({ where: { id }, data: { movIngresoAlmacenId: null } });
+        resultados.movimientosAlmacen = 0;
+        resultados.detallesMovAlmacen = 0;
+        resultados.kardexEliminados = 0;
+        resultados.saldosDetRegenerados = 0;
+        resultados.saldosGenRegenerados = 0;
+        for (const ingreso of ingresosOrden) {
+          const resultadoMov = await eliminarMovimientoAlmacenService.eliminarMovimientoAlmacenCompleto(ingreso.id, tx);
+          resultados.movimientosAlmacen += 1;
+          resultados.detallesMovAlmacen += resultadoMov.resultados.detallesEliminados;
+          resultados.kardexEliminados += resultadoMov.resultados.kardexEliminados;
+          resultados.saldosDetRegenerados += resultadoMov.resultados.saldosDetRegenerados;
+          resultados.saldosGenRegenerados += resultadoMov.resultados.saldosGenRegenerados;
+        }
       }
       // PASO 9: ELIMINAR DETALLES DE ORDEN COMPRA
       const detallesResult = await tx.detalleOrdenCompra.deleteMany({
@@ -1228,7 +1329,7 @@ const eliminar = async (id, usuarioId, transaccion = null) => {
     if (transaccion) {
       resultado = await ejecutarEnTransaccion(transaccion);
     } else {
-      resultado = await prisma.$transaction(ejecutarEnTransaccion);
+      resultado = await prisma.$transaction(ejecutarEnTransaccion, { timeout: 60000, maxWait: 10000 });
     }
 
     return resultado;
@@ -1236,7 +1337,8 @@ const eliminar = async (id, usuarioId, transaccion = null) => {
   } catch (error) {
     if (
       error instanceof ValidationError ||
-      error instanceof NotFoundError
+      error instanceof NotFoundError ||
+      error instanceof ConflictError
     ) {
       throw error;
     }
@@ -1342,15 +1444,20 @@ const anular = async (id) => {
         throw new ValidationError("La orden ya está anulada");
       }
 
-      // ✅ SI TIENE KARDEX, USAR FUNCIÓN GENÉRICA
-      if (orden.movIngresoAlmacenId) {
+      // ✅ SI TIENE KARDEX, USAR FUNCIÓN GENÉRICA (todos los ingresos de la orden, no solo el último)
+      const ingresosAnulacion = await tx.movimientoAlmacen.findMany({
+        where: { OR: [{ ordenCompraId: id }, ...(orden.movIngresoAlmacenId ? [{ id: orden.movIngresoAlmacenId }] : [])] },
+        select: { id: true },
+        orderBy: { id: "asc" },
+      });
+      if (ingresosAnulacion.length > 0) {
         const { default: eliminarMovimientoAlmacenService } =
           await import("../Almacen/eliminarMovimientoAlmacen.service.js");
 
-        await eliminarMovimientoAlmacenService.eliminarMovimientoAlmacenCompleto(
-          orden.movIngresoAlmacenId,
-          tx,
-        );
+        await tx.ordenCompra.update({ where: { id }, data: { movIngresoAlmacenId: null } });
+        for (const ingreso of ingresosAnulacion) {
+          await eliminarMovimientoAlmacenService.eliminarMovimientoAlmacenCompleto(ingreso.id, tx);
+        }
       }
 
       const anulado = await tx.ordenCompra.update({
@@ -1742,6 +1849,117 @@ const obtenerDireccionProveedor = async (proveedorId, tx) => {
   return direcciones[0].id;
 };
 
+
+const TOLERANCIA_CANTIDAD = 0.0001;
+const r4 = (valor) => Math.round((Number(valor || 0) + Number.EPSILON) * 10000) / 10000;
+
+/**
+ * Recepción de una orden de compra: por cada línea, lo pedido, lo recibido (suma de los ingresos de almacén ligados a la orden) y lo pendiente.
+ * Un movimiento no apunta a una línea de la orden, así que lo recibido se controla por producto y se reparte entre las líneas de ese producto
+ * en orden; si se recibió más de lo pedido, el exceso queda en la última línea del producto.
+ * `excluirMovimientoId` omite un ingreso (para regenerarlo: sus cantidades vuelven a estar pendientes).
+ */
+const calcularRecepcionOC = async (db, ordenId, { excluirMovimientoId = null } = {}) => {
+  const orden = await db.ordenCompra.findUnique({
+    where: { id: ordenId },
+    select: {
+      id: true,
+      movIngresoAlmacenId: true,
+      detalles: {
+        orderBy: { id: "asc" },
+        select: {
+          id: true,
+          productoId: true,
+          cantidad: true,
+          producto: { select: { descripcionBase: true, descripcionExtendida: true, subfamilia: { select: { llevaKardex: true } } } },
+        },
+      },
+    },
+  });
+  if (!orden) throw new NotFoundError("OrdenCompra no encontrada");
+
+  // Solo se controla la recepción de los productos cuya subfamilia lleva kardex (mercadería, materia prima, insumos); los servicios y gastos no
+  // entran al almacén. Una orden sin ninguna línea de esas conserva todas sus líneas (comportamiento anterior) pero no se controla su recepción.
+  const lineasKardex = orden.detalles.filter((d) => d.producto?.subfamilia?.llevaKardex === true);
+  const aplicaControl = lineasKardex.length > 0;
+  const detallesControlados = aplicaControl ? lineasKardex : orden.detalles;
+
+  // Ingresos de la orden: los ligados por ordenCompraId y, por compatibilidad, el que figura en la orden
+  const movimientos = await db.movimientoAlmacen.findMany({
+    where: {
+      OR: [{ ordenCompraId: ordenId }, ...(orden.movIngresoAlmacenId ? [{ id: orden.movIngresoAlmacenId }] : [])],
+      ...(excluirMovimientoId ? { id: { not: BigInt(excluirMovimientoId) } } : {}),
+    },
+    orderBy: { id: "asc" },
+    select: {
+      id: true,
+      numeroDocumento: true,
+      fechaDocumento: true,
+      numGuiaSunat: true,
+      fechaGuiaSunat: true,
+      estadoDocAlmacenId: true,
+      estadoDocAlmacen: { select: { descripcion: true } },
+      detalles: { select: { productoId: true, cantidad: true } },
+    },
+  });
+
+  const restante = new Map();
+  movimientos.forEach((m) =>
+    m.detalles.forEach((d) => restante.set(String(d.productoId), (restante.get(String(d.productoId)) || 0) + Number(d.cantidad || 0))),
+  );
+  const ultimaLineaDe = new Map();
+  detallesControlados.forEach((d) => ultimaLineaDe.set(String(d.productoId), String(d.id)));
+
+  const lineas = detallesControlados.map((d) => {
+    const clave = String(d.productoId);
+    const pedido = Number(d.cantidad || 0);
+    const disponible = restante.get(clave) || 0;
+    let recibido = Math.min(pedido, disponible);
+    restante.set(clave, disponible - recibido);
+    // El exceso sobre lo pedido se muestra en la última línea de ese producto
+    if (ultimaLineaDe.get(clave) === String(d.id)) {
+      recibido += restante.get(clave) || 0;
+      restante.set(clave, 0);
+    }
+    return {
+      detalleId: d.id,
+      productoId: d.productoId,
+      descripcion: [d.producto?.descripcionBase, d.producto?.descripcionExtendida].filter(Boolean).join(" ") || `Producto ${d.productoId}`,
+      pedido: r4(pedido),
+      recibido: r4(recibido),
+      pendiente: r4(Math.max(0, pedido - recibido)),
+      exceso: r4(Math.max(0, recibido - pedido)),
+    };
+  });
+
+  return {
+    ordenId: ordenId,
+    aplicaControl,
+    lineas,
+    movimientos: movimientos.map((m) => ({
+      id: m.id,
+      numeroDocumento: m.numeroDocumento,
+      fechaDocumento: m.fechaDocumento,
+      numGuiaSunat: m.numGuiaSunat,
+      fechaGuiaSunat: m.fechaGuiaSunat,
+      estado: m.estadoDocAlmacen?.descripcion || null,
+      cantidadTotal: r4(m.detalles.reduce((a, d) => a + Number(d.cantidad || 0), 0)),
+    })),
+    completa: lineas.length > 0 && lineas.every((l) => l.pendiente <= TOLERANCIA_CANTIDAD),
+  };
+};
+
+/** Recepción de la orden para pantalla (lo pedido, lo recibido, lo pendiente y los ingresos con su guía). */
+const obtenerRecepciones = async (id, { excluirMovimientoId = null } = {}) => {
+  try {
+    return await calcularRecepcionOC(prisma, id, { excluirMovimientoId });
+  } catch (err) {
+    if (err instanceof NotFoundError) throw err;
+    if (err.code && err.code.startsWith("P")) throw new DatabaseError("Error de base de datos", err.message);
+    throw err;
+  }
+};
+
 /**
  * Crea el movimiento de ingreso a almacén de una orden de compra con lo elegido en el diálogo, DENTRO de una transacción ya abierta
  * (la usan Generar Kardex y Regenerar Kardex). Además de crear el movimiento, la orden recibe la dirección de destino elegida
@@ -1783,17 +2001,52 @@ const crearKardexIngresoEnTransaccion = async (tx, id, datosKardex, usuarioId) =
     );
   }
 
-  if (orden.movIngresoAlmacenId) {
-    throw new ValidationError(
-      "Esta orden ya tiene un movimiento de almacén generado",
-    );
-  }
-
   if (!orden.detalles || orden.detalles.length === 0) {
     throw new ValidationError(
       "La orden no tiene detalles para generar el movimiento",
     );
   }
+
+  // ========================================
+  // PASO 1.5: CANTIDADES DE ESTA ENTREGA (un proveedor puede entregar en partes, cada una con su guía)
+  // ========================================
+  // Sin cantidades en el diálogo se ingresa lo que falta recibir de cada línea (con una sola entrega, todo lo pedido)
+  const recepcionPrevia = await calcularRecepcionOC(tx, orden.id);
+  const lineaPorId = new Map(recepcionPrevia.lineas.map((l) => [String(l.detalleId), l]));
+  const cantidadPorLinea = new Map();
+  if (Array.isArray(datosKardex.lineas) && datosKardex.lineas.length > 0) {
+    for (const l of datosKardex.lineas) {
+      const linea = lineaPorId.get(String(l.detalleId));
+      if (!linea) throw new ValidationError(`La línea ${l.detalleId} no pertenece a la orden ${orden.numeroDocumento || id}: vuelva a abrir el diálogo de generación.`);
+      const cantidad = Number(l.cantidad);
+      if (!Number.isFinite(cantidad) || cantidad < 0) throw new ValidationError(`La cantidad de "${linea.descripcion}" no es válida: debe ser un número mayor o igual a cero.`);
+      if (cantidad > 0) cantidadPorLinea.set(String(l.detalleId), cantidad);
+    }
+  } else {
+    recepcionPrevia.lineas.forEach((l) => l.pendiente > TOLERANCIA_CANTIDAD && cantidadPorLinea.set(String(l.detalleId), l.pendiente));
+  }
+  if (cantidadPorLinea.size === 0) {
+    throw new ValidationError(
+      recepcionPrevia.completa
+        ? `La orden ${orden.numeroDocumento || id} ya recibió todo lo pedido. Si llegó más mercadería, escriba su cantidad en la tabla de esta entrega.`
+        : "Indique la cantidad recibida de al menos una línea: la entrega no puede quedar en cero.",
+    );
+  }
+  // Exceso sobre lo pedido: se acepta, pero se avisa
+  const avisos = [];
+  const totalPorProducto = new Map();
+  cantidadPorLinea.forEach((cant, detalleId) => {
+    const prod = String(lineaPorId.get(detalleId).productoId);
+    totalPorProducto.set(prod, (totalPorProducto.get(prod) || 0) + cant);
+  });
+  totalPorProducto.forEach((entrega, prod) => {
+    const lineasProd = recepcionPrevia.lineas.filter((l) => String(l.productoId) === prod);
+    const pedido = lineasProd.reduce((a, l) => a + l.pedido, 0);
+    const recibido = lineasProd.reduce((a, l) => a + l.recibido, 0);
+    if (recibido + entrega > pedido + TOLERANCIA_CANTIDAD) {
+      avisos.push(`${lineasProd[0].descripcion}: con esta entrega se habrán recibido ${r4(recibido + entrega)} y la orden pide ${r4(pedido)} (exceso de ${r4(recibido + entrega - pedido)}).`);
+    }
+  });
 
   // ========================================
   // PASO 2: VALIDAR DATOS DEL DIÁLOGO
@@ -1914,7 +2167,16 @@ const crearKardexIngresoEnTransaccion = async (tx, id, datosKardex, usuarioId) =
   // ========================================
   // PASO 7: PREPARAR DETALLES DEL MOVIMIENTO
   // ========================================
-  const detalles = orden.detalles.map((det) => ({
+  const detalles = orden.detalles.filter((d) => cantidadPorLinea.has(String(d.id))).map((detOrden) => {
+    // Línea parcial: la cantidad es la de esta entrega y la cantidad comercial se reduce en la misma proporción
+    const cantidadEntrega = cantidadPorLinea.get(String(detOrden.id));
+    const proporcion = Number(detOrden.cantidad) > 0 ? cantidadEntrega / Number(detOrden.cantidad) : 1;
+    return {
+      ...detOrden,
+      cantidad: cantidadEntrega,
+      cantidadCompra: detOrden.cantidadCompra ? Number(detOrden.cantidadCompra) * proporcion : detOrden.cantidadCompra,
+    };
+  }).map((det) => ({
     productoId: det.productoId,
     cantidad: det.cantidad,
     peso: calcularPesoDetalle(det),
@@ -1971,11 +2233,48 @@ const crearKardexIngresoEnTransaccion = async (tx, id, datosKardex, usuarioId) =
     },
   });
 
+  const recepcion = await calcularRecepcionOC(tx, orden.id);
   return {
     orden: ordenActualizada,
     movimientoId: resultado.movimiento.id, // ⭐ RETORNAR ID PARA REDIRECCIÓN
     movimiento: resultado.movimiento,
+    avisos,
+    recepcionCompleta: recepcion.completa,
   };
+};
+
+/**
+ * Elimina un ingreso de almacén de la orden (con su kardex y saldos). La orden queda apuntando a su último ingreso restante.
+ */
+const eliminarIngresoOrdenCompra = async (id, movimientoId) => {
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        const orden = await tx.ordenCompra.findUnique({ where: { id }, select: { movIngresoAlmacenId: true, numeroDocumento: true } });
+        if (!orden) throw new NotFoundError("OrdenCompra no encontrada");
+        const ingresos = await tx.movimientoAlmacen.findMany({
+          where: { OR: [{ ordenCompraId: id }, ...(orden.movIngresoAlmacenId ? [{ id: orden.movIngresoAlmacenId }] : [])] },
+          select: { id: true, numeroDocumento: true },
+          orderBy: { id: "asc" },
+        });
+        const ingreso = ingresos.find((m) => String(m.id) === String(movimientoId));
+        if (!ingreso) throw new ValidationError(`El movimiento ${movimientoId} no es un ingreso de la orden ${orden.numeroDocumento || id}.`);
+        const restantes = ingresos.filter((m) => String(m.id) !== String(movimientoId));
+        const { default: eliminarMovimientoAlmacenService } = await import("../Almacen/eliminarMovimientoAlmacen.service.js");
+        await tx.ordenCompra.update({
+          where: { id },
+          data: { movIngresoAlmacenId: restantes.length ? restantes[restantes.length - 1].id : null, actualizadoEn: new Date() },
+        });
+        await eliminarMovimientoAlmacenService.eliminarMovimientoAlmacenCompleto(ingreso.id, tx);
+        return { eliminado: { id: ingreso.id, numeroDocumento: ingreso.numeroDocumento }, ingresosRestantes: restantes.length };
+      },
+      { timeout: 60000, maxWait: 10000 },
+    );
+  } catch (err) {
+    if (err instanceof NotFoundError || err instanceof ValidationError) throw err;
+    if (err.code && err.code.startsWith("P")) throw new DatabaseError("Error de base de datos", err.message);
+    throw err;
+  }
 };
 
 const generarKardex = async (id, datosKardex, usuarioId) => {
@@ -1999,14 +2298,25 @@ const regenerarKardexConDatos = async (id, datosKardex, usuarioId) => {
   try {
     return await prisma.$transaction(
       async (tx) => {
-        const orden = await tx.ordenCompra.findUnique({ where: { id }, select: { movIngresoAlmacenId: true } });
+        const orden = await tx.ordenCompra.findUnique({ where: { id }, select: { movIngresoAlmacenId: true, numeroDocumento: true } });
         if (!orden) throw new NotFoundError("OrdenCompra no encontrada");
-        if (!orden.movIngresoAlmacenId) {
+        const ingresos = await tx.movimientoAlmacen.findMany({ where: { ordenCompraId: id }, select: { id: true }, orderBy: { id: "asc" } });
+        const idsIngresos = [...new Set([...ingresos.map((m) => String(m.id)), ...(orden.movIngresoAlmacenId ? [String(orden.movIngresoAlmacenId)] : [])])];
+        if (idsIngresos.length === 0) {
           throw new ValidationError("La orden no tiene un movimiento de almacén generado: use Generar Kardex.");
         }
+        // Con varios ingresos (entregas parciales) se regenera UNO: el que indica el diálogo
+        const movimientoId = datosKardex.movimientoId ? String(datosKardex.movimientoId) : idsIngresos.length === 1 ? idsIngresos[0] : null;
+        if (!movimientoId) {
+          throw new ValidationError(`La orden ${orden.numeroDocumento || id} tiene ${idsIngresos.length} ingresos de almacén: indique cuál desea regenerar.`);
+        }
+        if (!idsIngresos.includes(movimientoId)) {
+          throw new ValidationError(`El movimiento ${movimientoId} no es un ingreso de la orden ${orden.numeroDocumento || id}.`);
+        }
         const { default: eliminarMovimientoAlmacenService } = await import("../Almacen/eliminarMovimientoAlmacen.service.js");
-        await tx.ordenCompra.update({ where: { id }, data: { movIngresoAlmacenId: null, actualizadoEn: new Date() } });
-        await eliminarMovimientoAlmacenService.eliminarMovimientoAlmacenCompleto(orden.movIngresoAlmacenId, tx);
+        const otroIngreso = idsIngresos.filter((x) => x !== movimientoId).pop();
+        await tx.ordenCompra.update({ where: { id }, data: { movIngresoAlmacenId: otroIngreso ? BigInt(otroIngreso) : null, actualizadoEn: new Date() } });
+        await eliminarMovimientoAlmacenService.eliminarMovimientoAlmacenCompleto(BigInt(movimientoId), tx);
         return crearKardexIngresoEnTransaccion(tx, id, datosKardex, usuarioId);
       },
       { timeout: 60000, maxWait: 10000 },
@@ -2064,6 +2374,13 @@ const regenerarKardex = async (id, usuarioId) => {
       if (!orden.movIngresoAlmacenId) {
         throw new ValidationError(
           "La orden no tiene movimiento de almacén asociado para regenerar",
+        );
+      }
+
+      const totalIngresos = await tx.movimientoAlmacen.count({ where: { ordenCompraId: id } });
+      if (totalIngresos > 1) {
+        throw new ValidationError(
+          `La orden ${orden.numeroDocumento || id} tiene ${totalIngresos} ingresos de almacén (entregas parciales): regenérelos de uno en uno desde la orden, eligiendo el ingreso en el diálogo.`,
         );
       }
 
@@ -3507,10 +3824,17 @@ const generarCuentaPorPagar = async (ordenCompraId) => {
       // ========================================
       // 10. RETORNAR RESULTADO
       // ========================================
+      // Aviso (no bloquea): la factura suele llegar al final, cuando ya se recibió todo; si faltan cantidades por recibir se avisa
+      let avisoRecepcion = "";
+      const recepcionFinal = await calcularRecepcionOC(tx, ordenCompraId);
+      if (recepcionFinal.movimientos.length > 0 && !recepcionFinal.completa) {
+        const faltantes = recepcionFinal.lineas.filter((l) => l.pendiente > TOLERANCIA_CANTIDAD);
+        avisoRecepcion = ` AVISO: a la orden aún le falta recibir mercadería (${faltantes.map((l) => `${l.descripcion}: ${l.pendiente}`).join("; ")}). Revise la recepción de la orden.`;
+      }
       return {
         ordenCompra: ordenCompraActualizada,
         cuentaPorPagar,
-        mensaje: `CuentaPorPagar ${ordenCompra.esGerencial ? 'NEGRA' : 'BLANCA'} generada exitosamente para OrdenCompra ${ordenCompra.numeroDocumento}. Monto: ${montoFinal.toFixed(2)}`,
+        mensaje: `CuentaPorPagar ${ordenCompra.esGerencial ? 'NEGRA' : 'BLANCA'} generada exitosamente para OrdenCompra ${ordenCompra.numeroDocumento}. Monto: ${montoFinal.toFixed(2)}${avisoRecepcion}`,
       };
     });
   } catch (err) {
@@ -6615,6 +6939,8 @@ export default {
   reactivarDocumentoOrdenCompra,
   generarKardex,
   regenerarKardexConDatos,
+  obtenerRecepciones,
+  eliminarIngresoOrdenCompra,
   regenerarKardex,
   partirOrdenCompra,
   generarDesdeRequerimiento,

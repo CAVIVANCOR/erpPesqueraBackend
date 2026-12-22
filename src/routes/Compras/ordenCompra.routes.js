@@ -216,6 +216,21 @@ router.post(
   ordenCompraController.generarKardex
 );
 
+router.get(
+  '/:id/recepciones',
+  autenticarJWT,
+  checkPermission('ordenCompra', 'ver'),
+  ordenCompraController.obtenerRecepciones
+);
+
+// Eliminar un ingreso de almacén de la orden: exige el permiso de eliminar movimientos de almacén
+router.delete(
+  '/:id/ingresos/:movimientoId',
+  autenticarJWT,
+  checkPermission('movimientoAlmacen', 'eliminar'),
+  ordenCompraController.eliminarIngreso
+);
+
 router.post(
   '/:id/regenerar-kardex',
   autenticarJWT,

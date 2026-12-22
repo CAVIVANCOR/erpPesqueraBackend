@@ -113,47 +113,40 @@ async function actualizar(id, data) {
   }
 }
 
+// Lista de ids para el mensaje: los primeros y cuántos más hay
+const resumirIds = (ids, limite = 15) => (ids.length <= limite ? ids.join(", ") : `${ids.slice(0, limite).join(", ")} y ${ids.length - limite} más`);
+
 async function eliminar(id) {
   try {
     const existente = await prisma.almacen.findUnique({ where: { id } });
     if (!existente) throw new NotFoundError('Almacén no encontrado');
 
-    // Verificar si el almacén está siendo usado en ConceptoMovAlmacen (como origen o destino)
-    const conceptosOrigen = await prisma.conceptoMovAlmacen.count({ 
-      where: { almacenOrigenId: id } 
-    });
-    const conceptosDestino = await prisma.conceptoMovAlmacen.count({ 
-      where: { almacenDestinoId: id } 
-    });
-    const totalConceptos = conceptosOrigen + conceptosDestino;
-    
-    if (totalConceptos > 0) {
-      throw new ConflictError(
-        `No se puede eliminar el almacén porque está siendo usado en ${totalConceptos} concepto(s) de movimiento de almacén`
-      );
-    }
+    // Se reúnen TODOS los registros que dependen del almacén (no solo el primero que se encuentre) para que el usuario sepa qué corregir
+    const [conceptos, contratos, kardex, ubicaciones, saldosDetalle, saldosGenerales] = await Promise.all([
+      prisma.conceptoMovAlmacen.findMany({ where: { OR: [{ almacenOrigenId: id }, { almacenDestinoId: id }] }, select: { id: true } }),
+      prisma.contratoServicio.findMany({ where: { almacenId: id }, select: { id: true } }),
+      prisma.kardexAlmacen.findMany({ where: { almacenId: id }, select: { id: true, movimientoAlmacenId: true, numDocCompleto: true } }),
+      prisma.ubicacionFisica.findMany({ where: { almacenId: id }, select: { id: true, descripcion: true } }),
+      prisma.saldosDetProductoCliente.count({ where: { almacenId: id } }),
+      prisma.saldosProductoCliente.count({ where: { almacenId: id } }),
+    ]);
 
-    // Verificar si tiene contratos de servicio asociados
-    const contratos = await prisma.contratoServicio.count({ where: { almacenId: id } });
-    if (contratos > 0) {
-      throw new ConflictError(
-        `No se puede eliminar el almacén porque tiene ${contratos} contrato(s) de servicio asociado(s)`
-      );
+    const comprometidos = [];
+    if (kardex.length > 0) {
+      const movimientos = new Map();
+      kardex.forEach((k) => movimientos.set(String(k.movimientoAlmacenId), k.numDocCompleto));
+      const detalleMovs = [...movimientos.entries()].map(([movId, numero]) => `${movId} (${numero})`);
+      comprometidos.push(`${kardex.length} registro(s) de kardex (ids: ${resumirIds(kardex.map((k) => String(k.id)))}) de ${movimientos.size} movimiento(s) de almacén (id y número: ${resumirIds(detalleMovs)})`);
     }
+    if (ubicaciones.length > 0) comprometidos.push(`${ubicaciones.length} ubicación(es) física(s) (ids: ${resumirIds(ubicaciones.map((u) => `${u.id} ${u.descripcion}`))})`);
+    if (conceptos.length > 0) comprometidos.push(`${conceptos.length} concepto(s) de movimiento de almacén, como origen o destino (ids: ${resumirIds(conceptos.map((c) => String(c.id)))})`);
+    if (contratos.length > 0) comprometidos.push(`${contratos.length} contrato(s) de servicio (ids: ${resumirIds(contratos.map((c) => String(c.id)))})`);
+    if (saldosDetalle + saldosGenerales > 0) comprometidos.push(`${saldosDetalle + saldosGenerales} registro(s) de saldos de stock del almacén (${saldosGenerales} generales y ${saldosDetalle} por lote)`);
 
-    // Verificar si tiene registros de kardex
-    const kardex = await prisma.kardexAlmacen.count({ where: { almacenId: id } });
-    if (kardex > 0) {
+    if (comprometidos.length > 0) {
       throw new ConflictError(
-        `No se puede eliminar el almacén porque tiene ${kardex} registro(s) de kardex asociado(s)`
-      );
-    }
-
-    // Verificar si tiene ubicaciones físicas
-    const ubicaciones = await prisma.ubicacionFisica.count({ where: { almacenId: id } });
-    if (ubicaciones > 0) {
-      throw new ConflictError(
-        `No se puede eliminar el almacén porque tiene ${ubicaciones} ubicación(es) física(s) asociada(s)`
+        `No se puede eliminar el almacén "${existente.nombre}" (id ${id}) porque tiene registros comprometidos: ${comprometidos.join("; ")}. ` +
+          'Elimine o reasigne esos registros antes de eliminar el almacén; si solo desea dejar de usarlo, desactívelo.'
       );
     }
 

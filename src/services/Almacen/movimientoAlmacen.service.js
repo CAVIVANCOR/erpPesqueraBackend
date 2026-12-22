@@ -46,15 +46,57 @@ async function validarForaneas(data) {
  */
 const listar = async () => {
   try {
-    return await prisma.movimientoAlmacen.findMany({
+    const movimientos = await prisma.movimientoAlmacen.findMany({
       include: {
         empresa: true,
         tipoDocumento: true,
         conceptoMovAlmacen: true,
         entidadComercial: true,
-        detalles: true,
+        detalles: {
+          include: {
+            ubicacionFisicaOrigen: { select: { almacenId: true } },
+            ubicacionFisicaDestino: { select: { almacenId: true } },
+          },
+        },
         preFacturas: true
       }
+    });
+
+    // El movimiento no guarda su almacén: se deduce de lo que realmente movió. El kardex es la fuente (ingreso = almacén destino, egreso = almacén
+    // origen) y las ubicaciones físicas de sus líneas completan los movimientos sin kardex (por ejemplo, los aún no cerrados).
+    const kardex = movimientos.length
+      ? await prisma.kardexAlmacen.findMany({
+          where: { movimientoAlmacenId: { in: movimientos.map((m) => m.id) } },
+          select: { movimientoAlmacenId: true, almacenId: true, esIngresoEgreso: true },
+          distinct: ['movimientoAlmacenId', 'almacenId', 'esIngresoEgreso'],
+        })
+      : [];
+    const almacenesPorMov = new Map();
+    const agregar = (movId, lado, almacenId) => {
+      if (!almacenId) return;
+      const clave = String(movId);
+      if (!almacenesPorMov.has(clave)) almacenesPorMov.set(clave, { origen: new Set(), destino: new Set() });
+      almacenesPorMov.get(clave)[lado].add(String(almacenId));
+    };
+    kardex.forEach((k) => agregar(k.movimientoAlmacenId, k.esIngresoEgreso ? 'destino' : 'origen', k.almacenId));
+    movimientos.forEach((m) =>
+      m.detalles.forEach((d) => {
+        agregar(m.id, 'origen', d.ubicacionFisicaOrigen?.almacenId);
+        agregar(m.id, 'destino', d.ubicacionFisicaDestino?.almacenId);
+      }),
+    );
+    const idsAlmacenes = [...new Set([...almacenesPorMov.values()].flatMap((a) => [...a.origen, ...a.destino]))].map((x) => BigInt(x));
+    const almacenes = idsAlmacenes.length
+      ? await prisma.almacen.findMany({ where: { id: { in: idsAlmacenes } }, select: { id: true, nombre: true } })
+      : [];
+    const nombrePorId = new Map(almacenes.map((a) => [String(a.id), a]));
+    const aLista = (conjunto) => [...conjunto].map((x) => nombrePorId.get(x)).filter(Boolean);
+
+    return movimientos.map((m) => {
+      const a = almacenesPorMov.get(String(m.id));
+      const almacenesOrigen = a ? aLista(a.origen) : [];
+      const almacenesDestino = a ? aLista(a.destino) : [];
+      return { ...m, almacenesOrigen, almacenesDestino };
     });
   } catch (err) {
     if (err.code && err.code.startsWith('P')) throw new DatabaseError('Error de base de datos', err.message);
