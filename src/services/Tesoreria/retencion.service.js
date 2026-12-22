@@ -102,7 +102,7 @@ async function validarRetencion(data) {
     if (!estado) throw new ValidationError('El estado referenciado no existe.');
   }
 
-  if (data.importeRetenido !== undefined && data.importeRetenido < 0) {
+  if (data.importeRequerido !== undefined && data.importeRequerido < 0) {
     throw new ValidationError('El importe retenido no puede ser negativo.');
   }
 
@@ -190,7 +190,7 @@ const crear = async (data) => {
     
     if (!data.empresaId) camposFaltantes.push('Empresa');
     if (!data.entidadComercialId) camposFaltantes.push('Entidad Comercial');
-    if (data.importeRetenido === undefined || data.importeRetenido === null) camposFaltantes.push('Importe Retenido');
+    if (data.importeRequerido === undefined || data.importeRequerido === null) camposFaltantes.push('Importe Retenido');
     if (!data.monedaId) camposFaltantes.push('Moneda');
     if (!data.estadoPagoId) camposFaltantes.push('Estado');
     
@@ -206,18 +206,18 @@ const crear = async (data) => {
       ordenCompraId: data.ordenCompraId || null,
       origenOperacionComprasVentas: data.origenOperacionComprasVentas || false,
       entidadComercialId: data.entidadComercialId,
-      tipoRetencionPercepcionId: data.tipoRetencionPercepcionId || null,
+      tipoRetencionId: data.tipoRetencionId || null,
       tasaRetencion: data.tasaRetencion || 0,
       tipoDocumentoId: data.tipoDocumentoId || null,
       numeroDocumento: data.numeroDocumento || null,
       fechaEmision: data.fechaEmision || null,
       monedaId: data.monedaId,
       importeTotal: data.importeTotal || 0,
-      importeRetenido: data.importeRetenido,
+      importeRequerido: data.importeRequerido,
       importePagado: data.importePagado || 0,
-      saldoPendiente: data.saldoPendiente || data.importeRetenido,
+      saldoPendiente: data.saldoPendiente || data.importeRequerido,
       estadoPagoId: data.estadoPagoId,
-      aplicado: data.aplicado || false,
+      aplicadaCredito: data.aplicadaCredito || false,
       fechaAplicacion: data.fechaAplicacion || null,
       observaciones: data.observaciones || null,
       fechaContable: data.fechaContable || new Date(),
@@ -258,18 +258,18 @@ const actualizar = async (id, data) => {
       ordenCompraId: data.ordenCompraId,
       origenOperacionComprasVentas: data.origenOperacionComprasVentas,
       entidadComercialId: data.entidadComercialId,
-      tipoRetencionPercepcionId: data.tipoRetencionPercepcionId,
+      tipoRetencionId: data.tipoRetencionId,
       tasaRetencion: data.tasaRetencion,
       tipoDocumentoId: data.tipoDocumentoId,
       numeroDocumento: data.numeroDocumento,
       fechaEmision: data.fechaEmision,
       monedaId: data.monedaId,
       importeTotal: data.importeTotal,
-      importeRetenido: data.importeRetenido,
+      importeRequerido: data.importeRequerido,
       importePagado: data.importePagado,
       saldoPendiente: data.saldoPendiente,
       estadoPagoId: data.estadoPagoId,
-      aplicado: data.aplicado,
+      aplicadaCredito: data.aplicadaCredito,
       fechaAplicacion: data.fechaAplicacion,
       observaciones: data.observaciones,
       fechaContable: data.fechaContable,
