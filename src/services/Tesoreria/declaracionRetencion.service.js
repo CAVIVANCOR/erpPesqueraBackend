@@ -76,7 +76,8 @@ export const filtroRetencionesDeclaracion = (deuda) => ({
   fechaDeclaracion: deuda.fechaGeneracion,
 });
 
-const etiquetaCompra = (r) => r.ordenCompra?.numeroDocumentoFinal || r.ordenCompra?.numeroDocumento || `retención ${r.id}`;
+// Una retención de saldo inicial no tiene orden de compra: se nombra por la factura de origen
+const etiquetaCompra = (r) => r.numeroDocumentoOrigen || r.ordenCompra?.numeroDocumentoFinal || r.ordenCompra?.numeroDocumento || `retención ${r.id}`;
 
 // ── PASO A · Comprobante de retención por proveedor ─────────────────────────────────────────────────────────────────────────────────
 
@@ -121,7 +122,9 @@ export async function asignarComprobante({ retencionIds, numeroDocumento, fechaE
       select: { ordenCompraId: true, saldoPendiente: true },
     });
     const cuentaDe = new Map(cuentas.map((c) => [String(c.ordenCompraId), c]));
+    // Los saldos iniciales no tienen compra ni cuenta por pagar: su factura ya se pagó antes del sistema
     const sinPagar = retenciones.filter((r) => {
+      if (r.esSaldoInicial) return false;
       const cuenta = cuentaDe.get(String(r.ordenCompraId));
       return !cuenta || num(cuenta.saldoPendiente) > TOLERANCIA_SALDO;
     });

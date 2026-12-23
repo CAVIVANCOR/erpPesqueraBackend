@@ -1,5 +1,6 @@
 import prisma from '../../config/prismaClient.js';
-import { NotFoundError, DatabaseError, ValidationError } from '../../utils/errors.js';
+import { NotFoundError, DatabaseError, ValidationError, ConflictError } from '../../utils/errors.js';
+import { eliminarSaldoInicial } from './retencionSaldoInicial.service.js';
 
 /**
  * Servicio CRUD para Retencion
@@ -119,12 +120,24 @@ async function validarRetencion(data) {
  * Lista todas las retenciones con sus relaciones
  * @returns {Promise<Array>} Lista de retenciones
  */
+/**
+ * Los saldos iniciales guardan el tipo de su comprobante de origen como ID simple (sin relación): se adjunta { id, codigo, descripcion } para mostrarlo
+ * sin que cada pantalla tenga que consultar el catálogo.
+ */
+const conTipoDocumentoOrigen = async (retenciones) => {
+  const ids = [...new Set(retenciones.map((r) => r.tipoDocumentoOrigenId).filter(Boolean).map(String))];
+  if (ids.length === 0) return retenciones;
+  const tipos = await prisma.tipoDocumento.findMany({ where: { id: { in: ids.map((id) => BigInt(id)) } }, select: { id: true, codigo: true, descripcion: true } });
+  const porId = new Map(tipos.map((t) => [String(t.id), t]));
+  return retenciones.map((r) => (r.tipoDocumentoOrigenId ? { ...r, tipoDocumentoOrigen: porId.get(String(r.tipoDocumentoOrigenId)) || null } : r));
+};
+
 const listar = async () => {
   try {
-    return await prisma.retencion.findMany({
+    return await conTipoDocumentoOrigen(await prisma.retencion.findMany({
       include: incluirRelaciones,
       orderBy: { fechaCreacion: 'desc' }
-    });
+    }));
   } catch (err) {
     if (err.code && err.code.startsWith('P')) {
       throw new DatabaseError('Error de base de datos', err.message);
@@ -171,7 +184,7 @@ const obtenerPorId = async (id) => {
       }
     });
     if (!retencion) throw new NotFoundError('Retención no encontrada');
-    return retencion;
+    return (await conTipoDocumentoOrigen([retencion]))[0];
   } catch (err) {
     if (err instanceof NotFoundError) throw err;
     if (err.code && err.code.startsWith('P')) {
@@ -256,6 +269,15 @@ const actualizar = async (id, data) => {
 
     await validarRetencion(data);
 
+    // Un saldo inicial ya generó su asiento de apertura con este importe y proveedor: cambiarlos lo descuadraría. Se elimina y se registra de nuevo.
+    if (existe.esSaldoInicial) {
+      const cambioImporte = data.importeRequerido !== undefined && Number(data.importeRequerido) !== Number(existe.importeRequerido);
+      const cambioProveedor = data.entidadComercialId !== undefined && String(data.entidadComercialId) !== String(existe.entidadComercialId);
+      if (cambioImporte || cambioProveedor) {
+        throw new ValidationError('Es un saldo inicial de retención: su asiento de apertura ya se generó con ese importe y proveedor. Para cambiarlos, elimine la retención y regístrela de nuevo.');
+      }
+    }
+
     const retencionData = {
       empresaId: data.empresaId,
       preFacturaId: data.preFacturaId,
@@ -306,9 +328,13 @@ const eliminar = async (id) => {
     const existe = await prisma.retencion.findUnique({ where: { id } });
     if (!existe) throw new NotFoundError('Retención no encontrada');
 
-    return await prisma.retencion.delete({ where: { id } });
+    // Un saldo inicial se elimina junto con su asiento de apertura pendiente (si no tiene comprobante, pago en bloque ni asiento aprobado)
+    return await prisma.$transaction(async (tx) => {
+      if (existe.esSaldoInicial) await eliminarSaldoInicial(tx, existe);
+      return tx.retencion.delete({ where: { id } });
+    });
   } catch (err) {
-    if (err instanceof NotFoundError) throw err;
+    if (err instanceof NotFoundError || err instanceof ConflictError || err instanceof ValidationError) throw err;
     if (err.code && err.code.startsWith('P')) {
       throw new DatabaseError('Error de base de datos', err.message);
     }

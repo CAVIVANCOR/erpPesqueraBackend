@@ -1,4 +1,5 @@
 import declaracionRetencionService from "../../services/Tesoreria/declaracionRetencion.service.js";
+import retencionSaldoInicialService from "../../services/Tesoreria/retencionSaldoInicial.service.js";
 import toJSONBigInt from "../../utils/toJSONBigInt.js";
 
 /**
@@ -24,3 +25,8 @@ export const anular = manejar(async (req) => ({ resultado: await declaracionRete
 export const asignarComprobante = manejar(async (req) => ({ resultado: await declaracionRetencionService.asignarComprobante({ ...req.body, usuarioId: usuarioDe(req) }) }));
 export const quitarComprobante = manejar(async (req) => ({ resultado: await declaracionRetencionService.quitarComprobante({ ...req.body, usuarioId: usuarioDe(req) }) }));
 export const sincronizarPdfComprobante = manejar(async (req) => ({ resultado: await declaracionRetencionService.sincronizarPdfComprobante(req.params.retencionId) }));
+
+// Saldos iniciales de retención (facturas anteriores al sistema ya pagadas al proveedor por el neto): registro con su asiento 591101 / 401141
+export const crearSaldosIniciales = manejar(async (req) => ({ resultado: await retencionSaldoInicialService.crearSaldosIniciales({ ...req.body, usuarioId: usuarioDe(req) }), status: 201 }));
+export const listarAsientos = manejar(async (req) => ({ resultado: await retencionSaldoInicialService.listarAsientos(req.params.retencionId) }));
+export const regenerarAsientoSaldoInicial = manejar(async (req) => ({ resultado: await retencionSaldoInicialService.regenerarAsiento({ retencionId: req.params.retencionId, usuarioId: usuarioDe(req) }) }));
