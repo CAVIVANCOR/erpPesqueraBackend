@@ -9452,6 +9452,14 @@ model Retencion {
   periodoAplicacion     String?     @db.VarChar(6)              // YYYYMM
   
   observaciones         String?     @db.Text
+
+  // ========================================
+  // SALDO INICIAL (retenciones de periodos anteriores al sistema: no nacen de una compra)
+  // ========================================
+  esSaldoInicial          Boolean     @default(false)   // true = retención de saldo inicial: genera asiento DEBE 591101 / HABER 401141
+  tipoDocumentoOrigenId   BigInt?                       // Tipo (ID de TipoDocumento) del comprobante del proveedor que originó la retención. Sin relación, para no tocar la existente
+  numeroDocumentoOrigen   String?     @db.VarChar(40)   // Número del comprobante del proveedor (ej. F001-1049)
+  fechaDocumentoOrigen    DateTime?                     // Fecha de emisión de ese comprobante
   
   // ========================================
   // INTEGRACIÓN CONTABLE
@@ -9508,6 +9516,7 @@ model Retencion {
   @@index([aplicadaCredito])
   @@index([nubefactEnviado])
   @@index([fechaContable])
+  @@index([esSaldoInicial])
 }
 
 // ============================================
