@@ -19,6 +19,7 @@ import { esPrestamoWarrant } from "../../utils/warrant.constants.js";
 import { estadoPorDescripcion as estadoPrestamoPersonal } from "../RecursosHumanos/prestamoPersonal.service.js";
 import { ESTADO_PRESTAMO_PERSONAL } from "../../utils/prestamoPersonal.constants.js";
 import { ESTADO_DEUDA_TRIBUTARIA_ANULADA } from "../../utils/liquidacionImpuesto.constants.js";
+import { esDeclaracionRetencion } from "./declaracionRetencion.service.js";
 /**
  * Servicio para consulta de documentos pendientes de cobro y pago
  * Para vista de Tesorería - Pendientes
@@ -937,6 +938,7 @@ const listarPendientes = async (filtros = {}) => {
               // Permite preseleccionar la entidad destino en el pago múltiple
               entidadRecaudadoraId: true,
               entidadRecaudadora: { select: { id: true, razonSocial: true } },
+              cuentaContable: { select: { codigoCuenta: true } },
             },
           },
           moneda: {
@@ -1435,6 +1437,8 @@ const listarPendientes = async (filtros = {}) => {
       ultimoPago: deuda.pagos?.[0] || null,
       movimientoCajaId: deuda.pagos?.[0]?.movimientoCajaId || null,
       esDeudaTributaria: true,
+      // Declaración de retenciones (PDT 626): al pagarla el formulario pide el comprobante de retención
+      esDeclaracionRetencion: esDeclaracionRetencion(deuda),
       esSaldoInicial: deuda.esSaldoInicial,
       periodo: deuda.periodo,
       numeroDeclaracion: deuda.numeroDeclaracion,

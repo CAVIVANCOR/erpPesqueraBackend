@@ -1,5 +1,6 @@
 import prisma from '../../config/prismaClient.js';
 import { ValidationError, NotFoundError, DatabaseError } from '../../utils/errors.js';
+import { esDeclaracionRetencion } from './declaracionRetencion.service.js';
 /**
  * Estados de deudas tributarias (tipoProvieneDeId = 27)
  * - 120: PENDIENTE (danger)
@@ -28,8 +29,15 @@ const ESTADOS_MOVIMIENTO_CAJA = {
  
 async function validarPagoDeudaTributaria(data) {
   if (data.deudaTributariaId) {
-    const deuda = await prisma.deudaTributaria.findUnique({ where: { id: data.deudaTributariaId } });
+    const deuda = await prisma.deudaTributaria.findUnique({
+      where: { id: data.deudaTributariaId },
+      include: { tipoDeuda: { include: { cuentaContable: { select: { codigoCuenta: true } } } } },
+    });
     if (!deuda) throw new ValidationError('La deuda referenciada no existe.');
+    // La declaración de retenciones se paga desde Tesorería Pendientes: allí se registra el comprobante de retención que se aplica a cada retención
+    if (esDeclaracionRetencion(deuda)) {
+      throw new ValidationError(`La deuda ${deuda.id} es la declaración de retenciones de ${deuda.periodo}: pásela desde Tesorería Pendientes (pago de deudas tributarias) para registrar el comprobante de retención en cada retención.`);
+    }
     if (Number(deuda.estadoId) === ESTADOS_DEUDA_TRIBUTARIA.ANULADO) {
       throw new ValidationError(`La deuda tributaria ${deuda.id} (periodo ${deuda.periodo}) está ANULADA: no se puede registrar un pago. Si se anuló al reabrir una liquidación de impuestos, apruebe de nuevo la liquidación para generar la deuda vigente.`);
     }
