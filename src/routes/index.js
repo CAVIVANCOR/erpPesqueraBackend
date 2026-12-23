@@ -297,6 +297,7 @@ import pagoEspecializadoCxPRoutes from './CuentasPorCobrarPagar/pagoEspecializad
 import tareasAutomaticasRoutes from './Tesoreria/tareasAutomaticas.routes.js';
 import detraccionRoutes from './Tesoreria/detraccion.routes.js';
 import retencionRoutes from './Tesoreria/retencion.routes.js';
+import declaracionRetencionRoutes from './Tesoreria/declaracionRetencion.routes.js';
 import percepcionRoutes from './Tesoreria/percepcion.routes.js';
 import transferenciaInternaRoutes from './Tesoreria/transferenciaInterna.routes.js';
 import reversionOperacionCajaRoutes from './Tesoreria/reversionOperacionCaja.routes.js';
@@ -799,6 +800,7 @@ router.use('/tesoreria/tipos-deuda-tributaria', tipoDeudaTributariaRoutes);
 router.use('/tesoreria/deudas-tributarias', deudaTributariaRoutes);
 router.use('/tesoreria/detracciones', detraccionRoutes);
 router.use('/tesoreria/retenciones', retencionRoutes);
+router.use('/tesoreria/declaraciones-retencion', declaracionRetencionRoutes);
 router.use('/tesoreria/percepciones', percepcionRoutes);
 router.use('/tesoreria/transferencias', transferenciaInternaRoutes);
 router.use('/tesoreria/operaciones', reversionOperacionCajaRoutes);
