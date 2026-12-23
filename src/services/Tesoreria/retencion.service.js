@@ -26,7 +26,11 @@ const incluirRelaciones = {
     select: {
       id: true,
       numeroDocumento: true,
-      fechaDocumento: true
+      fechaDocumento: true,
+      // Comprobante del proveedor (documento final): tipo, número y fecha de emisión
+      numeroDocumentoFinal: true,
+      fechaFacturacion: true,
+      tipoDocumentoFinal: { select: { id: true, codigo: true, descripcion: true } }
     }
   },
   entidadComercial: {
