@@ -1017,7 +1017,8 @@ const calcularTotalesEImpuestos = async (ordenCompraId, tx = prisma, descuentoNo
 
     if (aplicaImpuestos && !aplicaDetraccion) {
       const empresaEsAgente = orden.empresa.soyAgenteRetencion || false;
-      const proveedorSujeto = orden.proveedor.sujetoRetencion || false;
+      // Un proveedor exceptuado de la retención (p. ej. buen contribuyente) nunca se retiene, aunque quedara marcado como sujeto
+      const proveedorSujeto = (orden.proveedor.sujetoRetencion || false) && !orden.proveedor.exceptuadoRetencion;
       const umbralRetencion = Number(orden.empresa.montoMinimoRetencion || 700);
 
       // Producto.exoneradoRetencion está DEPRECADO y no interviene: la retención se decide solo por el documento

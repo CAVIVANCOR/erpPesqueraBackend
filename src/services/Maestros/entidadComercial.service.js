@@ -229,12 +229,17 @@ const obtenerPorId = async (id) => {
  * Crea una entidad comercial validando unicidad y referencias.
  */
 /**
- * Regla del propietario: todo proveedor que NO es agente de retención es sujeto a retención. Es requisito para que la compra calcule la retención del IGV
- * automáticamente (ordenCompra.service: la empresa debe ser agente, el proveedor sujeto y el total superar el mínimo). Un proveedor que sí es agente de
- * retención conserva el valor que tenga. Se aplica al crear y al actualizar, sobre el estado resultante (lo guardado más lo enviado).
+ * Regla del propietario sobre la retención del IGV en las compras (ordenCompra.service: la empresa debe ser agente, el proveedor sujeto y el total superar el mínimo):
+ *   - proveedor exceptuado (exceptuadoRetencion: p. ej. buen contribuyente) -> NO es sujeto a retención;
+ *   - proveedor que NO es agente de retención -> es sujeto a retención (requisito del cálculo automático);
+ *   - proveedor que sí es agente de retención -> conserva el valor que tenga.
+ * Se aplica al crear y al actualizar, sobre el estado resultante (lo guardado más lo enviado). Si no es proveedor, devuelve los mismos datos.
  */
-const aplicarReglaSujetoRetencion = (datos) =>
-  datos.esProveedor === true && datos.esAgenteRetencion !== true ? { ...datos, sujetoRetencion: true } : datos;
+const aplicarReglaSujetoRetencion = (datos) => {
+  if (datos.esProveedor !== true) return datos;
+  if (datos.exceptuadoRetencion === true) return { ...datos, sujetoRetencion: false };
+  return datos.esAgenteRetencion !== true ? { ...datos, sujetoRetencion: true } : datos;
+};
 
 const crear = async (data) => {
   try {
@@ -299,7 +304,9 @@ const actualizar = async (id, data) => {
     // Maestro único: la empresa depreciada no se puede cambiar desde la pantalla
     data = { ...data, empresaId: ENTIDAD_COMERCIAL_EMPRESA_ID };
     // La regla se evalúa sobre el resultado: lo que ya tenía la entidad más lo que se envía
-    if (aplicarReglaSujetoRetencion({ ...existente, ...data }).sujetoRetencion === true) data.sujetoRetencion = true;
+    const estadoResultante = { ...existente, ...data };
+    const conRegla = aplicarReglaSujetoRetencion(estadoResultante);
+    if (conRegla !== estadoResultante) data.sujetoRetencion = conRegla.sujetoRetencion;
     await validarEntidadComercial(data, id);
 
     // Preparar datos con campos de auditoría
