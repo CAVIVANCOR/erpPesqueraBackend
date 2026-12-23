@@ -148,7 +148,7 @@ export async function asignarComprobante({ retencionIds, numeroDocumento, fechaE
             importePagado: r.importeRequerido,
             saldoPendiente: 0,
             estadoPagoId: ESTADO_RETENCION.VALIDADO,
-            urlComprobantePdf: null,
+            // El PDF no se toca: el usuario puede haberlo subido antes de asignar el comprobante (se copia a las demás con sincronizarPdfComprobante)
             ...(tipoComprobante && !r.tipoDocumentoId ? { tipoDocumentoId: tipoComprobante.id } : {}),
             ...(usuarioId ? { actualizadoPor: BigInt(usuarioId) } : {}),
           },
