@@ -9426,7 +9426,7 @@ model Retencion {
   tipoDocumentoId       BigInt?                                 // ✅ Tipo: Comprobante de Retención
   numeroDocumento       String?     @db.VarChar(40)             // ✅ Número dictado por SUNAT
   fechaEmision          DateTime?                               // Fecha de emisión del comprobante
-  
+  urlComprobantePdf     String? @db.VarChar(500) // PDF del comprobante de retención entregado por SUNAT
   // ========================================
   // NUBEFACT OSE (Solo cuando MEGUI emite - COMPRAS)
   // ========================================
