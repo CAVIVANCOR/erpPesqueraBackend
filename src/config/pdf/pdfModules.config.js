@@ -787,6 +787,20 @@ const PDF_MODULES_CONFIG = {
     },
   },
 
+  // Comprobante de retención que genera la empresa en SUNAT (E001-...): el PDF se guarda en una retención y se copia a las demás del mismo comprobante
+  "retencion-comprobante": {
+    uploadPath: "uploads/pdf-system/retencion-comprobante",
+    oldPaths: [],
+    apiEndpoint: "/api/pdf/retencion-comprobante",
+    maxFileSize: 10 * 1024 * 1024,
+    allowedTypes: ["application/pdf", "image/jpeg", "image/png"],
+    maxFiles: 20,
+    database: {
+      table: "Retencion",
+      field: "urlComprobantePdf",
+    },
+  },
+
   // Comprobante emitido por la entidad recaudadora (p. ej. SUNAT, ESSALUD) con el detalle a pagar
   "pago-deuda-tributaria-comprobante": {
     uploadPath: "uploads/pdf-system/pago-deuda-tributaria-comprobante",

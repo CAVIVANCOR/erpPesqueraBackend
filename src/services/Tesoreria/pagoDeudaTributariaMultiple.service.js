@@ -6,7 +6,6 @@ import {
   ValidationError,
 } from "../../utils/errors.js";
 import correlativoService from "./correlativoOperacionCaja.service.js";
-import { esDeclaracionRetencion, cubrirRetencionesDeclaracion, copiarPdfARetenciones } from "./declaracionRetencion.service.js";
 import periodoContableService from "../Contabilidad/periodoContable.service.js";
 import { TIPO_LIBRO } from "../../utils/tiposLibroContable.js";
 import { ESTADO_ASIENTO_CONTABLE } from "../../utils/estados.constants.js";
@@ -402,7 +401,7 @@ const procesarPagoMultiple = async (datos) => {
       const deudas = await tx.deudaTributaria.findMany({
         where: { id: { in: idsUnicos.map((id) => BigInt(id)) } },
         include: {
-          tipoDeuda: { select: { id: true, nombre: true, cuentaContableId: true, cuentaContable: { select: { codigoCuenta: true } } } },
+          tipoDeuda: { select: { id: true, nombre: true, cuentaContableId: true } },
         },
         orderBy: { id: "asc" },
       });
@@ -684,22 +683,6 @@ const procesarPagoMultiple = async (datos) => {
         const nuevoEstadoId =
           nuevoSaldoCent === 0n ? ESTADOS_DEUDA.PAGADO : ESTADOS_DEUDA.PAGO_PARCIAL;
 
-        // Declaración de retenciones (PDT 626): al cancelarla por completo se exige el comprobante de retención (uno solo para todo el pago),
-        // que se aplica a TODAS sus retenciones. Un pago parcial no toca las retenciones.
-        const cubreDeclaracion = nuevoSaldoCent === 0n && esDeclaracionRetencion(deuda);
-        let comprobanteRetencion = null;
-        if (cubreDeclaracion) {
-          const numeroComprobante = String(datos.comprobanteRetencion?.numeroDocumento || "").trim().toUpperCase();
-          const fechaComprobante = datos.comprobanteRetencion?.fechaEmision ? new Date(datos.comprobanteRetencion.fechaEmision) : null;
-          if (!numeroComprobante) {
-            throw new ValidationError(`La deuda ${deuda.id} es la declaración de retenciones de ${deuda.periodo}: escriba el N° del comprobante de retención que entregó SUNAT.`);
-          }
-          if (!fechaComprobante || Number.isNaN(fechaComprobante.getTime())) {
-            throw new ValidationError(`La deuda ${deuda.id} es la declaración de retenciones de ${deuda.periodo}: indique la fecha de emisión del comprobante de retención.`);
-          }
-          comprobanteRetencion = { numeroDocumento: numeroComprobante, fechaEmision: fechaComprobante };
-        }
-
         // Anti doble pago: solo actualiza si el saldo no cambió desde que se leyó
         const reclamo = await tx.deudaTributaria.updateMany({
           where: { id: deuda.id, saldoPendiente: deuda.saldoPendiente },
@@ -733,8 +716,6 @@ const procesarPagoMultiple = async (datos) => {
           },
         });
 
-        const retencionesActualizadas = comprobanteRetencion ? await cubrirRetencionesDeclaracion(tx, deuda, comprobanteRetencion) : 0;
-
         const cuentaDebeId = String(deuda.tipoDeuda.cuentaContableId);
         montoPorCuentaDebe.set(
           cuentaDebeId,
@@ -750,7 +731,6 @@ const procesarPagoMultiple = async (datos) => {
           montoAplicado,
           nuevoSaldo,
           nuevoEstadoId,
-          ...(comprobanteRetencion ? { comprobanteRetencion: comprobanteRetencion.numeroDocumento, retencionesActualizadas } : {}),
         });
       }
 
@@ -961,7 +941,6 @@ const sincronizarAdjuntosOperacion = async (pagoId) => {
       where: { id: BigInt(pagoId) },
       select: {
         id: true,
-        deudaTributariaId: true,
         refOperacionEspecializadaMovCaja: true,
         urlVoucherOperacionConsolidado: true,
         urlComprobanteOperacion: true,
@@ -973,7 +952,6 @@ const sincronizarAdjuntosOperacion = async (pagoId) => {
 
     // Pagos antiguos sin operación asociada: no hay hermanos que sincronizar
     if (!origen.refOperacionEspecializadaMovCaja) {
-      await copiarPdfARetenciones(prisma, origen.deudaTributariaId, origen.urlComprobanteOperacion);
       return { success: true, actualizados: 0 };
     }
 
@@ -989,17 +967,7 @@ const sincronizarAdjuntosOperacion = async (pagoId) => {
       },
     });
 
-    // El PDF del comprobante de SUNAT también queda en cada registro de retención de las declaraciones pagadas en esta operación
-    const pagosOperacion = await prisma.pagoDeudaTributaria.findMany({
-      where: { refOperacionEspecializadaMovCaja: origen.refOperacionEspecializadaMovCaja, deudaTributaria: { empresaId: origen.deudaTributaria.empresaId } },
-      select: { deudaTributariaId: true },
-    });
-    let retencionesConPdf = 0;
-    for (const deudaId of new Set(pagosOperacion.map((p) => String(p.deudaTributariaId)))) {
-      retencionesConPdf += await copiarPdfARetenciones(prisma, deudaId, origen.urlComprobanteOperacion);
-    }
-
-    return { success: true, actualizados: count, retencionesConPdf };
+    return { success: true, actualizados: count };
   } catch (err) {
     if (err instanceof NotFoundError) throw err;
     if (err.code && err.code.startsWith("P")) {

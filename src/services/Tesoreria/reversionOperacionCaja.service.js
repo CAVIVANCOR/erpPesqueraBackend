@@ -24,7 +24,6 @@ import { obtenerIdTipoPorRolSinValidar } from "./tipoMovimientoSistema.service.j
 import { recalcularPrestamo as recalcularPrestamoPersonal } from "./prestamoPersonalTesoreria.service.js";
 import { estadoPorDescripcion as estadoPrestamoPersonal } from "../RecursosHumanos/prestamoPersonal.service.js";
 import { ESTADO_PRESTAMO_PERSONAL } from "../../utils/prestamoPersonal.constants.js";
-import { liberarRetencionesDeclaracion } from "./declaracionRetencion.service.js";
 
 /**
  * ════════════════════════════════════════════════════════════════════════════
@@ -1063,13 +1062,7 @@ export async function ejecutarReversion(tx, { motivo, usuarioId, ...parametros }
   if (ctx.pagosCxC.length > 0) await tx.pagoCuentaPorCobrar.deleteMany({ where: { id: { in: ctx.pagosCxC.map((p) => p.id) } } });
   if (ctx.pagosCxP.length > 0) await tx.pagoCuentaPorPagar.deleteMany({ where: { id: { in: ctx.pagosCxP.map((p) => p.id) } } });
   if (ctx.pagosPersonal.length > 0) await tx.pagoDeudaPersonal.deleteMany({ where: { id: { in: ctx.pagosPersonal.map((p) => p.id) } } });
-  if (ctx.pagosTributaria.length > 0) {
-    await tx.pagoDeudaTributaria.deleteMany({ where: { id: { in: ctx.pagosTributaria.map((p) => p.id) } } });
-    // Declaración de retenciones: sus retenciones pierden el comprobante y el PDF y vuelven a quedar pendientes
-    for (const deudaId of new Set(ctx.pagosTributaria.map((p) => String(p.deudaTributariaId)))) {
-      await liberarRetencionesDeclaracion(tx, deudaId);
-    }
-  }
+  if (ctx.pagosTributaria.length > 0) await tx.pagoDeudaTributaria.deleteMany({ where: { id: { in: ctx.pagosTributaria.map((p) => p.id) } } });
   if (ctx.pagosCuota.length > 0) await tx.pagoCuotaPrestamo.deleteMany({ where: { id: { in: ctx.pagosCuota.map((p) => p.id) } } });
   // Pagos de letras: se eliminan y cada letra se recalcula desde los pagos que quedan
   if (ctx.pagosLetra.length > 0) {

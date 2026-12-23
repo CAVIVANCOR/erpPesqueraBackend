@@ -228,10 +228,18 @@ const obtenerPorId = async (id) => {
 /**
  * Crea una entidad comercial validando unicidad y referencias.
  */
+/**
+ * Regla del propietario: todo proveedor que NO es agente de retención es sujeto a retención. Es requisito para que la compra calcule la retención del IGV
+ * automáticamente (ordenCompra.service: la empresa debe ser agente, el proveedor sujeto y el total superar el mínimo). Un proveedor que sí es agente de
+ * retención conserva el valor que tenga. Se aplica al crear y al actualizar, sobre el estado resultante (lo guardado más lo enviado).
+ */
+const aplicarReglaSujetoRetencion = (datos) =>
+  datos.esProveedor === true && datos.esAgenteRetencion !== true ? { ...datos, sujetoRetencion: true } : datos;
+
 const crear = async (data) => {
   try {
     // Maestro único: EntidadComercial.empresaId está depreciado y siempre vale 1 (MEGUI); no se confía en el valor enviado
-    data = { ...data, empresaId: ENTIDAD_COMERCIAL_EMPRESA_ID };
+    data = aplicarReglaSujetoRetencion({ ...data, empresaId: ENTIDAD_COMERCIAL_EMPRESA_ID });
     await validarEntidadComercial(data);
 
     // Preparar datos con campos de auditoría
@@ -290,6 +298,8 @@ const actualizar = async (id, data) => {
     if (!existente) throw new NotFoundError("Entidad comercial no encontrada");
     // Maestro único: la empresa depreciada no se puede cambiar desde la pantalla
     data = { ...data, empresaId: ENTIDAD_COMERCIAL_EMPRESA_ID };
+    // La regla se evalúa sobre el resultado: lo que ya tenía la entidad más lo que se envía
+    if (aplicarReglaSujetoRetencion({ ...existente, ...data }).sujetoRetencion === true) data.sujetoRetencion = true;
     await validarEntidadComercial(data, id);
 
     // Preparar datos con campos de auditoría

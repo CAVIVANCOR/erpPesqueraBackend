@@ -266,6 +266,8 @@ async function importarDocumentos(empresaId, documentos, usuarioId) {
           numeroDocumento: doc.rucProveedor,
           razonSocial: doc.razonSocial,
           esProveedor: true,
+          // Regla: todo proveedor que no es agente de retención es sujeto a retención (requisito de la retención automática en compras)
+          sujetoRetencion: true,
           estado: true
         }
       });
