@@ -2761,6 +2761,7 @@ model EntidadComercial {
   controlSerie         Boolean               @default(false)
   controlEnvase        Boolean               @default(false)
   sujetoRetencion      Boolean               @default(false)
+  exceptuadoRetencion  Boolean               @default(false)  // true = proveedor exceptuado de la retención (p. ej. buen contribuyente): la regla no lo marca como sujeto
   sujetoPercepcion     Boolean               @default(false)
   creadoEn             DateTime              @default(now())
   actualizadoEn        DateTime
