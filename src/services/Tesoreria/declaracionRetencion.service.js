@@ -30,6 +30,9 @@ const TOLERANCIA_DIFERENCIA_PDT = 1; // el PDT puede redondear a soles enteros: 
 const TOLERANCIA_SALDO = 0.005;
 const MODULO_TESORERIA = "TESORERIA";
 const CODIGO_SUNAT_COMPROBANTE_RETENCION = "20";
+// Compras de periodos de regularización (anteriores al 01/01/2027, medianoche de Perú): se puede asignar el comprobante aunque la compra no figure pagada por completo,
+// con una confirmación del usuario. Desde esa fecha la compra DEBE estar pagada por completo al proveedor (se bloquea).
+const FECHA_CORTE_EXIGE_PAGO = new Date(Date.UTC(2027, 0, 1, 5));
 
 const manejarError = (err, accion) => {
   if (err instanceof NotFoundError || err instanceof ValidationError || err instanceof ConflictError) throw err;
@@ -85,7 +88,7 @@ const etiquetaCompra = (r) => r.numeroDocumentoOrigen || r.ordenCompra?.numeroDo
  * Aplica el N° y la fecha del comprobante de retención a N retenciones del MISMO proveedor. Exige que las compras ya estén pagadas por completo al proveedor
  * (la retención se aplica sobre lo pagado) y que ninguna tenga ya un comprobante. El PDF se adjunta después con el adjunto genérico (ver sincronizarPdfComprobante).
  */
-export async function asignarComprobante({ retencionIds, numeroDocumento, fechaEmision, usuarioId }) {
+export async function asignarComprobante({ retencionIds, numeroDocumento, fechaEmision, confirmarSinPago = false, usuarioId }) {
   try {
     const ids = listaIds(retencionIds);
     const numero = String(numeroDocumento || "").trim().toUpperCase();
@@ -96,7 +99,7 @@ export async function asignarComprobante({ retencionIds, numeroDocumento, fechaE
 
     const retenciones = await prisma.retencion.findMany({
       where: { id: { in: ids } },
-      include: { entidadComercial: { select: { razonSocial: true } }, ordenCompra: { select: { numeroDocumento: true, numeroDocumentoFinal: true } } },
+      include: { entidadComercial: { select: { razonSocial: true } }, ordenCompra: { select: { numeroDocumento: true, numeroDocumentoFinal: true, fechaDocumento: true, fechaFacturacion: true } } },
     });
     if (retenciones.length !== ids.length) throw new NotFoundError("Alguna de las retenciones elegidas no existe: recargue la lista.");
     if (retenciones.some((r) => !r.origenOperacionComprasVentas)) {
@@ -129,7 +132,18 @@ export async function asignarComprobante({ retencionIds, numeroDocumento, fechaE
       return !cuenta || num(cuenta.saldoPendiente) > TOLERANCIA_SALDO;
     });
     if (sinPagar.length > 0) {
-      throw new ValidationError(`Estas compras aún no están pagadas por completo al proveedor, por eso no se les puede asignar el comprobante de retención: ${sinPagar.map(etiquetaCompra).join(", ")}. Pague primero el neto en Tesorería.`);
+      const fechaCompra = (r) => new Date(r.ordenCompra?.fechaFacturacion || r.ordenCompra?.fechaDocumento || 0);
+      const bloqueadas = sinPagar.filter((r) => fechaCompra(r) >= FECHA_CORTE_EXIGE_PAGO);
+      if (bloqueadas.length > 0) {
+        throw new ValidationError(`Estas compras aún no están pagadas por completo al proveedor, por eso no se les puede asignar el comprobante de retención: ${bloqueadas.map(etiquetaCompra).join(", ")}. Pague primero el neto en Tesorería.`);
+      }
+      // Compras anteriores al corte (regularización): se avisa y el usuario confirma
+      if (!confirmarSinPago) {
+        const error = new ConflictError(`Estas compras aún no figuran pagadas por completo al proveedor: ${sinPagar.map(etiquetaCompra).join(", ")}. Se permite porque son compras anteriores al 01/01/2027 que se están regularizando; desde esa fecha la compra debe estar pagada. ¿Desea asignar el comprobante de todos modos?`);
+        error.codigo = "RETENCION_COMPRA_SIN_PAGAR";
+        error.problemas = sinPagar.map((r) => `${etiquetaCompra(r)} - saldo pendiente S/ ${num(cuentaDe.get(String(r.ordenCompraId))?.saldoPendiente).toFixed(2)}`);
+        throw error;
+      }
     }
 
     // El mismo N° no puede ser de otro proveedor (un comprobante es de un solo proveedor)
