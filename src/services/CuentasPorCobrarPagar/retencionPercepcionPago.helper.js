@@ -39,6 +39,7 @@ const CONFIGURACION = {
     etiqueta: "retención",
     campoImporte: "importeRetenido",
     campoTipo: "tipoRetencionId",
+    campoTasa: "tasaRetencion",
     estados: ESTADO_RETENCION,
   },
   percepcion: {
@@ -46,6 +47,7 @@ const CONFIGURACION = {
     etiqueta: "percepción",
     campoImporte: "importePercibido",
     campoTipo: "tipoPercepcionId",
+    campoTasa: "tasaPercepcion",
     estados: ESTADO_PERCEPCION,
   },
 };
@@ -55,6 +57,19 @@ const redondear2 = (valor) => Math.round((Number(valor || 0) + Number.EPSILON) *
 /** Importe en la moneda de la deuda -> soles (moneda en la que está el importe requerido del documento). */
 export const importeEnSoles = (importe, monedaDeudaId, tipoCambio) =>
   Number(monedaDeudaId) === MONEDA_SOLES_ID ? Number(importe) : Number(importe) * Number(tipoCambio);
+
+/**
+ * Soles por unidad de la moneda de la deuda para convertir el importe de una retención o percepción.
+ * El importe requerido del documento está en soles y salió del total en la moneda de la deuda a SU tipo de cambio de emisión; convertir con ese mismo factor
+ * (requerido / (total x tasa)) hace que informar el importe completo cubra el saldo exacto, sin los centavos que dejaba el tipo de cambio del día del pago,
+ * y que la reversión reste exactamente lo aplicado. Sin datos suficientes se usa el tipo de cambio del pago.
+ */
+export const factorASoles = (documento, campoTasa, monedaDeudaId, tipoCambio) => {
+  if (Number(monedaDeudaId) === MONEDA_SOLES_ID) return 1;
+  const base = (Number(documento?.importeTotal) * Number(documento?.[campoTasa])) / 100;
+  const requerido = Number(documento?.importeRequerido);
+  return base > 0 && requerido > 0 ? requerido / base : Number(tipoCambio);
+};
 
 async function aplicarAlDocumento({ tx, tipo, origen, documentoId, datos, monedaDeudaId, tipoCambio }) {
   const config = CONFIGURACION[tipo];
@@ -82,11 +97,10 @@ async function aplicarAlDocumento({ tx, tipo, origen, documentoId, datos, moneda
     throw new ValidationError(`La ${config.etiqueta} de este documento ya fue registrada en su totalidad.`);
   }
 
-  // El saldo del documento está en soles y el importe del formulario en la moneda de la deuda: con tipos de cambio distintos al del documento sobraban centavos y la
-  // retención nunca quedaba cubierta. Si el importe informado cubre el saldo (convertido con el tipo de cambio del pago) se aplica el saldo completo.
-  const saldoEnMonedaDeuda = Number(monedaDeudaId) === MONEDA_SOLES_ID ? saldoActual : saldoActual / Number(tipoCambio);
-  const cubreElSaldo = importeInformado >= saldoEnMonedaDeuda - 0.05;
-  const aplicado = cubreElSaldo ? saldoActual : redondear2(Math.min(importeEnSoles(importeInformado, monedaDeudaId, tipoCambio), saldoActual));
+  const factor = factorASoles(documento, config.campoTasa, monedaDeudaId, tipoCambio);
+  const aplicado = redondear2(Math.min(importeInformado * factor, saldoActual));
+  // Lo aplicado en la moneda de la deuda (puede ser menos que lo informado si el saldo del documento es menor)
+  const aplicadoMonedaDeuda = redondear2(aplicado / factor);
   const nuevoPagado = redondear2(Number(documento.importePagado) + aplicado);
   const nuevoSaldo = Math.max(0, redondear2(Number(documento.importeRequerido) - nuevoPagado));
   const cubierta = nuevoSaldo <= TOLERANCIA_REDONDEO;
@@ -104,7 +118,7 @@ async function aplicarAlDocumento({ tx, tipo, origen, documentoId, datos, moneda
   });
 
   // El formulario de confirmación muestra el importe de esta operación (en la moneda de la deuda)
-  return { ...actualizado, [config.campoImporte]: importeInformado, importeAplicadoSoles: aplicado };
+  return { ...actualizado, [config.campoImporte]: importeInformado, importeAplicadoSoles: aplicado, importeAplicadoMonedaDeuda: aplicadoMonedaDeuda };
 }
 
 /**
@@ -134,4 +148,4 @@ export async function registrarRetencionPercepcionDelPago({ tx, data, origen, do
   return { retencion, percepcion };
 }
 
-export default { registrarRetencionPercepcionDelPago, importeEnSoles };
+export default { registrarRetencionPercepcionDelPago, importeEnSoles, factorASoles };

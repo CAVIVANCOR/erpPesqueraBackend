@@ -12,7 +12,7 @@ import {
 } from "../../utils/estados.constants.js";
 import { SUBMODULO_ORIGEN } from "../../utils/submodulos.constants.js";
 import cuotaPrestamoService from "./cuotaPrestamo.service.js";
-import { importeEnSoles } from "../CuentasPorCobrarPagar/retencionPercepcionPago.helper.js";
+import { factorASoles } from "../CuentasPorCobrarPagar/retencionPercepcionPago.helper.js";
 import periodoContableService from "../Contabilidad/periodoContable.service.js";
 import prestamoRelacionadoService from "./prestamoRelacionado.service.js";
 import prestamoEntidadService from "./prestamoEntidad.service.js";
@@ -98,6 +98,7 @@ const IMPUESTOS = {
     campoMovimiento: "retencionId",
     porPagos: true,
     campoPago: "montoRetencion",
+    campoTasa: "tasaRetencion",
     delegado: "retencion",
     estados: { PENDIENTE: ESTADO_RETENCION.PENDIENTE, PAGADO: ESTADO_RETENCION.VALIDADO },
   },
@@ -106,6 +107,7 @@ const IMPUESTOS = {
     campoMovimiento: "percepcionId",
     porPagos: true,
     campoPago: "montoPercepcion",
+    campoTasa: "tasaPercepcion",
     delegado: "percepcion",
     estados: { PENDIENTE: ESTADO_PERCEPCION.PENDIENTE, PAGADO: ESTADO_PERCEPCION.VALIDADO },
   },
@@ -644,15 +646,17 @@ async function analizar(db, ctx) {
           const monto = num(pago[config.campoPago]);
           if (!documentoId || !(monto > 0)) continue;
           const llaveDocumento = `${campoDocumento}:${documentoId}`;
-          const previo = acumulados.get(llaveDocumento) || { campoDocumento, documentoId, total: 0 };
-          previo.total += importeEnSoles(monto, pago.monedaDeudaId, pago.tipoCambio);
+          const previo = acumulados.get(llaveDocumento) || { campoDocumento, documentoId, pagos: [] };
+          previo.pagos.push({ monto, monedaDeudaId: pago.monedaDeudaId, tipoCambio: pago.tipoCambio });
           acumulados.set(llaveDocumento, previo);
         }
       };
       acumular(ctx.pagosCxC, "cuentaPorCobrar", "preFacturaId");
       acumular(ctx.pagosCxP, "cuentaPorPagar", "ordenCompraId");
-      for (const { campoDocumento, documentoId, total } of acumulados.values()) {
+      for (const { campoDocumento, documentoId, pagos } of acumulados.values()) {
         const documento = await db[config.delegado].findUnique({ where: { [campoDocumento]: documentoId } });
+        // La conversión a soles es la misma del registro (factor del documento), para restar exactamente lo que se sumó
+        const total = pagos.reduce((s, p) => s + p.monto * factorASoles(documento, config.campoTasa, p.monedaDeudaId, p.tipoCambio), 0);
         if (documento) candidatos.push({ documento, delta: r2(Math.min(total, num(documento.importePagado))) });
       }
     }

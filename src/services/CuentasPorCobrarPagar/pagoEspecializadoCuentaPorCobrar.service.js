@@ -13,6 +13,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 import { registrarRetencionPercepcionDelPago } from "./retencionPercepcionPago.helper.js";
+import { crearAsientoLetra, obtenerCuentas } from "../Tesoreria/letraCambioBase.service.js";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -160,8 +161,53 @@ const SUBMODULOS = {
 const CODIGOS_CUENTAS_CONTABLES = {
   FACTURAS_POR_COBRAR_SOLES: '121201',      // FACTURAS POR COBRAR SOLES
   FACTURAS_POR_COBRAR_DOLARES: '121202',    // FACTURAS POR COBRAR DÓLARES
-  BN_DETRACCION: '107111'                    // CUENTA DETRACCION DL 940 - BANCO DE LA NACIÓN
+  BN_DETRACCION: '107111',                   // CUENTA DETRACCION DL 940 - BANCO DE LA NACIÓN
+  IGV_REGIMEN_RETENCIONES: '401141'          // IGV - RÉGIMEN DE RETENCIONES (crédito que el cliente agente retuvo al emitir el comprobante de retención)
 };
+
+/**
+ * Asiento de la retención de IGV que el cliente (agente) retuvo, al registrar su comprobante de retención en un cobro:
+ *   DEBE 401141 IGV - Régimen de Retenciones / HABER 121201-121202 Facturas por cobrar.
+ * No mueve caja: es la parte de la factura que el cliente pagó a SUNAT en vez de pagárnosla. Se liga al movimiento de caja del cobro (como el resto de asientos
+ * de la operación) para que la reversión por operación lo elimine junto con los demás. Cualquier error se propaga: no se puede rebajar la deuda sin su asiento.
+ * El importe en soles es el de la retención del documento (a su tipo de cambio de emisión), el mismo con el que nació la factura por cobrar.
+ */
+async function generarAsientoRetencionRecibida({ tx, data, cuentaPorCobrar, retencion, retencionAplicadaDeuda, movimientoIngreso, periodoContable, pagoCuentaPorCobrar }) {
+  const submodulo = await tx.submoduloSistema.findFirst({ where: { nombreModeloOrigen: 'MovimientoCaja', activo: true } });
+  if (!submodulo) throw new ValidationError('No existe el submódulo "MovimientoCaja": no se puede generar el asiento de la retención.');
+  const esME = Number(cuentaPorCobrar.monedaId) !== 1;
+  const codigoCxC = esME ? CODIGOS_CUENTAS_CONTABLES.FACTURAS_POR_COBRAR_DOLARES : CODIGOS_CUENTAS_CONTABLES.FACTURAS_POR_COBRAR_SOLES;
+  const cuenta = await obtenerCuentas(tx, [CODIGOS_CUENTAS_CONTABLES.IGV_REGIMEN_RETENCIONES, codigoCxC]);
+  const importeSoles = Math.round(Number(retencion.importeAplicadoSoles) * 100) / 100;
+  const preFactura = cuentaPorCobrar.preFactura;
+  const numeroFactura = preFactura?.numeroDocumentoFinal || cuentaPorCobrar.numeroPreFactura || 'S/N';
+  const documento = {
+    entidadComercialId: cuentaPorCobrar.clienteId,
+    numeroDocumentoOrigen: numeroFactura,
+    fechaDocumentoOrigen: preFactura?.fechaFacturacion || null,
+    fechaVenceDocumentoOrigen: preFactura?.fechaVencimiento || null,
+    submoduloOrigenLineaId: submodulo.id,
+    procesoOrigenLineaId: pagoCuentaPorCobrar.id,
+  };
+  return crearAsientoLetra(tx, {
+    empresaId: data.empresaId,
+    periodo: periodoContable,
+    fecha: data.fechaPago,
+    glosa: `RETENCION DE IGV RECIBIDA - COMPROBANTE ${retencion.numeroDocumento || 'S/N'} - FAC ${numeroFactura}`,
+    tipoLibroId: TIPO_LIBRO.DIARIO,
+    submodulo,
+    procesoOrigenId: movimientoIngreso.id,
+    monedaId: 1,
+    tipoCambio: Number(data.tipoCambio),
+    totalCabecera: importeSoles,
+    usuarioId: data.creadoPor,
+    esGerencial: Boolean(cuentaPorCobrar.esGerencial),
+    lineas: [
+      { ...documento, planCuentaId: cuenta(CODIGOS_CUENTAS_CONTABLES.IGV_REGIMEN_RETENCIONES).id, debe: importeSoles, haber: 0 },
+      { ...documento, planCuentaId: cuenta(codigoCxC).id, debe: 0, haber: importeSoles, haberME: esME ? retencionAplicadaDeuda : null },
+    ],
+  });
+}
 
 // ════════════════════════════════════════════════════════════
 // FUNCIONES DE VALIDACIÓN
@@ -2365,11 +2411,20 @@ const procesarPagoEspecializado = async (data) => {
       // ════════════════════════════════════════════════════════════
       // PASO 9: ACTUALIZAR PAGO CON REFERENCIAS
       // ════════════════════════════════════════════════════════════
+      // La retención que el cliente retuvo cancela esa parte de la factura sin mover caja: se suma a lo aplicado a la deuda (sin pasar del saldo que quedó tras el neto)
+      // para que la cuenta por cobrar cierre cuando se registra el comprobante de retención. La reversión por operación la restituye con el monto del pago.
+      let retencionAplicadaDeuda = 0;
+      if (retencion) {
+        const saldoTrasElNeto = Math.max(0, Number(cuentaPorCobrar.saldoPendiente) - Number(data.montoAplicadoDeuda));
+        retencionAplicadaDeuda = Math.round(Math.min(Number(retencion.importeAplicadoMonedaDeuda || 0), saldoTrasElNeto) * 100) / 100;
+      }
+
       const pagoCuentaPorCobrarActualizado = await tx.pagoCuentaPorCobrar.update({
         where: { id: pagoCuentaPorCobrar.id },
         data: {
           movimientoCajaId: movimientoIngreso.id,
-          detraccionId: detraccionActualizada ? detraccionActualizada.id : null
+          detraccionId: detraccionActualizada ? detraccionActualizada.id : null,
+          ...(retencionAplicadaDeuda > 0 ? { montoAplicadoDeuda: Number(data.montoAplicadoDeuda) + retencionAplicadaDeuda } : {})
         },
         include: {
           cuentaPorCobrar: {
@@ -2444,6 +2499,11 @@ const procesarPagoEspecializado = async (data) => {
       // ════════════════════════════════════════════════════════════
       // PASO 11: ACTUALIZAR SALDO DE CUENTA POR COBRAR
       // ════════════════════════════════════════════════════════════
+
+      // Asiento de la retención recibida (DEBE 401141 / HABER cuenta por cobrar), ligado al movimiento del cobro
+      if (retencionAplicadaDeuda > 0) {
+        await generarAsientoRetencionRecibida({ tx, data, cuentaPorCobrar, retencion, retencionAplicadaDeuda, movimientoIngreso, periodoContable, pagoCuentaPorCobrar });
+      }
 
       const pagosRealizados = await tx.pagoCuentaPorCobrar.findMany({
         where: { cuentaPorCobrarId: Number(data.cuentaPorCobrarId) }
