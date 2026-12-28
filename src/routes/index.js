@@ -32,6 +32,7 @@ import inversionFinancieraRoutes from './Tesoreria/inversionFinanciera.routes.js
 import pendientesRoutes from './Tesoreria/pendientes.routes.js';
 import letraCambioRoutes from './LetrasCambio/letraCambio.routes.js';
 import mayorContableRoutes from './Contabilidad/mayorContable.routes.js';
+import libroCajaBancosRoutes from './Contabilidad/libroCajaBancos.routes.js';
 import balanceComprobacionRoutes from './Contabilidad/balanceComprobacion.routes.js';
 import presupuestoRoutes from './Presupuestos/presupuesto.routes.js';
 import usuarioRoutes from './Usuarios/usuario.routes.js';
@@ -730,6 +731,7 @@ router.use('/contabilidad/configuracion-cuenta-contable', configuracionCuentaCon
 router.use('/contabilidad/documentos-origen', documentosOrigenRoutes);
 router.use('/contabilidad/enums', enumsContabilidadRoutes);
 router.use('/contabilidad/mayor-contable', mayorContableRoutes);
+router.use('/contabilidad/libro-caja-bancos', libroCajaBancosRoutes);
 router.use('/contabilidad/balance-comprobacion', balanceComprobacionRoutes);
 router.use('/contabilidad/diario-contable', diarioContableRoutes);
 router.use('/contabilidad/tipo-libro-contable-sunat', tipoLibroContableSunatRoutes);
