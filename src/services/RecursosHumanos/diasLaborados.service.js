@@ -1,6 +1,7 @@
 import prisma from '../../config/prismaClient.js';
 import { NotFoundError, ValidationError, DatabaseError } from '../../utils/errors.js';
 import { BLOQUEO_IMPORTACION } from '../AccesoInstalaciones/importacionRelojcontrol.service.js';
+import { ESTADO_PLANILLA } from '../../utils/planilla.constants.js';
 
 /**
  * Días laborados por trabajador al armar una planilla. Los días salen de las jornadas del control de acceso
@@ -104,6 +105,32 @@ const listar = async ({ empresaId, fechaInicio, fechaFin, periodicidadDias }) =>
       accesosPorPersonal.set(id, [...(accesosPorPersonal.get(id) || []), a]);
     });
 
+    // Turnos adicionales (doble turno) ya registrados, feriados del calendario y días que ya cerró una planilla aprobada (no se pueden tocar)
+    const turnos = personalIds.length
+      ? await prisma.turnoAdicionalPersonal.findMany({ where: { personalId: { in: personalIds }, fecha: { gte: inicio, lte: fin } }, select: { personalId: true, fecha: true, cantidad: true } })
+      : [];
+    const turnosPorPersonal = new Map();
+    turnos.forEach((t) => turnosPorPersonal.set(Number(t.personalId), [...(turnosPorPersonal.get(Number(t.personalId)) || []), { dia: t.fecha.toISOString().slice(0, 10), cantidad: t.cantidad }]));
+    const feriadosFilas = await prisma.calendarioLaboralDia.findMany({ where: { empresaId: Number(empresaId), fecha: { gte: inicio, lte: fin }, tipoDia: 'FERIADO' }, select: { fecha: true, descripcion: true } });
+    const feriados = feriadosFilas.map((f) => ({ dia: f.fecha.toISOString().slice(0, 10), descripcion: f.descripcion || '' }));
+    const boletasAprobadas = personalIds.length
+      ? await prisma.planillaTrabajador.findMany({
+          where: {
+            personalId: { in: personalIds },
+            planilla: { empresaId: Number(empresaId), tipoPlanilla: { not: 'LIQUIDACION' }, estadoId: { in: [ESTADO_PLANILLA.APROBADO_JEFE_PERSONAL, ESTADO_PLANILLA.APROBADO_GERENCIA] }, fechaInicio: { lte: fin }, fechaFin: { gte: inicio } },
+          },
+          select: { personalId: true, planilla: { select: { descripcion: true, fechaInicio: true, fechaFin: true } } },
+        })
+      : [];
+    const bloqueosPorPersonal = new Map();
+    boletasAprobadas.forEach((b) => {
+      const ini = b.planilla.fechaInicio.toISOString().slice(0, 10);
+      const fn = b.planilla.fechaFin.toISOString().slice(0, 10);
+      const lista = bloqueosPorPersonal.get(Number(b.personalId)) || [];
+      dias.filter((dia) => dia >= ini && dia <= fn).forEach((dia) => lista.push({ dia, planilla: b.planilla.descripcion }));
+      bloqueosPorPersonal.set(Number(b.personalId), lista);
+    });
+
     const trabajadores = personalIds.map((id) => {
       const { personal, habilDesde, habilHasta } = porPersonal.get(id);
       // Un día puede tener más de un acceso: manda el del reloj (si lo hay) y se informa si alguno está abierto
@@ -126,6 +153,8 @@ const listar = async ({ empresaId, fechaInicio, fechaFin, periodicidadDias }) =>
         habilDesde,
         habilHasta,
         dias: diasTrabajados,
+        turnosAdicionales: turnosPorPersonal.get(id) || [],
+        diasBloqueados: bloqueosPorPersonal.get(id) || [],
         totales: {
           reloj: diasTrabajados.filter((d) => d.origen === 'RELOJ').length,
           manuales: diasTrabajados.filter((d) => d.origen === 'MANUAL').length,
@@ -134,7 +163,7 @@ const listar = async ({ empresaId, fechaInicio, fechaFin, periodicidadDias }) =>
       };
     });
 
-    return { desde, hasta, diasPeriodo: dias, trabajadores };
+    return { desde, hasta, diasPeriodo: dias, feriados, trabajadores };
   } catch (err) {
     if (err instanceof ValidationError) throw err;
     if (err.code && String(err.code).startsWith('P')) throw new DatabaseError('Error de base de datos al consultar los días laborados', err.message);
@@ -278,5 +307,8 @@ const guardar = async ({ personalId, fechaInicio, fechaFin, agregar = [], quitar
     throw err;
   }
 };
+
+// Helpers compartidos con el registro de turnos adicionales (turnoAdicional.service.js)
+export { periodoDe, diaPeru, ventana, formatoDia };
 
 export default { listar, guardar };

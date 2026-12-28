@@ -11,6 +11,8 @@ router.get('/boleta-mensual', planillaController.boletaMensual);
 router.get('/reporte-tardanzas', planillaController.reporteTardanzas);
 router.get('/dias-laborados', planillaController.diasLaborados);
 router.put('/dias-laborados', planillaController.guardarDiasLaborados);
+// Turnos adicionales (doble turno de vigilancia) por trabajador y día
+router.put('/turnos-adicionales', planillaController.guardarTurnosAdicionales);
 router.get('/:id/marcaciones', planillaController.marcaciones);
 router.get('/:id', planillaController.obtenerPorId);
 router.post('/', planillaController.generar);

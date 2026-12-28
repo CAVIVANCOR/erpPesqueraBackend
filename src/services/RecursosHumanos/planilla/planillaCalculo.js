@@ -9,6 +9,7 @@ import tarifaEntidadPensionService from '../tarifaEntidadPension.service.js';
 import vacacionesService from '../vacaciones.service.js';
 import { validarMarcacionesDelPeriodo } from './planillaAsistencia.js';
 import { prepararAsistencia, clasificarDiasConHorario, textoDeIndice } from './planillaAsistenciaDias.js';
+import { cargarTurnosAdicionales } from './planillaTurnosAdicionales.js';
 import { validarCompensacionesAlCierre, horasPendientesDeCompensar } from '../asistenciaResolucion.service.js';
 
 /**
@@ -360,6 +361,10 @@ export async function calcularPlanilla(tx, planilla) {
   // resoluciones de la jefa de personal y jornadas (reloj o días laborados manuales). Ver planillaAsistenciaDias.js
   const controladosIds = [...new Set(contratos.filter((c) => !c.esLocacionServicios && c.personal.marcaAsistencia).map((c) => Number(c.personalId)))];
   const datosAsistencia = await prepararAsistencia(tx, planilla, controladosIds);
+  // Turnos adicionales (doble turno) registrados por la jefa de personal: se pagan aparte y no cambian los días laborados. Una liquidación no los lleva
+  const turnosAdicionales = esLiquidacion
+    ? new Map()
+    : await cargarTurnosAdicionales(tx, planilla, [...new Set(contratos.filter((c) => !c.esLocacionServicios).map((c) => Number(c.personalId)))], datosAsistencia.calendario);
   // Las horas por compensar vencidas al cierre del mes obligan a decidir (extender o perdonar) antes de liquidar
   await validarCompensacionesAlCierre(tx, planilla, controladosIds);
   const pendientesCompensacion = await horasPendientesDeCompensar(tx, planilla.empresaId, controladosIds, fechaFin);
@@ -588,6 +593,9 @@ export async function calcularPlanilla(tx, planilla) {
       HORAS_POR_COMPENSAR: pendienteCompensar,
       // Feriados del calendario trabajados (día completo) en un horario que labora en feriados, menos los compensados con descanso sustitutorio
       // En la planilla GERENCIAL todo feriado del calendario trabajado se paga doble, aunque el horario del trabajador no labore en feriados
+      // Turnos adicionales del periodo (ver planillaTurnosAdicionales.js): los de feriado los paga doble el concepto
+      TURNOS_ADICIONALES: turnosAdicionales.get(Number(personal.id))?.normales || 0,
+      TURNOS_ADICIONALES_FERIADO: turnosAdicionales.get(Number(personal.id))?.feriados || 0,
       DIAS_FERIADO_TRABAJADO: Math.max(0, (asistencia?.feriadosTrabajados || 0) + (esPlanillaGerencial ? asistencia?.feriadosEnDescanso || 0 : 0) - (asistencia?.descansosSustitutorios || 0)),
       // Valor de un día del trabajador (jornal, o remuneración básica entre los días base del mes) y empresa de la planilla (para conceptos de una sola empresa)
       TARIFA_DIA: tarifaDia,

@@ -2,6 +2,7 @@ import planillaService from '../../services/RecursosHumanos/planilla.service.js'
 import planillaMarcacionesService from '../../services/RecursosHumanos/planillaMarcaciones.service.js';
 import diasLaboradosService from '../../services/RecursosHumanos/diasLaborados.service.js';
 import tardanzasService from '../../services/RecursosHumanos/tardanzas.service.js';
+import turnoAdicionalService from '../../services/RecursosHumanos/turnoAdicional.service.js';
 
 /** Trabajadores hábiles del periodo con sus días laborados. Query: empresaId, fechaInicio, fechaFin, periodicidadDias */
 export async function diasLaborados(req, res, next) {
@@ -165,6 +166,15 @@ export async function eliminar(req, res, next) {
     const id = Number(req.params.id);
     await planillaService.eliminar(id);
     res.status(200).json(toJSONBigInt({ eliminado: true, id }));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** Agrega o quita turnos adicionales (doble turno) de un trabajador. Body: personalId, fechaInicio, fechaFin, agregar, quitar, observaciones, usuarioId */
+export async function guardarTurnosAdicionales(req, res, next) {
+  try {
+    res.json(toJSONBigInt(await turnoAdicionalService.guardar(req.body)));
   } catch (err) {
     next(err);
   }
