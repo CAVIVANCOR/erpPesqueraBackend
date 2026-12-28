@@ -82,7 +82,11 @@ async function aplicarAlDocumento({ tx, tipo, origen, documentoId, datos, moneda
     throw new ValidationError(`La ${config.etiqueta} de este documento ya fue registrada en su totalidad.`);
   }
 
-  const aplicado = redondear2(Math.min(importeEnSoles(importeInformado, monedaDeudaId, tipoCambio), saldoActual));
+  // El saldo del documento está en soles y el importe del formulario en la moneda de la deuda: con tipos de cambio distintos al del documento sobraban centavos y la
+  // retención nunca quedaba cubierta. Si el importe informado cubre el saldo (convertido con el tipo de cambio del pago) se aplica el saldo completo.
+  const saldoEnMonedaDeuda = Number(monedaDeudaId) === MONEDA_SOLES_ID ? saldoActual : saldoActual / Number(tipoCambio);
+  const cubreElSaldo = importeInformado >= saldoEnMonedaDeuda - 0.05;
+  const aplicado = cubreElSaldo ? saldoActual : redondear2(Math.min(importeEnSoles(importeInformado, monedaDeudaId, tipoCambio), saldoActual));
   const nuevoPagado = redondear2(Number(documento.importePagado) + aplicado);
   const nuevoSaldo = Math.max(0, redondear2(Number(documento.importeRequerido) - nuevoPagado));
   const cubierta = nuevoSaldo <= TOLERANCIA_REDONDEO;

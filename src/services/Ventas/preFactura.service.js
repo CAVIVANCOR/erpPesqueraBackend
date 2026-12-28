@@ -1901,6 +1901,14 @@ async function crearRetencionDesdePreFactura(preFactura, totales, tx, personalId
 
   const observacion = generarObservacionRetencion(preFactura, totales);
 
+  // Tipo de retención del catálogo SUNAT: se asigna solo si hay UNA coincidencia activa con la tasa (igual que en la compra);
+  // si hay varias o ninguna queda sin tipo y se elige al registrar el comprobante
+  const tiposPorTasa = await tx.tipoRetencionPercepcion.findMany({
+    where: { tipo: "RETENCION", activo: true, tasa: Number(totales.porcentajeRetencion) },
+    select: { id: true }
+  });
+  const tipoRetencionId = tiposPorTasa.length === 1 ? tiposPorTasa[0].id : null;
+
   const retencion = await tx.retencion.create({
     data: {
       empresaId: preFactura.empresaId,
@@ -1908,6 +1916,7 @@ async function crearRetencionDesdePreFactura(preFactura, totales, tx, personalId
       origenOperacionComprasVentas: false, // false = VENTA
       entidadComercialId: preFactura.clienteId,
       tasaRetencion: totales.porcentajeRetencion,
+      ...(tipoRetencionId ? { tipoRetencionId } : {}),
       tipoDocumentoId: preFactura.tipoDocumentoId,
       numeroDocumento: preFactura.numeroDocumento,
       fechaEmision: preFactura.fechaDocumento,
