@@ -7,9 +7,8 @@ import {
   ESTADO_DEUDA_PERSONAL_PENDIENTE,
   MODULO_RECURSOS_HUMANOS_ID,
   MODELO_ORIGEN_PLANILLA,
-  CODIGO_AJUSTE_PAGO_DE_MAS,
-  CODIGO_AJUSTE_PAGO_DE_MENOS,
   CODIGOS_AJUSTE_PAGO,
+  codigosAjustePago,
   MAXIMO_AJUSTE_PAGO_PLANILLA,
 } from '../../utils/planilla.constants.js';
 import periodoContableService from '../Contabilidad/periodoContable.service.js';
@@ -449,13 +448,16 @@ const cargarAjustes = async (planillaId, data) => {
     if (Number(planilla.estadoId) !== ESTADO_PLANILLA.PENDIENTE) {
       throw new ConflictError('Los ajustes solo se cargan en una planilla PENDIENTE. Si ya fue aprobada, ábrala de nuevo (reabrir o revertir la aprobación) y vuelva a intentar.');
     }
-    const conceptos = await prisma.conceptoPlanilla.findMany({ where: { codigo: { in: CODIGOS_AJUSTE_PAGO }, activo: true } });
-    const faltantes = CODIGOS_AJUSTE_PAGO.filter((codigo) => !conceptos.some((c) => c.codigo === codigo));
+    // La planilla gerencial usa sus propios conceptos de ajuste (la ordinaria y la gerencial no comparten conceptos)
+    const { mas: codigoMas, menos: codigoMenos } = codigosAjustePago(planilla.tipoPlanilla);
+    const codigosPlanilla = [codigoMas, codigoMenos];
+    const conceptos = await prisma.conceptoPlanilla.findMany({ where: { codigo: { in: codigosPlanilla }, activo: true } });
+    const faltantes = codigosPlanilla.filter((codigo) => !conceptos.some((c) => c.codigo === codigo));
     if (faltantes.length > 0) {
       throw new ValidationError(`Faltan los conceptos de ajuste de pago (${faltantes.join(', ')}) o están inactivos. Créelos y actívelos en Conceptos de Planilla y regenere la planilla para que aparezcan en las boletas.`);
     }
-    const idMas = conceptos.find((c) => c.codigo === CODIGO_AJUSTE_PAGO_DE_MAS).id;
-    const idMenos = conceptos.find((c) => c.codigo === CODIGO_AJUSTE_PAGO_DE_MENOS).id;
+    const idMas = conceptos.find((c) => c.codigo === codigoMas).id;
+    const idMenos = conceptos.find((c) => c.codigo === codigoMenos).id;
 
     const boletas = await prisma.planillaTrabajador.findMany({
       where: { planillaId },
@@ -512,7 +514,7 @@ const cargarAjustes = async (planillaId, data) => {
             },
           });
         }
-        resumen.push({ documento, trabajador: nombre, importe, concepto: importe > 0 ? CODIGO_AJUSTE_PAGO_DE_MAS : CODIGO_AJUSTE_PAGO_DE_MENOS });
+        resumen.push({ documento, trabajador: nombre, importe, concepto: importe > 0 ? codigoMas : codigoMenos });
       }
       await actualizarTotales(tx, planillaId);
     });

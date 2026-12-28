@@ -23,7 +23,21 @@ export const ESTADO_PLANILLA = {
  */
 export const CODIGO_AJUSTE_PAGO_DE_MAS = 'AJUSTE_PAGO_DE_MAS';
 export const CODIGO_AJUSTE_PAGO_DE_MENOS = 'AJUSTE_PAGO_DE_MENOS';
-export const CODIGOS_AJUSTE_PAGO = [CODIGO_AJUSTE_PAGO_DE_MAS, CODIGO_AJUSTE_PAGO_DE_MENOS];
+// La planilla GERENCIAL solo calcula conceptos cuya condición menciona ES_GERENCIAL y la ordinaria los ignora (planillaCalculo.js), así que el ajuste de pago de la gerencial
+// es otro par de conceptos, con el mismo significado: de más = ingreso, de menos = descuento.
+export const CODIGO_AJUSTE_PAGO_DE_MAS_GERENCIAL = 'AJUSTE_PAGO_DE_MAS_GERENCIAL';
+export const CODIGO_AJUSTE_PAGO_DE_MENOS_GERENCIAL = 'AJUSTE_PAGO_DE_MENOS_GERENCIAL';
+export const CODIGOS_AJUSTE_PAGO = [
+  CODIGO_AJUSTE_PAGO_DE_MAS,
+  CODIGO_AJUSTE_PAGO_DE_MENOS,
+  CODIGO_AJUSTE_PAGO_DE_MAS_GERENCIAL,
+  CODIGO_AJUSTE_PAGO_DE_MENOS_GERENCIAL,
+];
+/** Códigos de los conceptos de ajuste de pago que corresponden al tipo de planilla. */
+export const codigosAjustePago = (tipoPlanilla) =>
+  tipoPlanilla === 'GERENCIAL'
+    ? { mas: CODIGO_AJUSTE_PAGO_DE_MAS_GERENCIAL, menos: CODIGO_AJUSTE_PAGO_DE_MENOS_GERENCIAL }
+    : { mas: CODIGO_AJUSTE_PAGO_DE_MAS, menos: CODIGO_AJUSTE_PAGO_DE_MENOS };
 /** Tope por trabajador y planilla: el ajuste es una diferencia de pocos soles, no una forma de pagar remuneración sin planilla. */
 export const MAXIMO_AJUSTE_PAGO_PLANILLA = 100;
 
