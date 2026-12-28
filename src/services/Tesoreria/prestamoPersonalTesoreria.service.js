@@ -19,6 +19,7 @@ import {
   MODELO_ORIGEN_COBRO_CUOTA_PERSONAL,
 } from "../../utils/prestamoPersonal.constants.js";
 import { TIPO_DOC_ID } from "../../utils/tiposDocumento.constants.js";
+import { MODULO_RECURSOS_HUMANOS_ID } from "../../utils/planilla.constants.js";
 import { ESTADO_CUENTA_POR_PAGAR } from "../../utils/estados.constants.js";
 import { calcularEstadoCxP } from "../CuentasPorCobrarPagar/cuentaPorPagar.service.js";
 import { estadoPorDescripcion, obtenerPoliticas, validarPlazo, validarFrecuencia, fechaInicioFiscalLocadores } from "../RecursosHumanos/prestamoPersonal.service.js";
@@ -407,6 +408,17 @@ const repartirEnCuotas = (cuotas, monto) => {
 };
 
 /**
+ * Deudas con el personal contra las que se puede cruzar una cuota. El personal en planilla cruza contra sus deudas de sueldos/salarios (cuentas 4111);
+ * el personal gerencial (sin contrato formal) contra las deudas que creó la planilla GERENCIAL (se pagan directo a su cuenta de gasto, por eso no son 4111).
+ * Se identifican por la planilla de origen y no por códigos fijos.
+ */
+const filtroDeudasDeRemuneracion = async (cliente, empresaId, esGerencial) => {
+  if (!esGerencial) return { tipoDeuda: { cuentaContable: { codigoCuenta: { startsWith: PREFIJO_CUENTA_REMUNERACIONES } } } };
+  const planillas = await cliente.planilla.findMany({ where: { empresaId: BigInt(empresaId), tipoPlanilla: "GERENCIAL" }, select: { id: true } });
+  return { moduloOrigenId: MODULO_RECURSOS_HUMANOS_ID, origenId: { in: planillas.map((p) => p.id) } };
+};
+
+/**
  * Cobra una o varias cuotas de UN préstamo.
  *  - tipoCobro CRUCE_SUELDO: sin caja; reduce las deudas de sueldos/salarios del trabajador (Debe 411101/411102, Haber 1411xx).
  *  - tipoCobro PAGO_BANCO: pago anticipado o fuera del sueldo; ingreso a un banco (Debe banco, Haber 1411xx).
@@ -427,8 +439,9 @@ export const procesarCobro = async (datos) => {
       }
       // Cada tipo de beneficiario cruza contra lo que la empresa le debe: sueldos (planilla) u honorarios (locador de servicios)
       const esGerencial = Boolean(prestamo.esGerencial);
-      if (esGerencial && !prestamo.esLocador && datos.tipoCobro !== TIPO_COBRO_CUOTA_PERSONAL.PAGO_BANCO) {
-        throw new ValidationError("Este préstamo es gerencial (trabajador sin contrato formal): sus cuotas solo se cobran con un pago al banco.");
+      // Un préstamo gerencial (trabajador sin contrato formal) cruza contra las deudas de la planilla GERENCIAL, no contra sueldos de la planilla ordinaria
+      if (esGerencial && !prestamo.esLocador && datos.tipoCobro === TIPO_COBRO_CUOTA_PERSONAL.CRUCE_HONORARIOS) {
+        throw new ValidationError("Este préstamo es gerencial (trabajador sin contrato formal): cruce la cuota contra su planilla gerencial o cóbrela con un pago al banco.");
       }
       if (prestamo.esLocador && datos.tipoCobro === TIPO_COBRO_CUOTA_PERSONAL.CRUCE_SUELDO) {
         throw new ValidationError("Un locador de servicios no tiene sueldo: cruce la cuota contra su recibo por honorarios o cóbrela con un pago al banco.");
@@ -470,7 +483,7 @@ export const procesarCobro = async (datos) => {
             monedaId: prestamo.monedaId,
             saldoPendiente: { gt: 0 },
             estadoId: { notIn: [ESTADOS_DEUDA_PERSONAL.ANULADO, ESTADOS_DEUDA_PERSONAL.CANJEADO, ESTADOS_DEUDA_PERSONAL.PAGADO] },
-            tipoDeuda: { cuentaContable: { codigoCuenta: { startsWith: PREFIJO_CUENTA_REMUNERACIONES } } },
+            ...(await filtroDeudasDeRemuneracion(tx, prestamo.empresaId, esGerencial)),
             ...filtroDeudas,
           },
           include: { tipoDeuda: { select: { id: true, nombre: true, cuentaContableId: true } } },
@@ -561,7 +574,8 @@ export const procesarCobro = async (datos) => {
           tipoCambio: tcCruce,
           totalCabecera: monto,
           usuarioId: datos.usuarioId,
-          glosa: `${glosaBase} (CRUCE CONTRA SU SUELDO)`,
+          esGerencial,
+          glosa: `${glosaBase} (CRUCE CONTRA SU ${esGerencial ? "PLANILLA GERENCIAL" : "SUELDO"})`,
           lineas: [
             ...lineasDebe,
             { planCuentaId: cuentaPlan(codigoPrestamo).id, debe: 0, haber: aSoles(monto), haberME: extranjeraPrestamo ? monto : null, entidadComercialId: prestamo.personal.enlaceEntidadComercialId || null, numeroDocumentoOrigen: prestamo.numeroPrestamo },
@@ -1024,8 +1038,9 @@ export const aplicarDescuentoLiquidacion = async (tx, { personalId, planillaId, 
 /**
  * Deudas de sueldos/salarios pendientes del trabajador (candidatas al cruce de una cuota). Para el formulario de cobro.
  */
-export const deudasParaCruce = async ({ personalId, empresaId, monedaId }) => {
+export const deudasParaCruce = async ({ personalId, empresaId, monedaId, esGerencial = false }) => {
   try {
+    const gerencial = esGerencial === true || esGerencial === "true";
     return await prisma.deudaConPersonal.findMany({
       where: {
         personalId: BigInt(personalId),
@@ -1033,7 +1048,7 @@ export const deudasParaCruce = async ({ personalId, empresaId, monedaId }) => {
         monedaId: BigInt(monedaId),
         saldoPendiente: { gt: 0 },
         estadoId: { notIn: [ESTADOS_DEUDA_PERSONAL.ANULADO, ESTADOS_DEUDA_PERSONAL.CANJEADO, ESTADOS_DEUDA_PERSONAL.PAGADO] },
-        tipoDeuda: { cuentaContable: { codigoCuenta: { startsWith: PREFIJO_CUENTA_REMUNERACIONES } } },
+        ...(await filtroDeudasDeRemuneracion(prisma, empresaId, gerencial)),
       },
       select: { id: true, fechaVencimiento: true, numeroDocumento: true, saldoPendiente: true, observaciones: true, tipoDeuda: { select: { id: true, nombre: true } } },
       orderBy: [{ fechaVencimiento: "asc" }, { id: "asc" }],
