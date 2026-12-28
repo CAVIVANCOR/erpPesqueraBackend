@@ -2667,6 +2667,7 @@ model Empresa {
   prestamosPersonal               PrestamoPersonal[]
   liquidacionesImpuesto   LiquidacionImpuesto[]
   porcentajesRenta        PorcentajeRentaEmpresa[]
+  turnosAdicionales      TurnoAdicionalPersonal[]
 
   @@index([monedaCalculosLiqId])
   @@index([regimenLaboralId])
@@ -4427,8 +4428,9 @@ model Personal {
   horariosAsignados      PersonalHorario[]
   asistenciasResueltas   AsistenciaResolucion[]
   provisionesBeneficio   ProvisionBeneficio[]
-  prestamosPersonal                PrestamoPersonal[]       @relation("PrestamoPersonalTrabajador")
-  
+  prestamosPersonal      PrestamoPersonal[]       @relation("PrestamoPersonalTrabajador")
+  turnosAdicionales      TurnoAdicionalPersonal[]
+
   @@index([centroCostoId])         // ⭐ NUEVO
   @@index([entidadPensionId])
 
@@ -4733,6 +4735,28 @@ model PlanillaTrabajadorSuspension {
   suspensionLaboral       SuspensionLaboral?    @relation(fields: [suspensionLaboralId], references: [id])
 
   @@index([planillaTrabajadorId])
+}
+
+
+// Turno adicional trabajado (doble turno de vigilancia): lo registra la jefa de personal por trabajador y día. La planilla lo paga como un jornal por turno
+// (doble si el día es feriado) más su movilidad. No es remuneración computable (no afecta aportes ni beneficios).
+model TurnoAdicionalPersonal {
+  id              BigInt    @id @default(autoincrement())
+  empresaId       BigInt
+  personalId      BigInt
+  fecha           DateTime  @db.Date                          // Día en que se trabajó el turno adicional
+  cantidad        Int       @default(1)                       // Turnos adicionales ese día (normalmente 1)
+  observaciones   String?   @db.VarChar(250)
+  creadoEn        DateTime  @default(now())
+  creadoPor       BigInt?
+  actualizadoEn   DateTime  @updatedAt
+  actualizadoPor  BigInt?
+
+  empresa         Empresa   @relation(fields: [empresaId], references: [id])
+  personal        Personal  @relation(fields: [personalId], references: [id])
+
+  @@unique([personalId, fecha])
+  @@index([empresaId, fecha])
 }
 
 
