@@ -39,7 +39,7 @@ export const codigosAjustePago = (tipoPlanilla) =>
     ? { mas: CODIGO_AJUSTE_PAGO_DE_MAS_GERENCIAL, menos: CODIGO_AJUSTE_PAGO_DE_MENOS_GERENCIAL }
     : { mas: CODIGO_AJUSTE_PAGO_DE_MAS, menos: CODIGO_AJUSTE_PAGO_DE_MENOS };
 /** Tope por trabajador y planilla: el ajuste es una diferencia de pocos soles, no una forma de pagar remuneración sin planilla. */
-export const MAXIMO_AJUSTE_PAGO_PLANILLA = 100;
+export const MAXIMO_AJUSTE_PAGO_PLANILLA = 200;
 
 /**
  * Cuenta de cargas imputables (Haber) del asiento de DESTINO de la planilla: traslada el gasto por naturaleza (62/63) a la cuenta del centro de costo
