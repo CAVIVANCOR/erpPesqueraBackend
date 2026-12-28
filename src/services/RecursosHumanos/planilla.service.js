@@ -600,11 +600,15 @@ const aprobarGerencia = async (id, sesionUsuarioId, claveGerente) => {
     // Criterio de la contadora: la planilla NO genera asiento al aprobarse. Todo (sueldos, liquidaciones, retenciones, aportes) se asienta
     // en UN SOLO asiento consolidado al cerrar el mes (cierrePlanilla.service.js). Aquí solo se valida que todos los conceptos tengan sus
     // cuentas, para que el error aparezca ahora y no recién al cerrar el mes, y se crean las deudas con el personal para que Caja pueda pagar.
-    const { sinCuentas } = acumularLineas(trabajadores, () => true);
-    if (sinCuentas.size > 0) {
-      throw new ValidationError(
-        `Faltan las cuentas del Debe y del Haber para: ${[...sinCuentas].join(', ')}. Cree el concepto con sus cuentas en Conceptos de Planilla y regenere la planilla.`,
-      );
+    // La planilla GERENCIAL no entra al asiento del cierre mensual (cierrePlanilla.service.js la excluye) y su deuda se paga directamente a la cuenta del tipo de deuda
+    // (SUELDOS EXTRAORDINARIOS, 621104), por eso sus conceptos no llevan cuentas del Debe y del Haber y no se exigen aquí.
+    if (planilla.tipoPlanilla !== 'GERENCIAL') {
+      const { sinCuentas } = acumularLineas(trabajadores, () => true);
+      if (sinCuentas.size > 0) {
+        throw new ValidationError(
+          `Faltan las cuentas del Debe y del Haber para: ${[...sinCuentas].join(', ')}. Cree el concepto con sus cuentas en Conceptos de Planilla y regenere la planilla.`,
+        );
+      }
     }
 
     const moneda = await prisma.moneda.findFirst({ where: { codigoSunat: 'PEN' } });
