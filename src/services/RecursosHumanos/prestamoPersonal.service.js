@@ -143,10 +143,10 @@ export const generarCronograma = ({ monto, numeroCuotas, periodicidadDias, fecha
 export const excesoDePlazo = (cuotas, fechaReferencia, plazoMaxMeses) => {
   const limite = sumarMeses(fechaReferencia, plazoMaxMeses);
   const ultima = cuotas[cuotas.length - 1].fechaVencimiento;
-  // Se compara por día (UTC): el vencimiento guarda la hora local (05:00 UTC) y el límite es medianoche; sin esto, vencer justo el día límite contaría como exceso
-  const dia = (f) => Date.UTC(f.getUTCFullYear(), f.getUTCMonth(), f.getUTCDate());
-  if (dia(new Date(ultima)) <= dia(limite)) return null;
-  return `la última cuota vence el ${formatoFecha(ultima)} y el límite (fecha de desembolso + ${plazoMaxMeses} meses) es el ${formatoFecha(limite)}`;
+  // Criterio histórico del sistema: un cronograma que llega al día límite (4 meses completos) ya cuenta como exceso, porque el vencimiento guarda la hora local
+  // (05:00 UTC) y el límite es medianoche. Se conserva a propósito: así un cronograma de exactamente 4 meses también pasa por la aprobación del gerente.
+  if (new Date(ultima).getTime() <= limite.getTime()) return null;
+  return `la última cuota vence el ${formatoFecha(ultima)} y el plazo máximo (fecha de desembolso + ${plazoMaxMeses} meses) llega hasta el ${formatoFecha(limite)}`;
 };
 
 /**

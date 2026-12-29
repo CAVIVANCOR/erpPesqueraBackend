@@ -280,7 +280,7 @@ export const procesarDesembolso = async (datos) => {
       if (exceso) {
         if (!datos.claveGerente) {
           const requerida = new ValidationError(
-            `El cronograma del préstamo ${prestamo.numeroPrestamo} supera los ${politicas.plazoMaxMeses} meses: ${exceso}. Un plazo mayor requiere la aprobación del Gerente General: ingrese su clave.`,
+            `El cronograma del préstamo ${prestamo.numeroPrestamo} completa o supera los ${politicas.plazoMaxMeses} meses: ${exceso}. Un plazo de ${politicas.plazoMaxMeses} meses o más requiere la aprobación del Gerente General: ingrese su clave.`,
           );
           requerida.codigo = CODIGO_CLAVE_GERENTE_REQUERIDA;
           throw requerida;
