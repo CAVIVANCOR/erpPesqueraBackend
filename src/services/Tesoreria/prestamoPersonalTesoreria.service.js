@@ -17,12 +17,14 @@ import {
   MEDIO_PAGO_CRUCE_PRESTAMO,
   PREFIJO_CUENTA_REMUNERACIONES,
   MODELO_ORIGEN_COBRO_CUOTA_PERSONAL,
+  CODIGO_CLAVE_GERENTE_REQUERIDA,
 } from "../../utils/prestamoPersonal.constants.js";
 import { TIPO_DOC_ID } from "../../utils/tiposDocumento.constants.js";
 import { MODULO_RECURSOS_HUMANOS_ID } from "../../utils/planilla.constants.js";
 import { ESTADO_CUENTA_POR_PAGAR } from "../../utils/estados.constants.js";
 import { calcularEstadoCxP } from "../CuentasPorCobrarPagar/cuentaPorPagar.service.js";
-import { estadoPorDescripcion, obtenerPoliticas, validarPlazo, validarFrecuencia, fechaInicioFiscalLocadores } from "../RecursosHumanos/prestamoPersonal.service.js";
+import { estadoPorDescripcion, obtenerPoliticas, excesoDePlazo, validarFrecuencia, fechaInicioFiscalLocadores } from "../RecursosHumanos/prestamoPersonal.service.js";
+import aprobacionGerenteService from "../Usuarios/aprobacionGerente.service.js";
 
 /**
  * ════════════════════════════════════════════════════════════════════════════
@@ -271,7 +273,21 @@ export const procesarDesembolso = async (datos) => {
         throw new ValidationError("La primera cuota vence antes o el mismo día del desembolso. Edite la fecha de la primera cuota o desembolse antes.");
       }
       const politicas = await obtenerPoliticas(prestamo.empresaId, fechaContable, tx);
-      validarPlazo(prestamo.cuotas, fechaContable, politicas.plazoMaxMeses, "fecha de desembolso");
+      // Cronograma mayor al plazo máximo (4 meses por defecto): solo se desembolsa con la aprobación del Gerente General de la empresa, que firma con su clave.
+      // La clave se valida antes de mover dinero; el código del error permite al frontend abrir el diálogo de aprobación (foto y datos del gerente).
+      let aprobacionPlazo = null;
+      const exceso = excesoDePlazo(prestamo.cuotas, fechaContable, politicas.plazoMaxMeses);
+      if (exceso) {
+        if (!datos.claveGerente) {
+          const requerida = new ValidationError(
+            `El cronograma del préstamo ${prestamo.numeroPrestamo} supera los ${politicas.plazoMaxMeses} meses: ${exceso}. Un plazo mayor requiere la aprobación del Gerente General: ingrese su clave.`,
+          );
+          requerida.codigo = CODIGO_CLAVE_GERENTE_REQUERIDA;
+          throw requerida;
+        }
+        const gerente = await aprobacionGerenteService.verificarClave(prestamo.empresaId, datos.claveGerente);
+        aprobacionPlazo = `PLAZO MAYOR A ${politicas.plazoMaxMeses} MESES APROBADO POR EL GERENTE GENERAL ${gerente.nombre}`.toUpperCase();
+      }
       await validarFrecuencia(tx, { personalId: prestamo.personalId, fechaReferencia: fechaContable, intervaloMeses: politicas.intervaloMeses, excluirId: prestamo.id });
 
       const monto = r2(prestamo.montoPrestamo);
@@ -296,9 +312,11 @@ export const procesarDesembolso = async (datos) => {
       const periodo = await obtenerPeriodoAbierto(tx, prestamo.empresaId, fechaContable, prestamo.empresa.razonSocial);
       const nombreTrabajador = `${prestamo.personal.apellidos} ${prestamo.personal.nombres}`.trim();
       const numeroOperacion = datos.numeroOperacion ? String(datos.numeroOperacion).slice(0, 40) : null;
-      const descripcion =
+      let descripcion =
         (datos.descripcion && String(datos.descripcion).trim()) ||
         `PRÉSTAMO AL PERSONAL ${nombreTrabajador} - ${prestamo.numeroPrestamo} - ${cuenta.banco?.nombre || "BANCO"} CTA. ${cuenta.numeroCuenta || cuenta.id}`;
+      // La aprobación del gerente queda en la glosa del movimiento de caja y del asiento: es la constancia auditable del plazo excepcional
+      if (aprobacionPlazo) descripcion = `${descripcion} - ${aprobacionPlazo}`;
 
       const baseMovimiento = {
         refOperacionEspecializadaMovCaja: correlativo,

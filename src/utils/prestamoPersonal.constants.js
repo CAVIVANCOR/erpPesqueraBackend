@@ -29,6 +29,8 @@ export const PARAMETRO_PRESTAMO_PERSONAL = {
 // Si la contadora aún no cargó el parámetro, rige el corte acordado: 01/04/2026 (medianoche de Lima)
 export const FECHA_INICIO_FISCAL_LOCADORES_DEFECTO = '2026-04-01T05:00:00.000Z';
 export const PLAZO_MAX_MESES_DEFECTO = 4;
+// Código con el que el servidor pide la clave del Gerente General (cronograma mayor al plazo máximo): el frontend abre el diálogo de aprobación con él
+export const CODIGO_CLAVE_GERENTE_REQUERIDA = 'ERR_CLAVE_GERENTE_REQUERIDA';
 export const INTERVALO_MESES_DEFECTO = 6;
 
 export const TIPO_COBRO_CUOTA_PERSONAL = {

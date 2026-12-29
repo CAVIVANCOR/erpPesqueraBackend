@@ -136,15 +136,17 @@ export const generarCronograma = ({ monto, numeroCuotas, periodicidadDias, fecha
   return cuotas;
 };
 
-/** Plazo máximo: la última cuota no puede vencer después de (fecha de referencia + N meses). */
-export const validarPlazo = (cuotas, fechaReferencia, plazoMaxMeses, etiquetaReferencia) => {
+/**
+ * Plazo máximo: la última cuota no debe vencer después de (fecha de referencia + N meses). Un cronograma más largo NO se rechaza: exige la aprobación del
+ * Gerente General con su clave al desembolsar. Devuelve el detalle del exceso, o null si el cronograma cumple el plazo.
+ */
+export const excesoDePlazo = (cuotas, fechaReferencia, plazoMaxMeses) => {
   const limite = sumarMeses(fechaReferencia, plazoMaxMeses);
   const ultima = cuotas[cuotas.length - 1].fechaVencimiento;
-  if (new Date(ultima).getTime() > limite.getTime()) {
-    throw new ValidationError(
-      `El préstamo debe pagarse como máximo en ${plazoMaxMeses} meses: la última cuota vence el ${formatoFecha(ultima)} y el límite (${etiquetaReferencia} + ${plazoMaxMeses} meses) es el ${formatoFecha(limite)}. Reduzca las cuotas o adelante la primera cuota.`,
-    );
-  }
+  // Se compara por día (UTC): el vencimiento guarda la hora local (05:00 UTC) y el límite es medianoche; sin esto, vencer justo el día límite contaría como exceso
+  const dia = (f) => Date.UTC(f.getUTCFullYear(), f.getUTCMonth(), f.getUTCDate());
+  if (dia(new Date(ultima)) <= dia(limite)) return null;
+  return `la última cuota vence el ${formatoFecha(ultima)} y el límite (fecha de desembolso + ${plazoMaxMeses} meses) es el ${formatoFecha(limite)}`;
 };
 
 /**
@@ -178,7 +180,7 @@ export const validarFrecuencia = async (db, { personalId, fechaReferencia, inter
 /** Todas las políticas, con la fecha de referencia indicada (al solicitar y al aprobar: hoy). */
 const validarPoliticas = async (db, { empresaId, personalId, cuotas, fechaReferencia, excluirId = null }) => {
   const politicas = await obtenerPoliticas(empresaId, fechaReferencia, db);
-  validarPlazo(cuotas, fechaReferencia, politicas.plazoMaxMeses, 'fecha de solicitud');
+  // El plazo máximo ya no bloquea aquí: un cronograma mayor se solicita y se aprueba, y la clave del Gerente General se pide al desembolsar (con la fecha real)
   await validarFrecuencia(db, { personalId, fechaReferencia, intervaloMeses: politicas.intervaloMeses, excluirId });
   return politicas;
 };
