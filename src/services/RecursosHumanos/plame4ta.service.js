@@ -1,11 +1,13 @@
 import prisma from '../../config/prismaClient.js';
 import { NotFoundError, DatabaseError, ValidationError, ConflictError } from '../../utils/errors.js';
 import { TIPO_DOC_ID } from '../../utils/tiposDocumento.constants.js';
+import { ESTADO_ORDEN_COMPRA, ESTADO_CUENTA_POR_PAGAR } from '../../utils/estados.constants.js';
 
 /**
  * PLAME - Prestadores de servicios con rentas de 4ta categoría (Anexo 3: estructuras 7 y 20).
- * Los recibos por honorarios se declaran en el mes en que se PAGAN (principio del percibido). Se generan
- * dos archivos: .ps4 (prestadores) y .4ta (comprobantes), solo con los recibos que el usuario marque.
+ * Se declaran TODOS los recibos por honorarios fiscales emitidos en el mes, tengan o no retención y estén o no pagados en el ERP: el recibo por honorarios se
+ * cancela al emitirse y el pago no siempre pasa por la cuenta por pagar, así que la fecha de pago que declara PLAME es la de emisión (igual que el reporte R12 de
+ * PLAME contra el que se concilia). Los importes van SIEMPRE en soles (PLAME no admite dólares). Se generan dos archivos: .ps4 (prestadores) y .4ta (comprobantes), solo con los recibos marcados.
  */
 
 const manejarError = (err, contexto) => {
@@ -40,30 +42,49 @@ const listarRecibos = async ({ empresaId, anio, mes, soloConRetencion }) => {
     empresaId = Number(empresaId);
     if (!empresaId) throw new ValidationError('Seleccione la empresa del archivo de PLAME de 4ta categoría.');
     const { inicio, fin } = rangoMes(anio, mes);
+    const enMes = { gte: inicio, lt: fin };
 
     const cuentas = await prisma.cuentaPorPagar.findMany({
       where: {
         empresaId,
         esGerencial: false,
-        ordenCompra: { tipoDocumentoFinalId: Number(TIPO_DOC_ID.RECIBO_HONORARIOS) },
-        pagos: { some: { fechaPago: { gte: inicio, lt: fin } } },
+        estadoId: { not: ESTADO_CUENTA_POR_PAGAR.ANULADO },
+        // La fecha de emisión del comprobante define el mes: la de facturación y, si no la tiene, la del documento
+        ordenCompra: {
+          tipoDocumentoFinalId: Number(TIPO_DOC_ID.RECIBO_HONORARIOS),
+          estadoId: { not: ESTADO_ORDEN_COMPRA.ANULADO },
+          OR: [{ fechaFacturacion: enMes }, { fechaFacturacion: null, fechaDocumento: enMes }],
+        },
       },
       include: {
         ordenCompra: {
           select: {
             id: true, numSerieDocFinal: true, numCorreDocFinal: true, numeroDocumentoFinal: true, fechaFacturacion: true,
-            fechaDocumento: true, subtotal: true, aplicaImpuestoRenta: true, montoImpuestoRenta: true,
+            fechaDocumento: true, subtotal: true, aplicaImpuestoRenta: true, porcentajeImpuestoRenta: true, montoImpuestoRenta: true, tipoCambio: true,
+            moneda: { select: { codigoSunat: true, simbolo: true } },
           },
         },
         proveedor: { select: { id: true, razonSocial: true, numeroDocumento: true } },
-        pagos: { where: { fechaPago: { gte: inicio, lt: fin } }, select: { fechaPago: true }, orderBy: { fechaPago: 'desc' } },
       },
       orderBy: { id: 'asc' },
     });
 
     const filas = cuentas.map((c) => {
       const oc = c.ordenCompra;
-      const montoRetencion = Number(oc.montoImpuestoRenta || 0);
+      // PLAME solo admite soles: un recibo en dólares se convierte con el tipo de cambio de la operación y la retención se calcula sobre ese importe en soles
+      // (así coincide con lo que SUNAT calcula sobre el comprobante), no se convierte la retención en dólares.
+      const esSoles = !oc.moneda || oc.moneda.codigoSunat === 'PEN';
+      const tipoCambio = Number(oc.tipoCambio || 0);
+      if (!esSoles && !(tipoCambio > 0)) {
+        throw new ValidationError(`El recibo ${oc.numeroDocumentoFinal || oc.id} está en ${oc.moneda.codigoSunat} y no tiene tipo de cambio: PLAME exige el importe en soles.`);
+      }
+      const redondear = (v) => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
+      const montoSoles = esSoles ? redondear(oc.subtotal) : redondear(Number(oc.subtotal) * tipoCambio);
+      const montoRetencion = !oc.aplicaImpuestoRenta || !(Number(oc.montoImpuestoRenta) > 0)
+        ? 0
+        : esSoles
+          ? Number(oc.montoImpuestoRenta)
+          : redondear(montoSoles * (Number(oc.porcentajeImpuestoRenta || 8) / 100));
       return {
         cuentaPorPagarId: c.id,
         ordenCompraId: oc.id,
@@ -74,8 +95,11 @@ const listarRecibos = async ({ empresaId, anio, mes, soloConRetencion }) => {
         numero: oc.numCorreDocFinal,
         comprobante: oc.numeroDocumentoFinal,
         fechaEmision: oc.fechaFacturacion || oc.fechaDocumento,
-        fechaPago: c.pagos[0].fechaPago,
-        montoTotal: Number(oc.subtotal),
+        fechaPago: oc.fechaFacturacion || oc.fechaDocumento,
+        montoTotal: montoSoles,
+        monedaOriginal: esSoles ? null : oc.moneda.simbolo,
+        montoOriginal: esSoles ? null : Number(oc.subtotal),
+        tipoCambio: esSoles ? null : tipoCambio,
         conRetencion: montoRetencion > 0,
         montoRetencion,
       };
@@ -100,7 +124,7 @@ const generarArchivos = async ({ empresaId, anio, mes, cuentaPorPagarIds }) => {
     const disponibles = await listarRecibos({ empresaId, anio, mes, soloConRetencion: false });
     const elegidos = disponibles.filter((r) => ids.includes(Number(r.cuentaPorPagarId)));
     if (elegidos.length !== ids.length) {
-      throw new ValidationError('Algún recibo marcado no corresponde a esta empresa o no tiene pagos en el mes elegido. Actualice la lista.');
+      throw new ValidationError('Algún recibo marcado no corresponde a esta empresa o no fue emitido en el mes elegido. Actualice la lista.');
     }
 
     const empresa = await prisma.empresa.findUnique({ where: { id: empresaId }, select: { ruc: true } });
