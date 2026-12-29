@@ -3918,6 +3918,18 @@ const validarNotaCreditoNoAplicada = async (db, ordenCompraId) => {
       "La nota de crédito está aplicada a su documento afecto. Revierta la aplicación antes de anularla, eliminarla o reactivarla.",
     );
   }
+  // Si la nota movió el almacén (salida al costo de la factura o ajuste de costo del ingreso), ese movimiento se revierte antes: si no, el stock
+  // quedaría corregido por una nota que ya no existe.
+  const salida = await db.movimientoAlmacen.findFirst({
+    where: { ordenCompraId, conceptoMovAlmacen: { tipoMovimientoId: 3 } },
+    select: { numeroDocumento: true },
+  });
+  const ajuste = salida ? null : await db.movimientoAlmacen.findFirst({ where: { observaciones: { contains: `[NC#${ordenCompraId} ` } }, select: { numeroDocumento: true } });
+  if (salida || ajuste) {
+    throw new ValidationError(
+      `La nota de crédito movió el almacén (${(salida || ajuste).numeroDocumento}). Revierta primero su movimiento de almacén en el panel "Almacén de la nota de crédito" antes de anularla, eliminarla o reactivarla.`,
+    );
+  }
 };
 
 /**

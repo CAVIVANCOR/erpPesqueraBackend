@@ -288,6 +288,28 @@ router.post(
   ordenCompraController.revertirNotaCredito
 );
 
+// NOTAS DE CRÉDITO: efecto en el ALMACÉN (salida al costo de la factura o ajuste de costo), independiente de la aplicación a la cuenta por pagar
+router.get(
+  '/:id/almacen-nota-credito',
+  autenticarJWT,
+  checkPermission('ordenCompra', 'ver'),
+  ordenCompraController.analizarAlmacenNotaCredito
+);
+
+router.post(
+  '/:id/almacen-nota-credito',
+  autenticarJWT,
+  checkPermission('ordenCompra', 'editar'),
+  ordenCompraController.generarAlmacenNotaCredito
+);
+
+router.post(
+  '/:id/revertir-almacen-nota-credito',
+  autenticarJWT,
+  checkPermission('ordenCompra', 'editar'),
+  ordenCompraController.revertirAlmacenNotaCredito
+);
+
 router.get(
   '/:id/estado-nota-credito',
   autenticarJWT,

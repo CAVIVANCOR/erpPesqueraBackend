@@ -26,6 +26,7 @@
 
 import prisma from "../../config/prismaClient.js";
 import { ValidationError, DatabaseError } from "../../utils/errors.js";
+import { TIPO_DOC_ID } from "../../utils/tiposDocumento.constants.js";
 
 // Cantidades, pesos y costos totales se guardan con 2 decimales. El acumulado interno se calcula SIN redondear y solo el valor que se guarda se redondea,
 // para que el error no se acumule fila a fila (y para eliminar el ruido de coma flotante, p. ej. 388384.2000000001).
@@ -594,6 +595,31 @@ const valorizarClaveGeneralSAP = async (tx, k) => {
         orderBy: ORDEN_KARDEX_SAP,
     });
 
+    // Salidas generadas por una NOTA DE CREDITO de compra (devolucion al proveedor o anulacion de un ingreso): salen al MISMO costo con que ingresaron
+    // (el costo de la factura, guardado en el detalle del movimiento), no al promedio vigente. El detalle de las demas salidas guarda el promedio como copia
+    // de salida, por eso solo se respeta el costo del detalle cuando el movimiento esta ligado a una nota de credito.
+    const costoDeLaFactura = new Map();
+    const idsDetalleSalida = registros.filter((r) => !r.esIngresoEgreso).map((r) => r.detalleMovimientoAlmacenId);
+    if (idsDetalleSalida.length > 0) {
+        const detallesSalida = await tx.detalleMovimientoAlmacen.findMany({
+            where: { id: { in: idsDetalleSalida }, movimientoAlmacen: { ordenCompraId: { not: null } } },
+            select: { id: true, costoUnitario: true, movimientoAlmacen: { select: { ordenCompraId: true } } },
+        });
+        if (detallesSalida.length > 0) {
+            const notasCredito = await tx.ordenCompra.findMany({
+                where: {
+                    id: { in: [...new Set(detallesSalida.map((d) => d.movimientoAlmacen.ordenCompraId))] },
+                    OR: [{ tipoDocumentoFinalId: TIPO_DOC_ID.NOTA_CREDITO }, { tipoDocumentoId: TIPO_DOC_ID.NOTA_CREDITO }],
+                },
+                select: { id: true },
+            });
+            const idsNC = new Set(notasCredito.map((n) => String(n.id)));
+            detallesSalida.forEach((d) => {
+                if (idsNC.has(String(d.movimientoAlmacen.ordenCompraId)) && Number(d.costoUnitario) > 0) costoDeLaFactura.set(String(d.id), Number(d.costoUnitario));
+            });
+        }
+    }
+
     let saldoCantidad = 0;
     let saldoPeso = 0;
     let costoTotalAcumulado = 0;
@@ -616,11 +642,18 @@ const valorizarClaveGeneralSAP = async (tx, k) => {
         } else {
             const egresoCant = Number(r.egresoCant || 0);
             const egresoPeso = Number(r.egresoPeso || 0);
-            const costoUnit = redondear6(costoUnitarioPromedio);
-            const costoTotal = redondear4(egresoCant * costoUnitarioPromedio);
+            const costoDocumento = costoDeLaFactura.get(String(r.detalleMovimientoAlmacenId));
+            const costoSalida = costoDocumento ?? costoUnitarioPromedio;
+            const costoUnit = redondear6(costoSalida);
+            const costoTotal = redondear4(egresoCant * costoSalida);
             saldoCantidad -= egresoCant;
             saldoPeso -= egresoPeso;
-            costoTotalAcumulado -= egresoCant * costoUnitarioPromedio;
+            costoTotalAcumulado -= egresoCant * costoSalida;
+            // Una salida al costo de la factura (distinto del promedio) cambia el promedio del saldo que queda
+            if (costoDocumento !== undefined) {
+                if (saldoCantidad <= 0) costoTotalAcumulado = 0;
+                costoUnitarioPromedio = saldoCantidad > 0 ? costoTotalAcumulado / saldoCantidad : 0;
+            }
             if (cambio(r.egresoCantCostoUnit, costoUnit)) datos.egresoCantCostoUnit = costoUnit;
             if (cambio(r.egresoCantCostoTotal, costoTotal)) datos.egresoCantCostoTotal = costoTotal;
             const costoPesoUnit = egresoPeso > 0 ? redondear6(costoTotal / egresoPeso) : 0;
@@ -1130,37 +1163,11 @@ const recalcularSaldosGeneralesSAP = async (movimientoAlmacenId, tx) => {
             esCustodia: combinacion.custodia,
         };
 
-        // Sumar desde kardex para calcular saldo y costo promedio
-        const kardexRegistros = await tx.kardexAlmacen.findMany({
-            where: filtro,
-            orderBy: [
-                { fechaMovimientoAlmacen: "asc" },
-                { esIngresoEgreso: "desc" },
-                { id: "asc" },
-            ],
-        });
-
-        let saldoCantidad = 0;
-        let saldoPeso = 0;
-        let costoTotalAcumulado = 0;
-        let costoUnitarioPromedio = 0;
-
-        for (const kardex of kardexRegistros) {
-            if (kardex.esIngresoEgreso) {
-                const ingresoCant = Number(kardex.ingresoCant || 0);
-                const ingresoCostoUnit = Number(kardex.ingresoCantCostoUnit || 0);
-                saldoCantidad += ingresoCant;
-                saldoPeso += Number(kardex.ingresoPeso || 0);
-                costoTotalAcumulado += ingresoCant * ingresoCostoUnit;
-                costoUnitarioPromedio =
-                    saldoCantidad > 0 ? costoTotalAcumulado / saldoCantidad : 0;
-            } else {
-                const egresoCant = Number(kardex.egresoCant || 0);
-                saldoCantidad -= egresoCant;
-                saldoPeso -= Number(kardex.egresoPeso || 0);
-                costoTotalAcumulado -= egresoCant * costoUnitarioPromedio;
-            }
-        }
+        // Saldo y costo promedio de la cadena general: misma valorizacion que el kardex (incluye las salidas al costo de la factura)
+        const cadena = await valorizarClaveGeneralSAP(tx, filtro);
+        const saldoCantidad = cadena.saldoCantidad;
+        const saldoPeso = cadena.saldoPeso;
+        const costoUnitarioPromedio = cadena.costoUnitarioPromedio;
 
         // Upsert en SaldosProductoCliente
         // PATRÓN: upsert con constraint único válido

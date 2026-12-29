@@ -41,64 +41,36 @@ async function validarForaneas(data) {
 }
 
 /**
- * Construye la descripción armada según la regla de negocio:
- * Si esCustodia=false: Tipo Concepto + Tipo Movimiento + Tipo Almacen + " DE " + Almacen Origen + " A " + Almacen Destino + descripcion
- * Si esCustodia=true: "CUSTODIA " + Tipo Concepto + Tipo Movimiento + Tipo Almacen + " DE " + Almacen Origen + " A " + Almacen Destino + descripcion
+ * Construye la descripción armada, sin repetir datos:
+ *  - Ingreso o salida: "[CUSTODIA ]DESCRIPCION - ALMACEN" (el almacén del lado que lleva kardex).
+ *  - Transferencia: "[CUSTODIA ]DESCRIPCION: ORIGEN > DESTINO".
+ *  - Si dos conceptos darían el mismo texto, se agrega el tipo de movimiento entre paréntesis.
  * @param {Object} data - Datos del concepto con los IDs
  * @returns {Promise<string>} - Descripción armada
  */
 async function construirDescripcionArmada(data) {
-  const partes = [];
+  // Solo se nombran los almacenes REALES del concepto: los que llevan kardex en el sentido del movimiento. Los extremos virtuales (proveedor, cliente, sin
+  // almacén, mar) nunca llevan kardex y no informan nada: una compra siempre viene del proveedor y una venta siempre va al cliente. Tampoco se repiten el tipo
+  // de almacén (ya está en el nombre del almacén) ni el tipo de movimiento (lo dicen el concepto y las banderas de kardex).
+  const nombreAlmacen = async (id) => (id ? (await prisma.almacen.findUnique({ where: { id }, select: { nombre: true } }))?.nombre || null : null);
+  const origen = data.llevaKardexOrigen ? await nombreAlmacen(data.almacenOrigenId) : null;
+  const destino = data.llevaKardexDestino ? await nombreAlmacen(data.almacenDestinoId) : null;
 
-  // 1. Prefijo si es custodia (PRIMERO)
-  if (data.esCustodia) {
-    partes.push('CUSTODIA');
-  }
+  const base = [data.esCustodia ? 'CUSTODIA' : null, data.descripcion].filter(Boolean).join(' ');
+  let texto = base;
+  if (origen && destino) texto = `${base}: ${origen} > ${destino}`; // transferencia entre almacenes
+  else if (origen || destino) texto = `${base} - ${origen || destino}`;
 
-  // 2. Descripción (SEGUNDO, después de CUSTODIA)
-  if (data.descripcion) {
-    partes.push(data.descripcion);
-  }
-
-  // 3. Tipo Concepto - Solo si es TRANSFERENCIA
-  if (data.tipoConceptoId) {
-    const tipoConcepto = await prisma.tipoConcepto.findUnique({ where: { id: data.tipoConceptoId } });
-    if (tipoConcepto && tipoConcepto.nombre === 'TRANSFERENCIA') {
-      partes.push(tipoConcepto.nombre);
-    }
-  }
-
-  // 4. Tipo Movimiento
-  if (data.tipoMovimientoId) {
+  // Si otro concepto produce exactamente el mismo texto (mismo concepto y almacén en sentidos opuestos), el tipo de movimiento los distingue
+  const repetido = await prisma.conceptoMovAlmacen.findFirst({
+    where: { descripcionArmada: texto, ...(data.id ? { id: { not: data.id } } : {}) },
+    select: { id: true },
+  });
+  if (repetido && data.tipoMovimientoId) {
     const tipoMovimiento = await prisma.tipoMovimientoAlmacen.findUnique({ where: { id: data.tipoMovimientoId } });
-    if (tipoMovimiento) partes.push(tipoMovimiento.nombre);
+    if (tipoMovimiento) texto = `${texto} (${tipoMovimiento.nombre})`;
   }
-
-  // 5. Tipo Almacén
-  if (data.tipoAlmacenId) {
-    const tipoAlmacen = await prisma.tipoAlmacen.findUnique({ where: { id: data.tipoAlmacenId } });
-    if (tipoAlmacen) partes.push(tipoAlmacen.nombre);
-  }
-
-  // 6. Almacén Origen
-  if (data.almacenOrigenId) {
-    const almacenOrigen = await prisma.almacen.findUnique({ where: { id: data.almacenOrigenId } });
-    if (almacenOrigen) {
-      partes.push('DE');
-      partes.push(almacenOrigen.nombre);
-    }
-  }
-
-  // 7. Almacén Destino
-  if (data.almacenDestinoId) {
-    const almacenDestino = await prisma.almacen.findUnique({ where: { id: data.almacenDestinoId } });
-    if (almacenDestino) {
-      partes.push('A');
-      partes.push(almacenDestino.nombre);
-    }
-  }
-
-  return partes.join(' ');
+  return texto.slice(0, 255);
 }
 
 /**

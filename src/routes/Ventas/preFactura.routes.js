@@ -96,6 +96,28 @@ router.post(
   preFacturaController.revertirNotaCredito
 );
 
+// NOTAS DE CRÉDITO: efecto en el ALMACÉN (ingreso de la mercadería devuelta al costo con que salió), independiente de la aplicación a la cuenta por cobrar
+router.get(
+  '/:id/almacen-nota-credito',
+  autenticarJWT,
+  checkPermission('preFactura', 'ver'),
+  preFacturaController.analizarAlmacenNotaCredito
+);
+
+router.post(
+  '/:id/almacen-nota-credito',
+  autenticarJWT,
+  checkPermission('preFactura', 'editar'),
+  preFacturaController.generarAlmacenNotaCredito
+);
+
+router.post(
+  '/:id/revertir-almacen-nota-credito',
+  autenticarJWT,
+  checkPermission('preFactura', 'editar'),
+  preFacturaController.revertirAlmacenNotaCredito
+);
+
 router.get(
   '/:id/estado-nota-credito',
   autenticarJWT,

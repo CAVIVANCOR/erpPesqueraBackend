@@ -1,4 +1,5 @@
 import ordenCompraService from '../../services/Compras/ordenCompra.service.js';
+import * as notaCreditoAlmacenCompraService from "../../services/Compras/notaCreditoAlmacenCompra.service.js";
 import toJSONBigInt from '../../utils/toJSONBigInt.js';
 
 /**
@@ -315,6 +316,45 @@ export async function obtenerEstadoNotaCredito(req, res, next) {
     const id = Number(req.params.id);
     const resultado = await ordenCompraService.obtenerEstadoAplicacionNotaCredito(id);
     res.json(toJSONBigInt(resultado));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Qué debe hacerse en el almacén con una nota de crédito de compra (según su motivo): salida al costo de la factura, ajuste de costo o nada
+ * GET /api/ordenes-compra/:id/almacen-nota-credito
+ */
+export async function analizarAlmacenNotaCredito(req, res, next) {
+  try {
+    const resultado = await notaCreditoAlmacenCompraService.analizarNotaCreditoAlmacen(Number(req.params.id));
+    res.json(toJSONBigInt(resultado));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Genera el movimiento de almacén de la nota de crédito
+ * POST /api/ordenes-compra/:id/almacen-nota-credito   body: { lineas: [{ detalleIngresoId, cantidad }], fecha, observaciones }
+ */
+export async function generarAlmacenNotaCredito(req, res, next) {
+  try {
+    const resultado = await notaCreditoAlmacenCompraService.generarMovimientoAlmacenNC(Number(req.params.id), req.body || {}, req.user?.id);
+    res.status(200).json(toJSONBigInt({ success: true, mensaje: resultado.mensaje, data: resultado }));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Revierte el movimiento de almacén de la nota de crédito
+ * POST /api/ordenes-compra/:id/revertir-almacen-nota-credito
+ */
+export async function revertirAlmacenNotaCredito(req, res, next) {
+  try {
+    const resultado = await notaCreditoAlmacenCompraService.revertirMovimientoAlmacenNC(Number(req.params.id));
+    res.status(200).json(toJSONBigInt({ success: true, mensaje: resultado.mensaje, data: resultado }));
   } catch (err) {
     next(err);
   }

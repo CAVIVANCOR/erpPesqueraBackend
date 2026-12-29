@@ -1,4 +1,5 @@
 import preFacturaService from '../../services/Ventas/preFactura.service.js';
+import * as notaCreditoAlmacenVentaService from "../../services/Ventas/notaCreditoAlmacenVenta.service.js";
 import toJSONBigInt from '../../utils/toJSONBigInt.js';
 import prisma from '../../config/prismaClient.js';
 import { ValidationError } from '../../utils/errors.js';
@@ -315,6 +316,45 @@ export async function obtenerEstadoNotaCredito(req, res, next) {
     const id = Number(req.params.id);
     const resultado = await preFacturaService.obtenerEstadoAplicacionNotaCredito(id);
     res.json(toJSONBigInt(resultado));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Qué debe hacerse en el almacén con una nota de crédito de venta (según su motivo): ingreso al costo con que salió, o nada
+ * GET /api/pre-facturas/:id/almacen-nota-credito
+ */
+export async function analizarAlmacenNotaCredito(req, res, next) {
+  try {
+    const resultado = await notaCreditoAlmacenVentaService.analizarNotaCreditoAlmacenVenta(Number(req.params.id));
+    res.json(toJSONBigInt(resultado));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Genera el ingreso de almacén de la nota de crédito (la mercadería devuelta por el cliente)
+ * POST /api/pre-facturas/:id/almacen-nota-credito   body: { lineas: [{ detalleIngresoId, cantidad }], fecha, observaciones }
+ */
+export async function generarAlmacenNotaCredito(req, res, next) {
+  try {
+    const resultado = await notaCreditoAlmacenVentaService.generarIngresoAlmacenNC(Number(req.params.id), req.body || {}, req.user?.id);
+    res.status(200).json(toJSONBigInt({ success: true, mensaje: resultado.mensaje, data: resultado }));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Revierte el ingreso de almacén de la nota de crédito
+ * POST /api/pre-facturas/:id/revertir-almacen-nota-credito
+ */
+export async function revertirAlmacenNotaCredito(req, res, next) {
+  try {
+    const resultado = await notaCreditoAlmacenVentaService.revertirIngresoAlmacenNC(Number(req.params.id));
+    res.status(200).json(toJSONBigInt({ success: true, mensaje: resultado.mensaje, data: resultado }));
   } catch (err) {
     next(err);
   }
