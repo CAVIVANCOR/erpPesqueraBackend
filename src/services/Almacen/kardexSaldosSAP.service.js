@@ -27,6 +27,34 @@
 import prisma from "../../config/prismaClient.js";
 import { ValidationError, DatabaseError } from "../../utils/errors.js";
 
+// Cantidades, pesos y costos totales se guardan con 2 decimales. El acumulado interno se calcula SIN redondear y solo el valor que se guarda se redondea,
+// para que el error no se acumule fila a fila (y para eliminar el ruido de coma flotante, p. ej. 388384.2000000001).
+// Los costos unitarios promedio conservan 6 decimales porque de ellos depende el costo de las salidas.
+// Cantidades y pesos de origen: la precision del dato es de 3 decimales (Decimal(18,3)); solo se elimina el ruido de coma flotante del origen
+const redondear3 = (valor) => Math.round((Number(valor || 0) + Number.EPSILON) * 1000) / 1000;
+// Costos TOTALES con 4 decimales; costos UNITARIOS (por cantidad, por peso y promedio) con 6, porque el costo de las salidas depende de ellos.
+const redondear6 = (valor) => Math.round((Number(valor || 0) + Number.EPSILON) * 1000000) / 1000000;
+const redondear4 = (valor) => Math.round((Number(valor || 0) + Number.EPSILON) * 10000) / 10000;
+const redondear2 = (valor) => Math.round((Number(valor || 0) + Number.EPSILON) * 100) / 100;
+
+// Prisma convierte un number de JavaScript a Decimal truncando a 16 cifras significativas (73.85 se guardaba como 73.84999999999999, 80066.6 como 80066.60000000001).
+// Los importes y saldos se envian como TEXTO decimal exacto (ya redondeado donde corresponde) para que se guarden limpios. Solo se tocan los campos de
+// cantidades, pesos, costos y saldos; los ids y demas campos pasan igual.
+const CAMPO_DECIMAL = /^(ingreso|egreso|saldo|costoUnitario)/;
+// Representacion mas corta del numero (73.85, no 73.84999999999999); los muy pequenos (notacion cientifica) se expanden a decimal
+const textoDecimal = (valor) => {
+    const limpio = Number(valor.toPrecision(15));
+    const texto = String(limpio);
+    return /e/i.test(texto) ? limpio.toFixed(20).replace(/0+$/, "").replace(/\.$/, "") : texto;
+};
+const limpiarDecimales = (datos) =>
+    Object.fromEntries(
+        Object.entries(datos).map(([campo, valor]) => [
+            campo,
+            CAMPO_DECIMAL.test(campo) && typeof valor === "number" && Number.isFinite(valor) ? textoDecimal(valor) : valor,
+        ])
+    );
+
 // ============================================================================
 // FUNCIÓN MAESTRA: REGENERAR KARDEX Y SALDOS COMPLETO
 // ============================================================================
@@ -474,7 +502,7 @@ const procesarKardexSAP = async (tx, movimiento, detalle, conceptoMovAlmacen, es
     };
     // Crear registro de kardex
     await tx.kardexAlmacen.create({
-        data: {
+        data: limpiarDecimales({
             ...filtro,
             movimientoAlmacenId: movimiento.id,
             detalleMovimientoAlmacenId: detalle.id,
@@ -484,25 +512,25 @@ const procesarKardexSAP = async (tx, movimiento, detalle, conceptoMovAlmacen, es
             conceptoMovAlmacenId: movimiento.conceptoMovAlmacenId,
 
             // Ingresos
-            ingresoCant: esIngreso ? Number(detalle.cantidad || 0) : 0,
-            ingresoPeso: esIngreso ? Number(detalle.peso || 0) : 0,
+            ingresoCant: esIngreso ? redondear3(detalle.cantidad) : 0,
+            ingresoPeso: esIngreso ? redondear3(detalle.peso) : 0,
             ingresoCantCostoUnit: esIngreso ? Number(detalle.costoUnitario || 0) : 0,
-            ingresoCantCostoTotal: esIngreso ? Number(detalle.cantidad || 0) * Number(detalle.costoUnitario || 0) : 0,
-            ingresoCantVariables: esIngreso ? Number(detalle.cantidad || 0) : 0,
-            ingresoPeso: esIngreso ? Number(detalle.peso || 0) : 0,
-            ingresoPesoCostoUnit: esIngreso && detalle.peso ? Number(detalle.costoUnitario || 0) / Number(detalle.peso) : 0,
-            ingresoPesoCostoTotal: esIngreso ? Number(detalle.peso || 0) * (detalle.peso ? Number(detalle.costoUnitario || 0) / Number(detalle.peso) : 0) : 0,
-            ingresoPesoVariables: esIngreso ? Number(detalle.peso || 0) : 0,
+            ingresoCantCostoTotal: esIngreso ? redondear4(redondear3(detalle.cantidad) * Number(detalle.costoUnitario || 0)) : 0,
+            ingresoCantVariables: esIngreso ? redondear3(detalle.cantidad) : 0,
+            ingresoPeso: esIngreso ? redondear3(detalle.peso) : 0,
+            ingresoPesoCostoUnit: esIngreso && detalle.peso ? redondear6(Number(detalle.costoUnitario || 0) / Number(detalle.peso)) : 0,
+            ingresoPesoCostoTotal: esIngreso ? redondear4(redondear3(detalle.peso) * (detalle.peso ? Number(detalle.costoUnitario || 0) / Number(detalle.peso) : 0)) : 0,
+            ingresoPesoVariables: esIngreso ? redondear3(detalle.peso) : 0,
 
             // Egresos
-            egresoCant: !esIngreso ? Number(detalle.cantidad || 0) : 0,
-            egresoPeso: !esIngreso ? Number(detalle.peso || 0) : 0,
+            egresoCant: !esIngreso ? redondear3(detalle.cantidad) : 0,
+            egresoPeso: !esIngreso ? redondear3(detalle.peso) : 0,
             egresoCantCostoUnit: 0, // Se calcula con costo promedio
             egresoCantCostoTotal: 0, // Se calcula con costo promedio
-            egresoCantVariables: !esIngreso ? Number(detalle.cantidad || 0) : 0,
+            egresoCantVariables: !esIngreso ? redondear3(detalle.cantidad) : 0,
             egresoPesoCostoUnit: 0, // Se calcula con costo promedio
             egresoPesoCostoTotal: 0, // Se calcula con costo promedio
-            egresoPesoVariables: !esIngreso ? Number(detalle.peso || 0) : 0,
+            egresoPesoVariables: !esIngreso ? redondear3(detalle.peso) : 0,
 
             // Saldos (se calcularán después)
             saldoIniCant: 0,
@@ -521,7 +549,7 @@ const procesarKardexSAP = async (tx, movimiento, detalle, conceptoMovAlmacen, es
             saldoFinalPesoCostoUnit: 0,
             saldoFinalPesoCostoTotal: 0,
             saldoFinalPesoVariables: 0,
-        },
+        }),
     });
 };
 
@@ -552,8 +580,8 @@ const ORDEN_KARDEX_SAP = [
  * con costo promedio móvil y devuelve el estado final de la cadena (saldo y costo promedio vigente).
  */
 const valorizarClaveGeneralSAP = async (tx, k) => {
-    const redondear6 = (valor) => Math.round(Number(valor || 0) * 1e6) / 1e6;
-    const cambio = (actual, nuevo) => Math.abs(Number(actual || 0) - nuevo) > 1e-6;
+    // Comparacion exacta: con tolerancia, un valor viejo con ruido de coma flotante (80066.60000000001) nunca se reescribiria con su valor limpio
+    const cambio = (actual, nuevo) => Number(actual || 0) !== nuevo;
 
     const registros = await tx.kardexAlmacen.findMany({
         where: {
@@ -575,10 +603,10 @@ const valorizarClaveGeneralSAP = async (tx, k) => {
     for (const r of registros) {
         const datos = {};
         // Saldo y costo ANTES del movimiento, dentro de la cadena general del propietario
-        const iniCant = Math.max(0, saldoCantidad);
-        const iniPeso = Math.max(0, saldoPeso);
+        const iniCant = redondear2(Math.max(0, saldoCantidad));
+        const iniPeso = redondear2(Math.max(0, saldoPeso));
         const iniCostoUnit = redondear6(costoUnitarioPromedio);
-        const iniCostoTotal = redondear6(costoTotalAcumulado);
+        const iniCostoTotal = redondear4(costoTotalAcumulado);
         if (r.esIngresoEgreso) {
             const ingresoCant = Number(r.ingresoCant || 0);
             saldoCantidad += ingresoCant;
@@ -589,7 +617,7 @@ const valorizarClaveGeneralSAP = async (tx, k) => {
             const egresoCant = Number(r.egresoCant || 0);
             const egresoPeso = Number(r.egresoPeso || 0);
             const costoUnit = redondear6(costoUnitarioPromedio);
-            const costoTotal = redondear6(egresoCant * costoUnitarioPromedio);
+            const costoTotal = redondear4(egresoCant * costoUnitarioPromedio);
             saldoCantidad -= egresoCant;
             saldoPeso -= egresoPeso;
             costoTotalAcumulado -= egresoCant * costoUnitarioPromedio;
@@ -603,10 +631,10 @@ const valorizarClaveGeneralSAP = async (tx, k) => {
         // Saldo y costo del saldo final de la fila: salen de ESTA cadena general (la que alimenta el Kardex Valorizado y SaldosProductoCliente). Antes se tomaba el
         // saldo acumulado por lote/ubicación/fecha de ingreso, y el Kardex mostraba un saldo distinto al de la Consulta de Stock cuando un mismo propietario tenía
         // ingresos con distinta fecha de ingreso, lote o ubicación; esa cadena detallada vive en las columnas ...Variables.
-        const finalCant = Math.max(0, saldoCantidad);
+        const finalCant = redondear2(Math.max(0, saldoCantidad));
         const costoUnitFinal = redondear6(costoUnitarioPromedio);
-        const costoTotalFinal = redondear6(finalCant * costoUnitarioPromedio);
-        const saldoFinalPeso = Math.max(0, saldoPeso);
+        const costoTotalFinal = redondear4(finalCant * costoUnitarioPromedio);
+        const saldoFinalPeso = redondear2(Math.max(0, saldoPeso));
         if (cambio(r.saldoIniCant, iniCant)) datos.saldoIniCant = iniCant;
         if (cambio(r.saldoInicialPeso, iniPeso)) datos.saldoInicialPeso = iniPeso;
         if (cambio(r.saldoInicialCostoUnitCant, iniCostoUnit)) datos.saldoInicialCostoUnitCant = iniCostoUnit;
@@ -620,7 +648,7 @@ const valorizarClaveGeneralSAP = async (tx, k) => {
         if (cambio(r.saldoFinalPesoCostoTotal, costoTotalFinal)) datos.saldoFinalPesoCostoTotal = costoTotalFinal;
 
         if (Object.keys(datos).length > 0) {
-            await tx.kardexAlmacen.update({ where: { id: r.id }, data: datos });
+            await tx.kardexAlmacen.update({ where: { id: r.id }, data: limpiarDecimales(datos) });
             filasValorizadas++;
         }
     }
@@ -667,7 +695,8 @@ const recalcularCadenaCompletaSAP = async (combinaciones, tx) => {
     let saldosDetActualizados = 0;
     let saldosGenActualizados = 0;
     let filasRecalculadas = 0;
-    const cambio = (actual, nuevo) => Math.abs(Number(actual || 0) - nuevo) > 1e-6;
+    // Comparacion exacta: con tolerancia, un valor viejo con ruido de coma flotante (80066.60000000001) nunca se reescribiria con su valor limpio
+    const cambio = (actual, nuevo) => Number(actual || 0) !== nuevo;
 
     // 1) Cantidades acumuladas por fila y saldo detallado (por lote)
     for (const c of combinaciones?.detalladas || []) {
@@ -692,8 +721,8 @@ const recalcularCadenaCompletaSAP = async (combinaciones, tx) => {
         let saldoCantidad = 0;
         let saldoPeso = 0;
         for (const r of registros) {
-            const iniCantVar = Math.max(0, saldoCantidad);
-            const iniPesoVar = Math.max(0, saldoPeso);
+            const iniCantVar = redondear2(Math.max(0, saldoCantidad));
+            const iniPesoVar = redondear2(Math.max(0, saldoPeso));
             if (r.esIngresoEgreso) {
                 saldoCantidad += Number(r.ingresoCantVariables || r.ingresoCant || 0);
                 saldoPeso += Number(r.ingresoPesoVariables || r.ingresoPeso || 0);
@@ -701,8 +730,8 @@ const recalcularCadenaCompletaSAP = async (combinaciones, tx) => {
                 saldoCantidad -= Number(r.egresoCantVariables || r.egresoCant || 0);
                 saldoPeso -= Number(r.egresoPesoVariables || r.egresoPeso || 0);
             }
-            const finalCant = Math.max(0, saldoCantidad);
-            const finalPeso = Math.max(0, saldoPeso);
+            const finalCant = redondear2(Math.max(0, saldoCantidad));
+            const finalPeso = redondear2(Math.max(0, saldoPeso));
             // Cadena por variables de control: solo las columnas ...Variables (el saldo general lo recalcula valorizarClaveGeneralSAP más abajo)
             if (
                 cambio(r.saldoInicialCantVariables, iniCantVar) ||
@@ -712,12 +741,12 @@ const recalcularCadenaCompletaSAP = async (combinaciones, tx) => {
             ) {
                 await tx.kardexAlmacen.update({
                     where: { id: r.id },
-                    data: {
+                    data: limpiarDecimales({
                         saldoInicialCantVariables: iniCantVar,
                         saldoInicialPesoVariables: iniPesoVar,
                         saldoFinalCantVariables: finalCant,
                         saldoFinalPesoVariables: finalPeso,
-                    },
+                    }),
                 });
                 filasRecalculadas++;
             }
@@ -733,12 +762,12 @@ const recalcularCadenaCompletaSAP = async (combinaciones, tx) => {
         } else if (existente) {
             await tx.saldosDetProductoCliente.update({
                 where: { id: existente.id },
-                data: { saldoCantidad: Math.max(0, saldoCantidad), saldoPeso: Math.max(0, saldoPeso), actualizadoEn: new Date() },
+                data: limpiarDecimales({ saldoCantidad: redondear2(Math.max(0, saldoCantidad)), saldoPeso: redondear2(Math.max(0, saldoPeso)), actualizadoEn: new Date() }),
             });
             saldosDetActualizados++;
         } else {
             await tx.saldosDetProductoCliente.create({
-                data: { ...filtro, saldoCantidad: Math.max(0, saldoCantidad), saldoPeso: Math.max(0, saldoPeso), actualizadoEn: new Date() },
+                data: limpiarDecimales({ ...filtro, saldoCantidad: redondear2(Math.max(0, saldoCantidad)), saldoPeso: redondear2(Math.max(0, saldoPeso)), actualizadoEn: new Date() }),
             });
             saldosDetActualizados++;
         }
@@ -771,15 +800,15 @@ const recalcularCadenaCompletaSAP = async (combinaciones, tx) => {
             }
         } else {
             const datosSaldo = {
-                saldoCantidad: Math.max(0, resultado.saldoCantidad),
-                saldoPeso: Math.max(0, resultado.saldoPeso),
-                costoUnitarioPromedio: Math.max(0, resultado.costoUnitarioPromedio),
+                saldoCantidad: redondear2(Math.max(0, resultado.saldoCantidad)),
+                saldoPeso: redondear2(Math.max(0, resultado.saldoPeso)),
+                costoUnitarioPromedio: redondear6(Math.max(0, resultado.costoUnitarioPromedio)),
                 actualizadoEn: new Date(),
             };
             if (existente) {
-                await tx.saldosProductoCliente.update({ where: { id: existente.id }, data: datosSaldo });
+                await tx.saldosProductoCliente.update({ where: { id: existente.id }, data: limpiarDecimales(datosSaldo) });
             } else {
-                await tx.saldosProductoCliente.create({ data: { ...filtroSaldo, ...datosSaldo } });
+                await tx.saldosProductoCliente.create({ data: limpiarDecimales({ ...filtroSaldo, ...datosSaldo }) });
             }
             saldosGenActualizados++;
         }
@@ -884,8 +913,8 @@ const calcularSaldosAcumuladosKardexSAP = async (movimientoAlmacenId, tx) => {
         let saldoPeso = 0;
 
         for (const kardex of kardexOrdenado) {
-            const iniCantVar = Math.max(0, saldoCantidad);
-            const iniPesoVar = Math.max(0, saldoPeso);
+            const iniCantVar = redondear2(Math.max(0, saldoCantidad));
+            const iniPesoVar = redondear2(Math.max(0, saldoPeso));
             if (kardex.esIngresoEgreso) {
                 // INGRESO
                 saldoCantidad += Number(kardex.ingresoCantVariables || kardex.ingresoCant || 0);
@@ -900,12 +929,12 @@ const calcularSaldosAcumuladosKardexSAP = async (movimientoAlmacenId, tx) => {
             // (saldoFinalCant / saldoFinalPeso) lo calcula la cadena del propietario en valorizarClaveGeneralSAP.
             await tx.kardexAlmacen.update({
                 where: { id: kardex.id },
-                data: {
+                data: limpiarDecimales({
                     saldoInicialCantVariables: iniCantVar,
                     saldoInicialPesoVariables: iniPesoVar,
-                    saldoFinalCantVariables: Math.max(0, saldoCantidad),
-                    saldoFinalPesoVariables: Math.max(0, saldoPeso),
-                },
+                    saldoFinalCantVariables: redondear2(Math.max(0, saldoCantidad)),
+                    saldoFinalPesoVariables: redondear2(Math.max(0, saldoPeso)),
+                }),
             });
         }
     }
@@ -1023,20 +1052,20 @@ const recalcularSaldosDetalladosSAP = async (movimientoAlmacenId, tx) => {
         if (existente) {
             await tx.saldosDetProductoCliente.update({
                 where: { id: existente.id },
-                data: {
-                    saldoCantidad: Math.max(0, saldoCantidad),
-                    saldoPeso: Math.max(0, saldoPeso),
+                data: limpiarDecimales({
+                    saldoCantidad: redondear2(Math.max(0, saldoCantidad)),
+                    saldoPeso: redondear2(Math.max(0, saldoPeso)),
                     actualizadoEn: new Date(),
-                },
+                }),
             });
         } else {
             await tx.saldosDetProductoCliente.create({
-                data: {
+                data: limpiarDecimales({
                     ...filtro,
-                    saldoCantidad: Math.max(0, saldoCantidad),
-                    saldoPeso: Math.max(0, saldoPeso),
+                    saldoCantidad: redondear2(Math.max(0, saldoCantidad)),
+                    saldoPeso: redondear2(Math.max(0, saldoPeso)),
                     actualizadoEn: new Date(),
-                },
+                }),
             });
         }
 
@@ -1145,23 +1174,23 @@ const recalcularSaldosGeneralesSAP = async (movimientoAlmacenId, tx) => {
                     custodia: filtro.esCustodia,
                 },
             },
-            update: {
-                saldoCantidad: Math.max(0, saldoCantidad),
-                saldoPeso: Math.max(0, saldoPeso),
-                costoUnitarioPromedio: Math.max(0, costoUnitarioPromedio),
+            update: limpiarDecimales({
+                saldoCantidad: redondear2(Math.max(0, saldoCantidad)),
+                saldoPeso: redondear2(Math.max(0, saldoPeso)),
+                costoUnitarioPromedio: redondear6(Math.max(0, costoUnitarioPromedio)),
                 actualizadoEn: new Date(),
-            },
-            create: {
+            }),
+            create: limpiarDecimales({
                 empresaId: filtro.empresaId,
                 almacenId: filtro.almacenId,
                 productoId: filtro.productoId,
                 clienteId: filtro.clienteId,
                 custodia: filtro.esCustodia,
-                saldoCantidad: Math.max(0, saldoCantidad),
-                saldoPeso: Math.max(0, saldoPeso),
-                costoUnitarioPromedio: Math.max(0, costoUnitarioPromedio),
+                saldoCantidad: redondear2(Math.max(0, saldoCantidad)),
+                saldoPeso: redondear2(Math.max(0, saldoPeso)),
+                costoUnitarioPromedio: redondear6(Math.max(0, costoUnitarioPromedio)),
                 actualizadoEn: new Date(),
-            },
+            }),
         });
 
         saldosActualizados++;
