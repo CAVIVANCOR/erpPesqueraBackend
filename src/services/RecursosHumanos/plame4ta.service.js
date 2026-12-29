@@ -115,39 +115,64 @@ const generarArchivos = async ({ empresaId, anio, mes, cuentaPorPagarIds }) => {
 
     const prestadores = new Map();
     const lineas4ta = [];
+    // Avisos que no impiden el archivo pero el usuario debe revisar (p. ej. nombres del prestador deducidos de su razón social)
+    const avisos = [];
+    // Problemas que impiden el archivo: se reúnen todos para corregirlos de una vez, en vez de descubrirlos de uno en uno
+    const problemas = [];
     for (const r of elegidos) {
       const etiqueta = `${r.proveedor} (${r.comprobante || 'sin comprobante'})`;
       if (!/^\d{11}$/.test(String(r.documentoProveedor || ''))) {
-        throw new ValidationError(`El prestador ${r.proveedor} no tiene un RUC de 11 dígitos: PLAME exige el RUC (tipo 06) de los prestadores domiciliados.`);
+        problemas.push(`${etiqueta}: el documento del prestador es "${r.documentoProveedor || 'vacío'}" y PLAME exige el RUC de 11 dígitos (tipo 06) de los prestadores domiciliados. Registre su RUC en su ficha de entidad comercial.`);
+        continue;
       }
       const p = personalPorProveedor.get(Number(r.proveedorId));
-      if (!p) {
-        throw new ValidationError(`El prestador ${r.proveedor} no está en Personal enlazado a su entidad comercial: regístrelo para obtener sus apellidos y nombres.`);
+      let paterno;
+      let materno;
+      let nombres;
+      if (p) {
+        const [primerApellido = '', ...restoApellidos] = String(p.apellidos || '').trim().split(/\s+/);
+        paterno = p.apellidoPaterno || primerApellido;
+        materno = p.apellidoMaterno ?? restoApellidos.join(' ');
+        nombres = p.nombres;
+      } else if (!prestadores.has(r.documentoProveedor)) {
+        // Sin ficha en Personal: la razón social de un RUC 10 viene de SUNAT como "APELLIDO PATERNO APELLIDO MATERNO NOMBRES". El .4ta no usa estos
+        // nombres (solo el .ps4 de prestadores nuevos), así que se deducen de ahí y se avisa para que se verifiquen
+        const partes = String(r.proveedor || '').trim().split(/\s+/).filter(Boolean);
+        paterno = partes[0] || '';
+        materno = partes.length >= 3 ? partes[1] : '';
+        nombres = partes.length >= 3 ? partes.slice(2).join(' ') : partes.slice(1).join(' ');
+        avisos.push(`${r.proveedor} (RUC ${r.documentoProveedor}): no está en Personal; sus apellidos y nombres del .ps4 se dedujeron de su razón social (paterno, materno, nombres). Verifíquelos antes de importar.`);
       }
-      const [primerApellido = '', ...restoApellidos] = String(p.apellidos || '').trim().split(/\s+/);
-      const paterno = p.apellidoPaterno || primerApellido;
-      const materno = p.apellidoMaterno ?? restoApellidos.join(' ');
-      if (!paterno || !p.nombres) throw new ValidationError(`Faltan los apellidos o nombres de ${r.proveedor} en Personal.`);
+      if (!paterno || !nombres) {
+        problemas.push(`${etiqueta}: faltan los apellidos o nombres del prestador; regístrelo en Personal enlazado a su entidad comercial.`);
+        continue;
+      }
 
       if (!r.serie || !r.numero || String(r.serie).length > 4 || String(r.numero).length > 8) {
-        throw new ValidationError(`El comprobante ${etiqueta} debe tener serie de hasta 4 caracteres y número de hasta 8.`);
+        problemas.push(`${etiqueta}: el comprobante debe tener serie de hasta 4 caracteres y número de hasta 8.`);
+        continue;
       }
       const emision = new Date(r.fechaEmision);
       const pago = new Date(r.fechaPago);
       if (pago < emision) {
-        throw new ValidationError(`El recibo ${etiqueta} tiene fecha de pago anterior a su emisión: PLAME no lo admite.`);
+        problemas.push(`${etiqueta}: la fecha de pago es anterior a la de emisión y PLAME no lo admite.`);
+        continue;
       }
 
       // Estructura 7: tipo|documento|paterno|materno|nombres|domiciliado|convenio|   (domiciliado 1 = sí; convenio 0 = ninguno)
-      prestadores.set(r.documentoProveedor, `06|${r.documentoProveedor}|${paterno}|${materno}|${p.nombres}|1|0|`);
+      prestadores.set(r.documentoProveedor, `06|${r.documentoProveedor}|${paterno}|${materno}|${nombres}|1|0|`);
       // Estructura 20: tipo|documento|comprobante|serie|número|monto|emisión|pago|retención 4ta|pensión|aporte|
       lineas4ta.push(
         `06|${r.documentoProveedor}|${TIPO_COMPROBANTE_RECIBO}|${r.serie}|${r.numero}|${importe(r.montoTotal)}|${diaMesAnio(emision)}|${diaMesAnio(pago)}|${r.conRetencion ? 1 : 0}|${INDICADOR_PENSION_SIN_RETENCION}||`,
       );
     }
 
+    if (problemas.length > 0) {
+      throw new ValidationError(`No se generaron los archivos. Corrija estos recibos o desmárquelos: ${problemas.join(' | ')}`);
+    }
+
     const nombreBase = `0601${anioNum}${String(mesNum).padStart(2, '0')}${empresa.ruc}`;
-    return { nombreBase, ps4: [...prestadores.values()], cuarta: lineas4ta };
+    return { nombreBase, ps4: [...prestadores.values()], cuarta: lineas4ta, avisos };
   } catch (err) {
     manejarError(err, 'preparar los archivos de PLAME de 4ta categoría');
   }
