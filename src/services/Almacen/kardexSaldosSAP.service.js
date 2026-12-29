@@ -450,12 +450,18 @@ const procesarKardexSAP = async (tx, movimiento, detalle, conceptoMovAlmacen, es
         // DESTINO siempre es INGRESO (entrada al almacén destino)
         esIngreso = true;
     }
+    // El cliente solo particiona el stock cuando la mercadería es en CUSTODIA (el propietario es ese cliente). La mercadería PROPIA pertenece siempre a la
+    // propia empresa: si se usara la entidad del detalle (p. ej. el proveedor de una compra) el mismo producto quedaría repartido en una cadena de kardex y un
+    // saldo por proveedor, y los egresos (que llevan otra entidad) no descontarían del ingreso.
+    const esCustodia = detalle.esCustodia || false;
     const filtro = {
         empresaId: movimiento.empresaId,
         almacenId: almacenId, // ← DEBE SER DEFINIDO
         productoId: detalle.productoId,
-        clienteId: detalle.entidadComercialId || movimiento.empresa.entidadComercialId,
-        esCustodia: detalle.esCustodia || false,
+        clienteId: esCustodia
+            ? detalle.entidadComercialId || movimiento.empresa.entidadComercialId
+            : movimiento.empresa.entidadComercialId,
+        esCustodia,
         lote: detalle.lote || "",
         fechaIngreso: detalle.fechaIngreso,
         fechaProduccion: detalle.fechaProduccion,
@@ -568,6 +574,11 @@ const valorizarClaveGeneralSAP = async (tx, k) => {
 
     for (const r of registros) {
         const datos = {};
+        // Saldo y costo ANTES del movimiento, dentro de la cadena general del propietario
+        const iniCant = Math.max(0, saldoCantidad);
+        const iniPeso = Math.max(0, saldoPeso);
+        const iniCostoUnit = redondear6(costoUnitarioPromedio);
+        const iniCostoTotal = redondear6(costoTotalAcumulado);
         if (r.esIngresoEgreso) {
             const ingresoCant = Number(r.ingresoCant || 0);
             saldoCantidad += ingresoCant;
@@ -589,10 +600,19 @@ const valorizarClaveGeneralSAP = async (tx, k) => {
             if (cambio(r.egresoPesoCostoTotal, costoTotal)) datos.egresoPesoCostoTotal = costoTotal;
         }
 
-        // Costo del saldo final de la fila (misma base de cantidad que su saldoFinalCant)
+        // Saldo y costo del saldo final de la fila: salen de ESTA cadena general (la que alimenta el Kardex Valorizado y SaldosProductoCliente). Antes se tomaba el
+        // saldo acumulado por lote/ubicación/fecha de ingreso, y el Kardex mostraba un saldo distinto al de la Consulta de Stock cuando un mismo propietario tenía
+        // ingresos con distinta fecha de ingreso, lote o ubicación; esa cadena detallada vive en las columnas ...Variables.
+        const finalCant = Math.max(0, saldoCantidad);
         const costoUnitFinal = redondear6(costoUnitarioPromedio);
-        const costoTotalFinal = redondear6(Number(r.saldoFinalCant || 0) * costoUnitarioPromedio);
-        const saldoFinalPeso = Number(r.saldoFinalPeso || 0);
+        const costoTotalFinal = redondear6(finalCant * costoUnitarioPromedio);
+        const saldoFinalPeso = Math.max(0, saldoPeso);
+        if (cambio(r.saldoIniCant, iniCant)) datos.saldoIniCant = iniCant;
+        if (cambio(r.saldoInicialPeso, iniPeso)) datos.saldoInicialPeso = iniPeso;
+        if (cambio(r.saldoInicialCostoUnitCant, iniCostoUnit)) datos.saldoInicialCostoUnitCant = iniCostoUnit;
+        if (cambio(r.saldoInicialCostoTotalCant, iniCostoTotal)) datos.saldoInicialCostoTotalCant = iniCostoTotal;
+        if (cambio(r.saldoFinalCant, finalCant)) datos.saldoFinalCant = finalCant;
+        if (cambio(r.saldoFinalPeso, saldoFinalPeso)) datos.saldoFinalPeso = saldoFinalPeso;
         const costoPesoUnitFinal = saldoFinalPeso > 0 ? redondear6(costoTotalFinal / saldoFinalPeso) : 0;
         if (cambio(r.saldoFinalCostoUnitCant, costoUnitFinal)) datos.saldoFinalCostoUnitCant = costoUnitFinal;
         if (cambio(r.saldoFinalCostoTotalCant, costoTotalFinal)) datos.saldoFinalCostoTotalCant = costoTotalFinal;
@@ -672,6 +692,8 @@ const recalcularCadenaCompletaSAP = async (combinaciones, tx) => {
         let saldoCantidad = 0;
         let saldoPeso = 0;
         for (const r of registros) {
+            const iniCantVar = Math.max(0, saldoCantidad);
+            const iniPesoVar = Math.max(0, saldoPeso);
             if (r.esIngresoEgreso) {
                 saldoCantidad += Number(r.ingresoCantVariables || r.ingresoCant || 0);
                 saldoPeso += Number(r.ingresoPesoVariables || r.ingresoPeso || 0);
@@ -681,17 +703,18 @@ const recalcularCadenaCompletaSAP = async (combinaciones, tx) => {
             }
             const finalCant = Math.max(0, saldoCantidad);
             const finalPeso = Math.max(0, saldoPeso);
+            // Cadena por variables de control: solo las columnas ...Variables (el saldo general lo recalcula valorizarClaveGeneralSAP más abajo)
             if (
-                cambio(r.saldoFinalCant, finalCant) ||
-                cambio(r.saldoFinalPeso, finalPeso) ||
+                cambio(r.saldoInicialCantVariables, iniCantVar) ||
+                cambio(r.saldoInicialPesoVariables, iniPesoVar) ||
                 cambio(r.saldoFinalCantVariables, finalCant) ||
                 cambio(r.saldoFinalPesoVariables, finalPeso)
             ) {
                 await tx.kardexAlmacen.update({
                     where: { id: r.id },
                     data: {
-                        saldoFinalCant: finalCant,
-                        saldoFinalPeso: finalPeso,
+                        saldoInicialCantVariables: iniCantVar,
+                        saldoInicialPesoVariables: iniPesoVar,
                         saldoFinalCantVariables: finalCant,
                         saldoFinalPesoVariables: finalPeso,
                     },
@@ -861,6 +884,8 @@ const calcularSaldosAcumuladosKardexSAP = async (movimientoAlmacenId, tx) => {
         let saldoPeso = 0;
 
         for (const kardex of kardexOrdenado) {
+            const iniCantVar = Math.max(0, saldoCantidad);
+            const iniPesoVar = Math.max(0, saldoPeso);
             if (kardex.esIngresoEgreso) {
                 // INGRESO
                 saldoCantidad += Number(kardex.ingresoCantVariables || kardex.ingresoCant || 0);
@@ -871,12 +896,13 @@ const calcularSaldosAcumuladosKardexSAP = async (movimientoAlmacenId, tx) => {
                 saldoPeso -= Number(kardex.egresoPesoVariables || kardex.egresoPeso || 0);
             }
 
-            // Actualizar saldo en kardex
+            // Esta cadena es por variables de control (lote, fechas, estado, ubicación): se guarda SOLO en las columnas ...Variables. El saldo general
+            // (saldoFinalCant / saldoFinalPeso) lo calcula la cadena del propietario en valorizarClaveGeneralSAP.
             await tx.kardexAlmacen.update({
                 where: { id: kardex.id },
                 data: {
-                    saldoFinalCant: Math.max(0, saldoCantidad),
-                    saldoFinalPeso: Math.max(0, saldoPeso),
+                    saldoInicialCantVariables: iniCantVar,
+                    saldoInicialPesoVariables: iniPesoVar,
                     saldoFinalCantVariables: Math.max(0, saldoCantidad),
                     saldoFinalPesoVariables: Math.max(0, saldoPeso),
                 },
@@ -1234,7 +1260,8 @@ const validarConsistenciaSAP = async (movimientoAlmacenId, tx) => {
 
         // Validar
         if (ultimoKardex && saldoTabla) {
-            const saldoKardex = Number(ultimoKardex.saldoFinalCant);
+            // SaldosDetProductoCliente es por variables de control: se compara con la cadena detallada, no con el saldo general de la fila
+            const saldoKardex = Number(ultimoKardex.saldoFinalCantVariables);
             const saldoTablaCant = Number(saldoTabla.saldoCantidad);
 
             if (Math.abs(saldoKardex - saldoTablaCant) > 0.001) {
