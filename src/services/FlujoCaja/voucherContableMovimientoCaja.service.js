@@ -162,21 +162,19 @@ export async function generarVoucherContableMovimientoCaja(movimientoId) {
 
     // Información de la empresa (derecha, alineada a la derecha)
     let direccion = movimiento.empresa.direccion || '';
-    // ✅ Truncar dirección si es muy larga (máximo 60 caracteres)
-    if (direccion.length > 60) {
-      direccion = direccion.substring(0, 57) + '...';
-    }
-    
+    // La dirección se muestra completa: si no cabe en el ancho del encabezado pasa a la línea siguiente (nunca se corta con puntos)
+    const lineasDireccion = dividirTexto(direccion, fontNormal, 7, 300);
+
     const empresaInfo = [
       movimiento.empresa.razonSocial || 'MEGUI INVESTMENT S.A.C.',
       movimiento.empresa.ruc ? `RUC: ${movimiento.empresa.ruc}` : 'RUC: 20603686498',
-      direccion
+      ...lineasDireccion
     ].filter(Boolean);
 
     let empresaY = yPosition - 10;
     empresaInfo.forEach((line, index) => {
-      // Usar tamaño de fuente más pequeño para la dirección
-      const fontSize = index === 2 ? 7 : 9;
+      // Usar tamaño de fuente más pequeño para la dirección (todas las líneas desde la tercera)
+      const fontSize = index >= 2 ? 7 : 9;
       const textWidth = fontNormal.widthOfTextAtSize(line, fontSize);
       page.drawText(line, {
         x: width - 50 - textWidth,  // Alineado a la derecha
@@ -209,7 +207,8 @@ export async function generarVoucherContableMovimientoCaja(movimientoId) {
       color: colorSecundario
     });
 
-    yPosition -= 80;
+    // El título queda debajo de la última línea del encabezado, aunque la dirección ocupe más de una línea
+    yPosition = Math.min(yPosition - 80, empresaY - 17 - 25);
 
     // 6. TÍTULO
     const titulo = 'COMPROBANTE DE DIARIO - MOVIMIENTO DE CAJA';
@@ -245,24 +244,7 @@ export async function generarVoucherContableMovimientoCaja(movimientoId) {
     ];
 
     infoMovimiento.forEach(item => {
-      page.drawText(item.label, {
-        x: 60,
-        y: yPosition,
-        size: 9,
-        font: fontBold,
-        color: colorSecundario
-      });
-
-      const valorTexto = item.value.length > 80 ? item.value.substring(0, 80) + '...' : item.value;
-      page.drawText(valorTexto, {
-        x: 180,
-        y: yPosition,
-        size: 9,
-        font: fontNormal,
-        color: rgb(0, 0, 0)
-      });
-
-      yPosition -= 15;
+      yPosition = dibujarCampo(page, item.label, item.value, yPosition, fontBold, fontNormal, colorSecundario, width - 240);
     });
 
     yPosition -= 10;
@@ -278,7 +260,7 @@ export async function generarVoucherContableMovimientoCaja(movimientoId) {
 
       const infoCuenta = [
         { label: 'Banco:', value: cuentaBancaria.banco?.nombre || 'N/A' },
-        { label: 'Cuenta Contable:', value: `${cuentaBancaria.cuentaContable?.codigoCuenta || ''} - ${cuentaBancaria.cuentaContable?.nombre || ''}` },
+        { label: 'Cuenta Contable:', value: `${cuentaBancaria.cuentaContable?.codigoCuenta || ''} - ${cuentaBancaria.cuentaContable?.nombreCuenta || ''}` },
         { label: 'N° Cuenta:', value: cuentaBancaria.numeroCuenta || 'N/A' },
         { label: 'Moneda:', value: monedaCuenta?.codigoSunat || 'N/A' },
         { label: 'N° Operación:', value: movimiento.numeroOperacionPagoBanco || 'S/N' },
@@ -286,23 +268,7 @@ export async function generarVoucherContableMovimientoCaja(movimientoId) {
       ];
 
       infoCuenta.forEach(item => {
-        page.drawText(item.label, {
-          x: 60,
-          y: yPosition,
-          size: 9,
-          font: fontBold,
-          color: colorSecundario
-        });
-
-        page.drawText(item.value, {
-          x: 180,
-          y: yPosition,
-          size: 9,
-          font: fontNormal,
-          color: rgb(0, 0, 0)
-        });
-
-        yPosition -= 15;
+        yPosition = dibujarCampo(page, item.label, item.value, yPosition, fontBold, fontNormal, colorSecundario, width - 240);
       });
 
       yPosition -= 10;
@@ -388,15 +354,13 @@ export async function generarVoucherContableMovimientoCaja(movimientoId) {
 
     // 10. ASIENTOS CONTABLES
     if (movimiento.asientosContables && movimiento.asientosContables.length > 0) {
-      dibujarSeccion(page, 'ASIENTOS CONTABLES GENERADOS', 50, yPosition, width - 100, fontBold, colorPrimario, colorBorde);
+      // La sección y la tabla usan todo el ancho de la hoja (mismo margen de 20 que las firmas) para darle espacio a descripciones y clientes largos
+      const margenTabla = 20;
+      dibujarSeccion(page, 'ASIENTOS CONTABLES GENERADOS', margenTabla, yPosition, width - 2 * margenTabla, fontBold, colorPrimario, colorBorde);
       yPosition -= 25;
 
-      // Tabla de asientos
-      dibujarTablaAsientos(page, movimiento.asientosContables, 50, yPosition, width - 100, fontBold, fontNormal, colorPrimario, colorSecundario, colorBorde);
-      
-      // ✅ VALIDACIÓN: Calcular espacio solo si hay detalles
-      const numDetalles = movimiento.asientosContables[0]?.detalles?.length || 0;
-      yPosition -= (numDetalles * 15 + 60);
+      // La tabla ajusta el alto de cada fila a su texto y devuelve donde terminó, para seguir debajo sin superponerse
+      yPosition = dibujarTablaAsientos(page, movimiento.asientosContables, margenTabla, yPosition, width - 2 * margenTabla, fontBold, fontNormal, colorPrimario, colorSecundario, colorBorde) - 20;
     }
 
     // 11. ORIGEN DEL MOVIMIENTO
@@ -417,28 +381,13 @@ export async function generarVoucherContableMovimientoCaja(movimientoId) {
       ];
 
       infoOrigen.forEach(item => {
-        page.drawText(item.label, {
-          x: 60,
-          y: yPosition,
-          size: 9,
-          font: fontBold,
-          color: colorSecundario
-        });
-
-        page.drawText(item.value, {
-          x: 180,
-          y: yPosition,
-          size: 9,
-          font: fontNormal,
-          color: rgb(0, 0, 0)
-        });
-
-        yPosition -= 15;
+        yPosition = dibujarCampo(page, item.label, item.value, yPosition, fontBold, fontNormal, colorSecundario, width - 240);
       });
     }
 
     // 12. FIRMAS EN FOOTER (posición fija)
-    const footerY = 120;
+    // Firmas y pie en la parte baja de la hoja: dejan todo el espacio de arriba a las secciones, cuyo alto ahora crece con el texto (filas de varias líneas)
+    const footerY = 55;
     const margin = 20;
     dibujarFirmas(page, margin, footerY + 40, width - 2 * margin, fontBold, fontNormal, colorSecundario);
 
@@ -470,6 +419,57 @@ export async function generarVoucherContableMovimientoCaja(movimientoId) {
 }
 
 /**
+ * Texto apto para la fuente estándar del PDF (WinAnsi): sin saltos de línea, tabulaciones ni caracteres fuera de su juego.
+ */
+const limpiarTexto = (texto) =>
+  String(texto ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[^\x20-\x7E\xA0-\xFF]/g, ' ')
+    .trim();
+
+/**
+ * Parte un texto en las líneas que hagan falta para que cada una quepa en `anchoMaximo`, sin cortarlo con puntos suspensivos.
+ * Rompe por palabras; una palabra más ancha que la línea se parte por caracteres.
+ */
+function dividirTexto(texto, font, tamano, anchoMaximo) {
+  const palabras = limpiarTexto(texto).split(/\s+/).filter(Boolean);
+  const lineas = [];
+  let actual = '';
+  const cabe = (t) => font.widthOfTextAtSize(t, tamano) <= anchoMaximo;
+  for (let palabra of palabras) {
+    while (!cabe(palabra)) {
+      // Palabra más ancha que la línea: se parte por caracteres
+      let corte = palabra.length - 1;
+      while (corte > 1 && !cabe(palabra.slice(0, corte))) corte -= 1;
+      if (actual) {
+        lineas.push(actual);
+        actual = '';
+      }
+      lineas.push(palabra.slice(0, corte));
+      palabra = palabra.slice(corte);
+    }
+    const prueba = actual ? `${actual} ${palabra}` : palabra;
+    if (cabe(prueba)) actual = prueba;
+    else {
+      lineas.push(actual);
+      actual = palabra;
+    }
+  }
+  if (actual) lineas.push(actual);
+  return lineas.length ? lineas : [''];
+}
+
+/**
+ * Dibuja una fila "etiqueta: valor" con el valor completo (si no cabe pasa a más líneas) y devuelve la nueva posición Y.
+ */
+function dibujarCampo(page, etiqueta, valor, y, fontBold, fontNormal, colorEtiqueta, anchoValor) {
+  page.drawText(etiqueta, { x: 60, y, size: 9, font: fontBold, color: colorEtiqueta });
+  const lineas = dividirTexto(valor, fontNormal, 9, anchoValor);
+  lineas.forEach((linea, i) => page.drawText(linea, { x: 180, y: y - i * 11, size: 9, font: fontNormal, color: rgb(0, 0, 0) }));
+  return y - Math.max(1, lineas.length) * 11 - 4;
+}
+
+/**
  * Dibujar sección con título
  */
 function dibujarSeccion(page, titulo, x, y, width, font, colorTitulo, colorBorde) {
@@ -494,176 +494,74 @@ function dibujarSeccion(page, titulo, x, y, width, font, colorTitulo, colorBorde
 }
 
 /**
- * Dibujar tabla de asientos contables
+ * Dibujar tabla de asientos contables.
+ * Ocupa todo el ancho que recibe. La descripción y el cliente se muestran COMPLETOS: si no caben en su columna pasan a las líneas que hagan falta (la fila
+ * crece). Los importes (encabezados, Debe, Haber y totales) van alineados a la derecha. Devuelve la posición Y donde terminó la tabla.
  */
 function dibujarTablaAsientos(page, asientos, x, y, width, fontBold, fontNormal, colorPrimario, colorSecundario, colorBorde) {
-  const colWidths = [60, 150, 80, 70, 60, 60];
-  const headers = ['Cuenta', 'Descripción', 'Cliente', 'Doc.', 'Debe', 'Haber'];
+  const TAM = 8;
+  const INTERLINEA = 10;
+  const MARGEN = 4;
+  const encabezados = ['Cuenta', 'Descripción', 'Cliente', 'Doc.', 'Debe', 'Haber'];
+  // Cuenta, Doc., Debe y Haber son angostas (datos cortos); Descripción y Cliente se reparten lo que sobra porque son los textos largos
+  const fijos = { cuenta: 44, documento: 72, debe: 58, haber: 58 };
+  const restante = width - fijos.cuenta - fijos.documento - fijos.debe - fijos.haber;
+  const anchos = [fijos.cuenta, restante / 2, restante / 2, fijos.documento, fijos.debe, fijos.haber];
+  const esImporte = (i) => i >= 4;
+  const formatear = (valor) => valor.toLocaleString('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const xColumna = (i) => x + anchos.slice(0, i).reduce((a, b) => a + b, 0);
+  // Texto alineado a la derecha dentro de la columna i
+  const dibujarDerecha = (texto, i, yy, font, tam, color) => {
+    page.drawText(texto, { x: xColumna(i) + anchos[i] - MARGEN - font.widthOfTextAtSize(texto, tam), y: yy, size: tam, font, color });
+  };
 
-  // Header de la tabla
-  let xPos = x;
-  headers.forEach((header, i) => {
-    page.drawRectangle({
-      x: xPos,
-      y: y - 18,
-      width: colWidths[i],
-      height: 20,
-      color: rgb(0.9, 0.9, 0.9),
-      borderColor: colorBorde,
-      borderWidth: 1
-    });
-
-    page.drawText(header, {
-      x: xPos + 3,
-      y: y - 12,
-      size: 8,
-      font: fontBold,
-      color: colorPrimario
-    });
-
-    xPos += colWidths[i];
+  // Encabezado de la tabla
+  encabezados.forEach((encabezado, i) => {
+    page.drawRectangle({ x: xColumna(i), y: y - 18, width: anchos[i], height: 20, color: rgb(0.9, 0.9, 0.9), borderColor: colorBorde, borderWidth: 1 });
+    if (esImporte(i)) dibujarDerecha(encabezado, i, y - 12, fontBold, TAM, colorPrimario);
+    else page.drawText(encabezado, { x: xColumna(i) + 3, y: y - 12, size: TAM, font: fontBold, color: colorPrimario });
   });
-
-  y -= 25;
 
   // Detalles del primer asiento (asumimos que todos los asientos del movimiento tienen la misma estructura)
   const asiento = asientos[0];
-  
-  // ✅ VALIDACIÓN: Verificar que el asiento tiene detalles
+  let yFila = y - 32;
   if (!asiento.detalles || asiento.detalles.length === 0) {
-    console.warn('⚠️ El asiento no tiene detalles cargados');
-    page.drawText('Sin detalles disponibles', {
-      x: x + 3,
-      y: y - 10,
-      size: 8,
-      font: fontNormal,
-      color: rgb(0.5, 0.5, 0.5)
-    });
-    return;
+    page.drawText('Sin detalles disponibles', { x: x + 3, y: yFila, size: TAM, font: fontNormal, color: rgb(0.5, 0.5, 0.5) });
+    return yFila - 15;
   }
-  
+
   let totalDebe = 0;
   let totalHaber = 0;
+  asiento.detalles.forEach((detalle) => {
+    const negro = rgb(0, 0, 0);
+    const lineasDescripcion = dividirTexto(detalle.planCuenta?.nombreCuenta || 'Sin nombre', fontNormal, TAM, anchos[1] - 2 * MARGEN);
+    const lineasCliente = dividirTexto(detalle.entidadComercial?.razonSocial || '', fontNormal, TAM, anchos[2] - 2 * MARGEN);
+    const lineasDocumento = dividirTexto(detalle.numeroDocumentoOrigen || detalle.numeroDocumento || '', fontNormal, TAM, anchos[3] - 2 * MARGEN);
+    const lineas = Math.max(1, lineasDescripcion.length, lineasCliente.length, lineasDocumento.length);
 
-  asiento.detalles.forEach((detalle, index) => {
-    xPos = x;
-    
-    // ✅ Añadir espacio adicional después del header
-    const yData = y - (index * 15);
-
-    // Cuenta
-    const codigoCuenta = detalle.planCuenta?.codigoCuenta || '-';
-    page.drawText(codigoCuenta, {
-      x: xPos + 3,
-      y: yData,
-      size: 8,
-      font: fontNormal,
-      color: rgb(0, 0, 0)
+    page.drawText(detalle.planCuenta?.codigoCuenta || '-', { x: xColumna(0) + 3, y: yFila, size: TAM, font: fontNormal, color: negro });
+    [[lineasDescripcion, 1], [lineasCliente, 2], [lineasDocumento, 3]].forEach(([textos, columna]) => {
+      textos.forEach((texto, k) => page.drawText(texto, { x: xColumna(columna) + MARGEN, y: yFila - k * INTERLINEA, size: TAM, font: fontNormal, color: negro }));
     });
-    xPos += colWidths[0];
 
-    // Descripción (truncar si es muy largo)
-    const nombreCuenta = detalle.planCuenta?.nombreCuenta || 'Sin nombre';
-    const desc = nombreCuenta.length > 20 
-      ? nombreCuenta.substring(0, 20) + '...'
-      : nombreCuenta;
-    page.drawText(desc, {
-      x: xPos + 3,
-      y: yData,
-      size: 8,
-      font: fontNormal,
-      color: rgb(0, 0, 0)
-    });
-    xPos += colWidths[1];
-
-    // Cliente
-    const cliente = detalle.entidadComercial?.razonSocial || '';
-    const clienteCorto = cliente.length > 12 ? cliente.substring(0, 12) + '...' : cliente;
-    page.drawText(clienteCorto, {
-      x: xPos + 3,
-      y: yData,
-      size: 8,
-      font: fontNormal,
-      color: rgb(0, 0, 0)
-    });
-    xPos += colWidths[2];
-
-    // Documento
-    page.drawText(detalle.numeroDocumento || '', {
-      x: xPos + 3,
-      y: yData,
-      size: 8,
-      font: fontNormal,
-      color: rgb(0, 0, 0)
-    });
-    xPos += colWidths[3];
-
-    // Debe
     const debe = Number(detalle.debe);
-    totalDebe += debe;
-    if (debe > 0) {
-      page.drawText(debe.toLocaleString('es-PE', { minimumFractionDigits: 2 }), {
-        x: xPos + 3,
-        y: yData,
-        size: 8,
-        font: fontNormal,
-        color: rgb(0, 0, 0)
-      });
-    }
-    xPos += colWidths[4];
-
-    // Haber
     const haber = Number(detalle.haber);
+    totalDebe += debe;
     totalHaber += haber;
-    if (haber > 0) {
-      page.drawText(haber.toLocaleString('es-PE', { minimumFractionDigits: 2 }), {
-        x: xPos + 3,
-        y: yData,
-        size: 8,
-        font: fontNormal,
-        color: rgb(0, 0, 0)
-      });
-    }
+    if (debe > 0) dibujarDerecha(formatear(debe), 4, yFila, fontNormal, TAM, negro);
+    if (haber > 0) dibujarDerecha(formatear(haber), 5, yFila, fontNormal, TAM, negro);
+
+    yFila -= lineas * INTERLINEA + 5;
   });
-  
-  // ✅ Actualizar Y después del bucle
-  y -= (asiento.detalles.length * 15);
 
   // Totales
-  y -= 5;
-  page.drawLine({
-    start: { x: x, y: y },
-    end: { x: x + width, y: y },
-    thickness: 1,
-    color: colorBorde
-  });
-
-  y -= 15;
-  xPos = x + colWidths[0] + colWidths[1] + colWidths[2] + colWidths[3];
-
-  page.drawText('TOTALES:', {
-    x: x + 3,
-    y: y,
-    size: 9,
-    font: fontBold,
-    color: colorPrimario
-  });
-
-  page.drawText(totalDebe.toLocaleString('es-PE', { minimumFractionDigits: 2 }), {
-    x: xPos + 3,
-    y: y,
-    size: 9,
-    font: fontBold,
-    color: colorPrimario
-  });
-
-  page.drawText(totalHaber.toLocaleString('es-PE', { minimumFractionDigits: 2 }), {
-    x: xPos + colWidths[4] + 3,
-    y: y,
-    size: 9,
-    font: fontBold,
-    color: colorPrimario
-  });
+  yFila += 2;
+  page.drawLine({ start: { x, y: yFila }, end: { x: x + width, y: yFila }, thickness: 1, color: colorBorde });
+  yFila -= 14;
+  page.drawText('TOTALES:', { x: x + 3, y: yFila, size: 9, font: fontBold, color: colorPrimario });
+  dibujarDerecha(formatear(totalDebe), 4, yFila, fontBold, 9, colorPrimario);
+  dibujarDerecha(formatear(totalHaber), 5, yFila, fontBold, 9, colorPrimario);
+  return yFila;
 }
 
 /**

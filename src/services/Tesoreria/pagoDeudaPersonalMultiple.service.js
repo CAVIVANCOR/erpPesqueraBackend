@@ -681,8 +681,9 @@ const procesarPagoMultiple = async (datos) => {
       let descripcionMovimiento =
         (datos.descripcion && String(datos.descripcion).trim()) ||
         `PAGO DE ${tiposTexto} MES DE ${mesesTexto}`;
-      // Las deudas que nacen de una planilla (documento PLN-<id>) llevan en la glosa el nombre con el que se generó, para ubicar el pago en el libro y en el
-      // banco sin abrir cada deuda. Se lee el nombre vigente de la planilla; si ya está escrito en la glosa no se repite.
+      // Las deudas que nacen de una planilla (documento PLN-<id>) llevan como glosa SOLO el nombre con el que se generó (p. ej. "PLLA SEM 01 - ENE GRL"): ese nombre
+      // ya dice la planilla, el mes y la semana, así que el texto "PAGO DE ... MES DE ..." sería redundante. Sirve para ubicar el pago en el libro y en el banco
+      // sin abrir cada deuda. Se lee el nombre vigente de la planilla; las deudas que no son de planilla conservan la glosa de siempre.
       const idsPlanilla = [
         ...new Set(
           deudas
@@ -692,8 +693,8 @@ const procesarPagoMultiple = async (datos) => {
       ];
       if (idsPlanilla.length > 0) {
         const planillas = await tx.planilla.findMany({ where: { id: { in: idsPlanilla.map((id) => BigInt(id)) } }, select: { descripcion: true }, orderBy: { id: "asc" } });
-        const nombres = [...new Set(planillas.map((p) => String(p.descripcion).toUpperCase()))].filter((n) => !descripcionMovimiento.toUpperCase().includes(n));
-        if (nombres.length > 0) descripcionMovimiento += ` - PLANILLA: ${nombres.join(" / ")}`;
+        const nombres = [...new Set(planillas.map((p) => String(p.descripcion).toUpperCase()))];
+        if (nombres.length > 0) descripcionMovimiento = nombres.join(" / ");
       }
       if (numeroCheque) descripcionMovimiento += ` N° CHEQUE: ${numeroCheque}`;
 
