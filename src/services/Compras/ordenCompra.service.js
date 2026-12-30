@@ -1789,6 +1789,32 @@ const calcularPesoDetalle = (detalle) => {
  * cantidad y costo unitario comerciales, tal como se ingresaron en la orden (cantidadCompra / precioUnitarioCompra).
  * Si falta el precio comercial se deriva del costo total (cantidad × precio unitario base / cantidad comercial).
  */
+/**
+ * El kardex SIEMPRE se valoriza en SOLES, al tipo de cambio del día de la operación (el T/C de venta SUNAT que la compra guarda al registrarse). Una compra en
+ * dólares ingresa a su equivalente en soles; sin esto el costo promedio mezclaba dólares y soles en un mismo producto.
+ */
+const aSolesParaKardex = (orden, valor) => {
+  const monto = Number(valor || 0);
+  if (!orden.moneda || orden.moneda.codigoSunat === "PEN") return monto;
+  const tipoCambio = Number(orden.tipoCambio);
+  if (!(tipoCambio > 0)) {
+    throw new ValidationError(
+      `La compra ${orden.numeroDocumento || orden.id} está en ${orden.moneda.codigoSunat} y no tiene tipo de cambio: el kardex se valoriza en soles. Registre el tipo de cambio de la compra y vuelva a generar el ingreso.`,
+    );
+  }
+  return Math.round(monto * tipoCambio * 1000000) / 1000000;
+};
+
+/** Costo unitario y costo comercial del detalle de ingreso, ya en soles. */
+const costosKardexEnSoles = (orden, det) => {
+  const comercial = calcularDatosComerciales(det);
+  return {
+    costoUnitario: aSolesParaKardex(orden, det.precioUnitario),
+    ...comercial,
+    costoComercial: comercial.costoComercial === null ? null : Math.round(aSolesParaKardex(orden, comercial.costoComercial) * 10000) / 10000,
+  };
+};
+
 const calcularDatosComerciales = (detalle) => {
   const cantidadComercial = Number(detalle.cantidadCompra);
   if (!(cantidadComercial > 0)) return { cantidadComercial: null, costoComercial: null };
@@ -1975,6 +2001,7 @@ const crearKardexIngresoEnTransaccion = async (tx, id, datosKardex, usuarioId) =
     include: {
       empresa: true,
       serieDoc: true,
+      moneda: { select: { codigoSunat: true } },
       detalles: {
         include: {
           producto: {
@@ -2192,8 +2219,7 @@ const crearKardexIngresoEnTransaccion = async (tx, id, datosKardex, usuarioId) =
     entidadComercialId: orden.proveedorId,
     esCustodia: false,
     empresaId: orden.empresaId,
-    costoUnitario: det.precioUnitario || 0,
-    ...calcularDatosComerciales(det),
+    ...costosKardexEnSoles(orden, det),
     // Descripción complementaria de la línea de compra (sin las notas internas de la importación SIRE ni la marca de anticipos)
     observaciones: observacionImprimible(det.observaciones),
     detalleReqCompraId: det.detalleReqCompraId || null,
@@ -2346,6 +2372,7 @@ const regenerarKardex = async (id, usuarioId) => {
         include: {
           empresa: true,
           serieDoc: true,
+          moneda: { select: { codigoSunat: true } },
           detalles: {
             include: {
               producto: {
@@ -2543,8 +2570,7 @@ const regenerarKardex = async (id, usuarioId) => {
           entidadComercialId: orden.proveedorId,
           esCustodia: false,
           empresaId: orden.empresaId,
-          costoUnitario: det.precioUnitario || 0,
-          ...calcularDatosComerciales(det),
+          ...costosKardexEnSoles(orden, det),
           observaciones: observacionImprimible(det.observaciones),
           detalleReqCompraId: det.detalleReqCompraId || null,
           ubicacionFisicaDestinoId: previo?.ubicacionFisicaDestinoId || null,
