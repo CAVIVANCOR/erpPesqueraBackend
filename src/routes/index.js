@@ -309,6 +309,7 @@ import gastoBancarioRoutes from './Tesoreria/gastoBancario.routes.js';
 import cesionFactoringRoutes from './Tesoreria/cesionFactoring.routes.js';
 import liquidacionImpuestoRoutes from './Contabilidad/liquidacionImpuesto.routes.js';
 import cierreEjercicioRoutes from './Contabilidad/cierreEjercicio.routes.js';
+import parteProduccionRoutes from './Produccion/parteProduccion.routes.js';
 
 
 const router = express.Router();
@@ -756,6 +757,7 @@ router.use('/tesoreria/operaciones-prestamo', operacionPrestamoRoutes);
 router.use('/tesoreria/cesiones-factoring', cesionFactoringRoutes);
 router.use('/contabilidad/liquidacion-impuestos', liquidacionImpuestoRoutes);
 router.use('/contabilidad/cierre-ejercicio', cierreEjercicioRoutes);
+router.use('/produccion/partes-produccion', parteProduccionRoutes);
 router.use('/tesoreria/pagos-cuota-prestamo', pagoCuotaPrestamoRoutes);
 router.use('/tesoreria/tareas-automaticas', tareasAutomaticasRoutes);
 router.use('/tesoreria/garantias-prestamo', garantiaPrestamoRoutes);

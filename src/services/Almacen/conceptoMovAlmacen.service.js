@@ -48,11 +48,11 @@ async function validarForaneas(data) {
  * @param {Object} data - Datos del concepto con los IDs
  * @returns {Promise<string>} - Descripción armada
  */
-async function construirDescripcionArmada(data) {
+async function construirDescripcionArmada(data, db = prisma) {
   // Solo se nombran los almacenes REALES del concepto: los que llevan kardex en el sentido del movimiento. Los extremos virtuales (proveedor, cliente, sin
   // almacén, mar) nunca llevan kardex y no informan nada: una compra siempre viene del proveedor y una venta siempre va al cliente. Tampoco se repiten el tipo
   // de almacén (ya está en el nombre del almacén) ni el tipo de movimiento (lo dicen el concepto y las banderas de kardex).
-  const nombreAlmacen = async (id) => (id ? (await prisma.almacen.findUnique({ where: { id }, select: { nombre: true } }))?.nombre || null : null);
+  const nombreAlmacen = async (id) => (id ? (await db.almacen.findUnique({ where: { id }, select: { nombre: true } }))?.nombre || null : null);
   const origen = data.llevaKardexOrigen ? await nombreAlmacen(data.almacenOrigenId) : null;
   const destino = data.llevaKardexDestino ? await nombreAlmacen(data.almacenDestinoId) : null;
 
@@ -62,12 +62,12 @@ async function construirDescripcionArmada(data) {
   else if (origen || destino) texto = `${base} - ${origen || destino}`;
 
   // Si otro concepto produce exactamente el mismo texto (mismo concepto y almacén en sentidos opuestos), el tipo de movimiento los distingue
-  const repetido = await prisma.conceptoMovAlmacen.findFirst({
+  const repetido = await db.conceptoMovAlmacen.findFirst({
     where: { descripcionArmada: texto, ...(data.id ? { id: { not: data.id } } : {}) },
     select: { id: true },
   });
   if (repetido && data.tipoMovimientoId) {
-    const tipoMovimiento = await prisma.tipoMovimientoAlmacen.findUnique({ where: { id: data.tipoMovimientoId } });
+    const tipoMovimiento = await db.tipoMovimientoAlmacen.findUnique({ where: { id: data.tipoMovimientoId } });
     if (tipoMovimiento) texto = `${texto} (${tipoMovimiento.nombre})`;
   }
   return texto.slice(0, 255);
@@ -194,6 +194,8 @@ const eliminar = async (id) => {
     throw err;
   }
 };
+
+export { construirDescripcionArmada };
 
 export default {
   listar,

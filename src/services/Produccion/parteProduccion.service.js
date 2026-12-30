@@ -1,0 +1,626 @@
+// src/services/Produccion/parteProduccion.service.js
+// PARTE DE PRODUCCIÓN DE CONSERVAS. Reúne en un solo documento lo que cuesta producir un lote de producto terminado y genera los movimientos de almacén:
+//
+//  Líneas del parte (cada una de ORIGEN "STOCK" o "COMPRA", agrupadas en secciones solo para el reporte):
+//   - STOCK: lotes del kardex (pesca, aceite, envases...) de CUALQUIER almacén o planta. El usuario escribe el COSTO con el que se trabaja en el parte.
+//   - COMPRA: líneas de facturas de compra (maquila, ayudín, sal, gasa, etiquetas...). No pasan por el almacén: solo suman al costo. Se consume parte de la línea
+//     y el sistema evita cargar dos veces la misma cantidad. Van en soles: una factura en dólares entra al tipo de cambio de su propia fecha.
+//
+//  Al PROCESAR (en una sola transacción, reversible) se generan:
+//   1. Transferencia de cada lote al almacén de proceso de la planta, al costo escrito en el parte (si el lote ya está allí no se transfiere).
+//   2. Salida por consumo del almacén de proceso, a esos mismos costos.
+//   3. Ingreso del producto terminado al almacén de producto terminado, a costo unitario = costo total del parte / cajas.
+//  Los movimientos llevan la marca parteProduccionId: el kardex valoriza sus salidas al costo del detalle (no al promedio). Los conceptos de movimiento que falten
+//  se crean y se informa al usuario. El IGV se muestra aparte y NO es costo (es crédito fiscal).
+import prisma from "../../config/prismaClient.js";
+import { ValidationError, NotFoundError, ConflictError } from "../../utils/errors.js";
+import { TIPO_DOC_ID } from "../../utils/tiposDocumento.constants.js";
+import { ESTADO_ORDEN_COMPRA } from "../../utils/estados.constants.js";
+import crearMovimientoAlmacenService from "../Almacen/crearMovimientoAlmacen.service.js";
+import eliminarMovimientoAlmacenService from "../Almacen/eliminarMovimientoAlmacen.service.js";
+import {
+  TIPO_MOVIMIENTO,
+  TIPO_CONCEPTO,
+  TIPO_DOCUMENTO_ALMACEN,
+  num,
+  r2,
+  r4,
+  manejarError,
+  contextoEmpresa,
+  obtenerOCrearConcepto,
+  serieDocumento,
+  pesoPorFactor,
+  transferirEnTransaccion,
+} from "./transferenciaStock.service.js";
+
+const SECCIONES = ["PESCA", "ACEITE", "ENVASE", "MAQUILA", "ETIQUETA", "INSUMO", "EMPAQUE"];
+const ORIGENES = ["STOCK", "COMPRA"];
+const ESTADO_MOVIMIENTO_PENDIENTE = 30;
+// Estado y calidad de la mercadería cuando el parte no puede heredarlos de un lote (los mismos que usa el ingreso de compras)
+const ESTADO_MERCADERIA_DEFECTO = 6;
+const ESTADO_CALIDAD_DEFECTO = 10;
+const TOLERANCIA = 0.0005;
+const LIMITE_LOTES = 300;
+const LIMITE_FACTURAS = 400;
+
+const ESTADOS = { BORRADOR: "PARTE PRODUCCION: BORRADOR", PROCESADO: "PARTE PRODUCCION: PROCESADO", ANULADO: "PARTE PRODUCCION: ANULADO" };
+const COLOR_ESTADO = { [ESTADOS.BORRADOR]: "warning", [ESTADOS.PROCESADO]: "success", [ESTADOS.ANULADO]: "danger" };
+const cacheEstados = new Map();
+/** Estado por descripción: si no existe se crea (mismo criterio que préstamos al personal y letras de cambio). */
+const estadoPorDescripcion = async (descripcion, db = prisma) => {
+  if (cacheEstados.has(descripcion)) return cacheEstados.get(descripcion);
+  let estado = await db.estadoMultiFuncion.findFirst({ where: { descripcion } });
+  if (!estado) {
+    let tipo = await db.tipoProvieneDe.findFirst({ where: { descripcion: "PARTE PRODUCCION" } });
+    if (!tipo) tipo = await db.tipoProvieneDe.create({ data: { descripcion: "PARTE PRODUCCION", updatedAt: new Date() } });
+    estado = await db.estadoMultiFuncion.create({ data: { descripcion, severityColor: COLOR_ESTADO[descripcion] || "secondary", tipoProvieneDeId: tipo.id, updatedAt: new Date() } });
+  }
+  cacheEstados.set(descripcion, estado.id);
+  return estado.id;
+};
+const nombreEstado = (descripcion) => String(descripcion || "").replace("PARTE PRODUCCION: ", "");
+
+const mapaNombres = async (db, { productos = [], almacenes = [], entidades = [], personal = [] }) => {
+  const [p, a, e, pe] = await Promise.all([
+    productos.length ? db.producto.findMany({ where: { id: { in: [...new Set(productos.filter(Boolean).map(BigInt))] } }, select: { id: true, descripcionArmada: true, unidadMedida: { select: { simbolo: true, factorConversion: true } } } }) : [],
+    almacenes.length ? db.almacen.findMany({ where: { id: { in: [...new Set(almacenes.filter(Boolean).map(BigInt))] } }, select: { id: true, nombre: true } }) : [],
+    entidades.length ? db.entidadComercial.findMany({ where: { id: { in: [...new Set(entidades.filter(Boolean).map(BigInt))] } }, select: { id: true, razonSocial: true, numeroDocumento: true } }) : [],
+    personal.length ? db.personal.findMany({ where: { id: { in: [...new Set(personal.filter(Boolean).map(BigInt))] } }, select: { id: true, nombres: true, apellidos: true } }) : [],
+  ]);
+  return {
+    producto: new Map(p.map((x) => [String(x.id), x])),
+    almacen: new Map(a.map((x) => [String(x.id), x.nombre])),
+    entidad: new Map(e.map((x) => [String(x.id), x])),
+    personal: new Map(pe.map((x) => [String(x.id), `${x.apellidos || ""} ${x.nombres || ""}`.trim()])),
+  };
+};
+
+// ───────────────────────── Consultas para armar el parte ─────────────────────────
+
+/**
+ * Lotes con saldo (cualquier almacén o planta) con su origen: compra, proveedor, guía y costo de ingreso del lote.
+ * Filtros: productoId, almacenId, texto (producto, almacén o lote).
+ */
+const listarLotesStock = async ({ empresaId, productoId, almacenId, texto }) => {
+  try {
+    const { empresa } = await contextoEmpresa(prisma, empresaId);
+    const where = { empresaId: empresa.id, clienteId: empresa.entidadComercialId, esCustodia: false, saldoCantidad: { gt: 0 } };
+    if (productoId) where.productoId = BigInt(productoId);
+    if (almacenId) where.almacenId = BigInt(almacenId);
+    const t = String(texto || "").trim();
+    if (t) {
+      const [ps, as] = await Promise.all([
+        prisma.producto.findMany({ where: { descripcionArmada: { contains: t, mode: "insensitive" } }, select: { id: true }, take: 300 }),
+        prisma.almacen.findMany({ where: { nombre: { contains: t, mode: "insensitive" } }, select: { id: true } }),
+      ]);
+      where.OR = [{ productoId: { in: ps.map((x) => x.id) } }, { almacenId: { in: as.map((x) => x.id) } }, { lote: { contains: t, mode: "insensitive" } }];
+    }
+    const saldos = await prisma.saldosDetProductoCliente.findMany({ where, orderBy: [{ almacenId: "asc" }, { productoId: "asc" }, { fechaIngreso: "asc" }, { id: "asc" }], take: LIMITE_LOTES });
+    const nombres = await mapaNombres(prisma, { productos: saldos.map((s) => s.productoId), almacenes: saldos.map((s) => s.almacenId) });
+    const promedios = new Map(
+      (await prisma.saldosProductoCliente.findMany({ where: { empresaId: empresa.id, custodia: false, clienteId: empresa.entidadComercialId, productoId: { in: [...new Set(saldos.map((s) => s.productoId))] } }, select: { almacenId: true, productoId: true, costoUnitarioPromedio: true } })).map((c) => [`${c.almacenId}|${c.productoId}`, num(c.costoUnitarioPromedio)]),
+    );
+
+    // Origen de cada lote: el último ingreso del kardex con sus mismas características y, si vino de una compra, su proveedor, factura y guía
+    const origen = async (s) => {
+      const k = await prisma.kardexAlmacen.findFirst({
+        where: { empresaId: s.empresaId, almacenId: s.almacenId, productoId: s.productoId, clienteId: s.clienteId, esCustodia: false, esIngresoEgreso: true, lote: s.lote, fechaIngreso: s.fechaIngreso, fechaProduccion: s.fechaProduccion, fechaVencimiento: s.fechaVencimiento, estadoId: s.estadoId, estadoCalidadId: s.estadoCalidadId, numContenedor: s.numContenedor, nroSerie: s.nroSerie, ubicacionFisicaId: s.ubicacionFisicaId },
+        orderBy: { id: "desc" },
+        select: { ingresoCantCostoUnit: true, movimientoAlmacenId: true },
+      });
+      if (!k) return {};
+      const mov = await prisma.movimientoAlmacen.findUnique({ where: { id: k.movimientoAlmacenId }, select: { numeroDocumento: true, numGuiaSunat: true, ordenCompraId: true, fechaDocumento: true } });
+      let compra = null;
+      if (mov?.ordenCompraId) compra = await prisma.ordenCompra.findUnique({ where: { id: mov.ordenCompraId }, select: { id: true, numeroDocumentoFinal: true, proveedorId: true, proveedor: { select: { razonSocial: true } } } });
+      return {
+        costoIngreso: num(k.ingresoCantCostoUnit),
+        movimiento: mov?.numeroDocumento || null,
+        guia: mov?.numGuiaSunat || null,
+        ordenCompraId: compra ? Number(compra.id) : null,
+        compra: compra?.numeroDocumentoFinal || null,
+        proveedorId: compra ? Number(compra.proveedorId) : null,
+        proveedor: compra?.proveedor?.razonSocial || null,
+      };
+    };
+    const filas = [];
+    for (let i = 0; i < saldos.length; i += 20) {
+      const trozo = saldos.slice(i, i + 20);
+      const origenes = await Promise.all(trozo.map(origen));
+      trozo.forEach((s, j) => {
+        const producto = nombres.producto.get(String(s.productoId));
+        filas.push({
+          saldoId: Number(s.id),
+          almacenId: Number(s.almacenId),
+          almacen: nombres.almacen.get(String(s.almacenId)),
+          productoId: Number(s.productoId),
+          producto: producto?.descripcionArmada,
+          unidad: producto?.unidadMedida?.simbolo || "",
+          lote: s.lote || "",
+          fechaIngreso: s.fechaIngreso,
+          saldoCantidad: num(s.saldoCantidad),
+          saldoPeso: num(s.saldoPeso),
+          costoPromedio: promedios.get(`${s.almacenId}|${s.productoId}`) ?? 0,
+          ...origenes[j],
+        });
+      });
+    }
+    return { lotes: filas, limitado: saldos.length >= LIMITE_LOTES };
+  } catch (err) {
+    manejarError(err, "listar los lotes en stock");
+  }
+};
+
+/**
+ * Líneas de facturas de compra disponibles para cargar al parte (maquila, gastos). Importes en soles, al tipo de cambio de la propia factura. Muestra lo que ya
+ * se cargó a otros partes para no cargarlo dos veces. excluirParteId: el parte que se está editando (sus propias líneas no cuentan como consumidas).
+ */
+const listarFacturasCompra = async ({ empresaId, texto, desde, hasta, excluirParteId }) => {
+  try {
+    const t = String(texto || "").trim();
+    const fin = hasta ? new Date(hasta) : new Date();
+    const inicio = desde ? new Date(desde) : new Date(fin.getTime() - 90 * 24 * 3600 * 1000);
+    const where = {
+      empresaId: BigInt(empresaId),
+      estadoId: ESTADO_ORDEN_COMPRA.FACTURADA,
+      fechaDocumento: { gte: inicio, lte: fin },
+      NOT: [{ tipoDocumentoFinalId: TIPO_DOC_ID.NOTA_CREDITO }, { tipoDocumentoFinalId: TIPO_DOC_ID.NOTA_DEBITO }],
+    };
+    if (t) {
+      where.OR = [
+        { numeroDocumentoFinal: { contains: t, mode: "insensitive" } },
+        { proveedor: { razonSocial: { contains: t, mode: "insensitive" } } },
+        { detalles: { some: { producto: { descripcionArmada: { contains: t, mode: "insensitive" } } } } },
+      ];
+    }
+    const ocs = await prisma.ordenCompra.findMany({
+      where,
+      orderBy: { fechaDocumento: "desc" },
+      take: LIMITE_FACTURAS,
+      select: {
+        id: true, numeroDocumentoFinal: true, fechaDocumento: true, subtotal: true, totalIGV: true, tipoCambio: true,
+        moneda: { select: { codigoSunat: true, simbolo: true } },
+        proveedor: { select: { id: true, razonSocial: true } },
+        detalles: { select: { id: true, cantidad: true, precioUnitario: true, subtotal: true, producto: { select: { id: true, descripcionArmada: true, unidadMedida: { select: { simbolo: true } } } } } },
+      },
+    });
+    const idsDetalle = ocs.flatMap((o) => o.detalles.map((d) => d.id));
+    const consumidos = idsDetalle.length
+      ? await prisma.detalleParteProduccion.groupBy({
+          by: ["detalleOrdenCompraId"],
+          where: { detalleOrdenCompraId: { in: idsDetalle }, parteProduccion: { estadoId: { not: await estadoPorDescripcion(ESTADOS.ANULADO) }, ...(excluirParteId ? { id: { not: BigInt(excluirParteId) } } : {}) } },
+          _sum: { cantidad: true },
+        })
+      : [];
+    const yaCargado = new Map(consumidos.map((c) => [String(c.detalleOrdenCompraId), num(c._sum.cantidad)]));
+    const conIngreso = new Set(
+      (await prisma.movimientoAlmacen.findMany({ where: { ordenCompraId: { in: ocs.map((o) => o.id) }, conceptoMovAlmacen: { tipoMovimientoId: TIPO_MOVIMIENTO.INGRESO } }, select: { ordenCompraId: true } })).map((m) => String(m.ordenCompraId)),
+    );
+    const filas = [];
+    for (const oc of ocs) {
+      const enSoles = !oc.moneda || oc.moneda.codigoSunat === "PEN";
+      const tc = enSoles ? 1 : num(oc.tipoCambio);
+      const razonIgv = num(oc.subtotal) > 0 ? num(oc.totalIGV) / num(oc.subtotal) : 0;
+      for (const d of oc.detalles) {
+        const cargado = yaCargado.get(String(d.id)) || 0;
+        filas.push({
+          detalleOrdenCompraId: Number(d.id),
+          ordenCompraId: Number(oc.id),
+          factura: oc.numeroDocumentoFinal,
+          fecha: oc.fechaDocumento,
+          proveedorId: Number(oc.proveedor.id),
+          proveedor: oc.proveedor.razonSocial,
+          productoId: Number(d.producto.id),
+          producto: d.producto.descripcionArmada,
+          unidad: d.producto.unidadMedida?.simbolo || "",
+          cantidad: num(d.cantidad),
+          yaCargado: cargado,
+          disponible: Math.max(0, r4(num(d.cantidad) - cargado)),
+          moneda: oc.moneda?.simbolo,
+          tipoCambio: enSoles ? null : tc,
+          precioUnitario: r4(num(d.precioUnitario) * tc),
+          razonIgv: r4(razonIgv),
+          tieneIngresoAlmacen: conIngreso.has(String(oc.id)),
+        });
+      }
+    }
+    return { facturas: filas, limitado: ocs.length >= LIMITE_FACTURAS, desde: inicio, hasta: fin };
+  } catch (err) {
+    manejarError(err, "listar las facturas de compra");
+  }
+};
+
+// ───────────────────────── CRUD del parte ─────────────────────────
+
+const incluirDetalle = { detalles: { orderBy: { id: "asc" } } };
+
+const armarParte = async (parte) => {
+  const nombres = await mapaNombres(prisma, {
+    productos: [parte.productoTerminadoId, ...parte.detalles.map((d) => d.productoId)],
+    almacenes: [parte.almacenProcesoId, parte.almacenProductoTerminadoId, ...parte.detalles.map((d) => d.almacenOrigenId)],
+    entidades: parte.detalles.map((d) => d.proveedorId),
+    personal: [parte.responsableId],
+  });
+  const empresa = await prisma.empresa.findUnique({ where: { id: parte.empresaId }, select: { razonSocial: true, ruc: true } });
+  const estado = await prisma.estadoMultiFuncion.findUnique({ where: { id: parte.estadoId }, select: { descripcion: true } });
+  const movimientos = await prisma.movimientoAlmacen.findMany({ where: { parteProduccionId: parte.id }, orderBy: { id: "asc" }, select: { id: true, numeroDocumento: true, conceptoMovAlmacen: { select: { tipoMovimientoId: true } } } });
+  const orden = await prisma.ordenCompra.findMany({ where: { id: { in: parte.detalles.map((d) => d.ordenCompraId).filter(Boolean) } }, select: { id: true, numeroDocumentoFinal: true } });
+  const facturaPorOC = new Map(orden.map((o) => [String(o.id), o.numeroDocumentoFinal]));
+  const PT = nombres.producto.get(String(parte.productoTerminadoId));
+  return {
+    id: Number(parte.id),
+    empresaId: Number(parte.empresaId),
+    empresa: empresa?.razonSocial,
+    empresaRuc: empresa?.ruc,
+    numeroParte: parte.numeroParte,
+    fechaParte: parte.fechaParte,
+    etiqueta: parte.etiqueta,
+    almacenProcesoId: Number(parte.almacenProcesoId),
+    almacenProceso: nombres.almacen.get(String(parte.almacenProcesoId)),
+    almacenProductoTerminadoId: Number(parte.almacenProductoTerminadoId),
+    almacenProductoTerminado: nombres.almacen.get(String(parte.almacenProductoTerminadoId)),
+    productoTerminadoId: Number(parte.productoTerminadoId),
+    productoTerminado: PT?.descripcionArmada,
+    unidadProductoTerminado: PT?.unidadMedida?.simbolo || "",
+    cajas: num(parte.cajas),
+    latas: parte.latas === null ? null : num(parte.latas),
+    pesoMateriaPrimaKg: num(parte.pesoMateriaPrimaKg),
+    rendimiento: parte.rendimiento === null ? null : num(parte.rendimiento),
+    costoTotal: num(parte.costoTotal),
+    costoUnitarioCaja: num(parte.costoUnitarioCaja),
+    estadoId: Number(parte.estadoId),
+    estado: nombreEstado(estado?.descripcion),
+    observaciones: parte.observaciones,
+    responsableId: parte.responsableId ? Number(parte.responsableId) : null,
+    responsable: parte.responsableId ? nombres.personal.get(String(parte.responsableId)) : null,
+    movimientos: movimientos.map((m) => ({ id: Number(m.id), numeroDocumento: m.numeroDocumento, tipo: Number(m.conceptoMovAlmacen.tipoMovimientoId) === TIPO_MOVIMIENTO.TRANSFERENCIA ? "TRANSFERENCIA" : Number(m.conceptoMovAlmacen.tipoMovimientoId) === TIPO_MOVIMIENTO.SALIDA ? "SALIDA" : "INGRESO" })),
+    detalles: parte.detalles.map((d) => ({
+      id: Number(d.id),
+      seccion: d.seccion,
+      origen: d.origen,
+      productoId: d.productoId ? Number(d.productoId) : null,
+      producto: d.productoId ? nombres.producto.get(String(d.productoId))?.descripcionArmada : d.descripcion,
+      unidad: d.productoId ? nombres.producto.get(String(d.productoId))?.unidadMedida?.simbolo || "" : "",
+      descripcion: d.descripcion,
+      proveedorId: d.proveedorId ? Number(d.proveedorId) : null,
+      proveedor: d.proveedorId ? nombres.entidad.get(String(d.proveedorId))?.razonSocial : null,
+      almacenOrigenId: d.almacenOrigenId ? Number(d.almacenOrigenId) : null,
+      almacenOrigen: d.almacenOrigenId ? nombres.almacen.get(String(d.almacenOrigenId)) : null,
+      saldoDetProductoClienteId: d.saldoDetProductoClienteId ? Number(d.saldoDetProductoClienteId) : null,
+      guiaIngresoPlanta: d.guiaIngresoPlanta,
+      guiaFactura: d.guiaFactura,
+      fechaIngresoPlanta: d.fechaIngresoPlanta,
+      cubetas: d.cubetas === null ? null : num(d.cubetas),
+      kgPorCubeta: d.kgPorCubeta === null ? null : num(d.kgPorCubeta),
+      ordenCompraId: d.ordenCompraId ? Number(d.ordenCompraId) : null,
+      factura: d.ordenCompraId ? facturaPorOC.get(String(d.ordenCompraId)) : null,
+      detalleOrdenCompraId: d.detalleOrdenCompraId ? Number(d.detalleOrdenCompraId) : null,
+      cantidad: num(d.cantidad),
+      pesoKg: d.pesoKg === null ? null : num(d.pesoKg),
+      precioUnitario: num(d.precioUnitario),
+      costoKardexReferencia: d.costoKardexReferencia === null ? null : num(d.costoKardexReferencia),
+      subtotal: num(d.subtotal),
+      igv: num(d.igv),
+      total: num(d.total),
+    })),
+  };
+};
+
+const obtener = async (id) => {
+  try {
+    const parte = await prisma.parteProduccion.findUnique({ where: { id: BigInt(id) }, include: incluirDetalle });
+    if (!parte) throw new NotFoundError("El parte de producción no existe.");
+    return await armarParte(parte);
+  } catch (err) {
+    manejarError(err, "obtener el parte de producción");
+  }
+};
+
+const listar = async ({ empresaId, desde, hasta }) => {
+  try {
+    if (!empresaId) return [];
+    const where = { empresaId: BigInt(empresaId) };
+    if (desde || hasta) where.fechaParte = { ...(desde ? { gte: new Date(desde) } : {}), ...(hasta ? { lte: new Date(hasta) } : {}) };
+    const partes = await prisma.parteProduccion.findMany({ where, orderBy: [{ fechaParte: "desc" }, { id: "desc" }], take: 500 });
+    const nombres = await mapaNombres(prisma, { productos: partes.map((p) => p.productoTerminadoId), almacenes: partes.map((p) => p.almacenProcesoId) });
+    const estados = new Map((await prisma.estadoMultiFuncion.findMany({ where: { id: { in: [...new Set(partes.map((p) => p.estadoId))] } }, select: { id: true, descripcion: true, severityColor: true } })).map((e) => [String(e.id), e]));
+    return partes.map((p) => ({
+      id: Number(p.id),
+      numeroParte: p.numeroParte,
+      fechaParte: p.fechaParte,
+      etiqueta: p.etiqueta,
+      almacenProceso: nombres.almacen.get(String(p.almacenProcesoId)),
+      productoTerminado: nombres.producto.get(String(p.productoTerminadoId))?.descripcionArmada,
+      cajas: num(p.cajas),
+      rendimiento: p.rendimiento === null ? null : num(p.rendimiento),
+      costoTotal: num(p.costoTotal),
+      costoUnitarioCaja: num(p.costoUnitarioCaja),
+      estado: nombreEstado(estados.get(String(p.estadoId))?.descripcion),
+      severidad: estados.get(String(p.estadoId))?.severityColor || "secondary",
+    }));
+  } catch (err) {
+    manejarError(err, "listar los partes de producción");
+  }
+};
+
+/** Valida las líneas y calcula importes y totales en el servidor (el frontend solo muestra). */
+const prepararLineas = async (tx, { empresa, datos, parteIdActual }) => {
+  const lineasEntrada = Array.isArray(datos.detalles) ? datos.detalles : [];
+  if (lineasEntrada.length === 0) throw new ValidationError("Agregue al menos una línea al parte: lotes del stock o facturas de compra.");
+  const idsSaldo = lineasEntrada.filter((l) => l.origen === "STOCK").map((l) => BigInt(l.saldoDetProductoClienteId || 0));
+  const saldos = new Map((await tx.saldosDetProductoCliente.findMany({ where: { id: { in: idsSaldo } } })).map((s) => [String(s.id), s]));
+  const idsDetOC = lineasEntrada.filter((l) => l.origen === "COMPRA").map((l) => BigInt(l.detalleOrdenCompraId || 0));
+  const detallesOC = new Map(
+    (await tx.detalleOrdenCompra.findMany({ where: { id: { in: idsDetOC } }, include: { ordenCompra: { select: { id: true, empresaId: true, numeroDocumentoFinal: true, proveedorId: true, subtotal: true, totalIGV: true, tipoCambio: true, moneda: { select: { codigoSunat: true } } } } } })).map((d) => [String(d.id), d]),
+  );
+  const yaCargado = new Map(
+    (await tx.detalleParteProduccion.groupBy({
+      by: ["detalleOrdenCompraId"],
+      where: { detalleOrdenCompraId: { in: idsDetOC }, parteProduccion: { estadoId: { not: await estadoPorDescripcion(ESTADOS.ANULADO, tx) }, ...(parteIdActual ? { id: { not: BigInt(parteIdActual) } } : {}) } },
+      _sum: { cantidad: true },
+    })).map((c) => [String(c.detalleOrdenCompraId), num(c._sum.cantidad)]),
+  );
+  const consumoPorCompra = new Map();
+
+  return lineasEntrada.map((l, i) => {
+    const etiqueta = `Línea ${i + 1}`;
+    if (!SECCIONES.includes(l.seccion)) throw new ValidationError(`${etiqueta}: la sección "${l.seccion}" no es válida.`);
+    if (!ORIGENES.includes(l.origen)) throw new ValidationError(`${etiqueta}: el origen debe ser STOCK o COMPRA.`);
+    const cantidad = r4(l.cantidad);
+    if (!(cantidad > 0)) throw new ValidationError(`${etiqueta} (${l.seccion}): indique la cantidad.`);
+    const precio = r4(l.precioUnitario);
+    if (!(precio >= 0) || l.precioUnitario === "" || l.precioUnitario === null || l.precioUnitario === undefined) throw new ValidationError(`${etiqueta} (${l.seccion}): indique el costo unitario con el que se trabaja en el parte.`);
+    const base = { seccion: l.seccion, origen: l.origen, cantidad, precioUnitario: precio, pesoKg: l.pesoKg === null || l.pesoKg === undefined || l.pesoKg === "" ? null : r4(l.pesoKg), guiaIngresoPlanta: l.guiaIngresoPlanta || null, guiaFactura: l.guiaFactura || null, fechaIngresoPlanta: l.fechaIngresoPlanta ? new Date(l.fechaIngresoPlanta) : null, cubetas: l.cubetas ?? null, kgPorCubeta: l.kgPorCubeta ?? null, descripcion: l.descripcion || null };
+    const subtotal = r2(cantidad * precio);
+    if (l.origen === "STOCK") {
+      const s = saldos.get(String(l.saldoDetProductoClienteId));
+      if (!s) throw new ValidationError(`${etiqueta} (${l.seccion}): el lote elegido ya no existe. Vuelva a seleccionarlo.`);
+      if (String(s.empresaId) !== String(empresa.id)) throw new ValidationError(`${etiqueta}: el lote no pertenece a la empresa del parte.`);
+      return { ...base, productoId: s.productoId, almacenOrigenId: s.almacenId, saldoDetProductoClienteId: s.id, proveedorId: l.proveedorId ? BigInt(l.proveedorId) : null, costoKardexReferencia: l.costoKardexReferencia === null || l.costoKardexReferencia === undefined ? null : r4(l.costoKardexReferencia), subtotal, igv: 0, total: subtotal };
+    }
+    const d = detallesOC.get(String(l.detalleOrdenCompraId));
+    if (!d) throw new ValidationError(`${etiqueta} (${l.seccion}): la línea de la factura ya no existe. Vuelva a seleccionarla.`);
+    if (String(d.ordenCompra.empresaId) !== String(empresa.id)) throw new ValidationError(`${etiqueta}: la factura ${d.ordenCompra.numeroDocumentoFinal} no pertenece a la empresa del parte.`);
+    const usado = (consumoPorCompra.get(String(d.id)) || 0) + cantidad;
+    consumoPorCompra.set(String(d.id), usado);
+    const disponible = num(d.cantidad) - (yaCargado.get(String(d.id)) || 0);
+    if (usado > disponible + TOLERANCIA) {
+      throw new ValidationError(`${etiqueta}: de la factura ${d.ordenCompra.numeroDocumentoFinal} solo quedan ${r4(disponible)} por cargar (ya se cargaron ${r4(yaCargado.get(String(d.id)) || 0)} a otros partes) y usted indicó ${r4(usado)}.`);
+    }
+    const razonIgv = num(d.ordenCompra.subtotal) > 0 ? num(d.ordenCompra.totalIGV) / num(d.ordenCompra.subtotal) : 0;
+    const igv = r2(subtotal * razonIgv);
+    return { ...base, productoId: d.productoId, ordenCompraId: d.ordenCompraId, detalleOrdenCompraId: d.id, proveedorId: d.ordenCompra.proveedorId, almacenOrigenId: null, saldoDetProductoClienteId: null, costoKardexReferencia: null, subtotal, igv, total: r2(subtotal + igv) };
+  });
+};
+
+const guardar = async (datos, usuarioId) => {
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        const { empresa } = await contextoEmpresa(tx, datos.empresaId);
+        const id = datos.id ? BigInt(datos.id) : null;
+        const borrador = await estadoPorDescripcion(ESTADOS.BORRADOR, tx);
+        if (id) {
+          const actual = await tx.parteProduccion.findUnique({ where: { id }, select: { estadoId: true, empresaId: true } });
+          if (!actual) throw new NotFoundError("El parte de producción no existe.");
+          if (String(actual.empresaId) !== String(empresa.id)) throw new ValidationError("El parte no pertenece a esa empresa.");
+          if (actual.estadoId !== borrador) throw new ConflictError("Solo se puede editar un parte en BORRADOR. Si está procesado, revierta primero sus movimientos de almacén.");
+        }
+        if (!datos.fechaParte) throw new ValidationError("La fecha del parte es obligatoria.");
+        if (!datos.almacenProcesoId) throw new ValidationError("Seleccione el almacén de proceso de la planta.");
+        if (!datos.almacenProductoTerminadoId) throw new ValidationError("Seleccione el almacén donde ingresará el producto terminado.");
+        if (!datos.productoTerminadoId) throw new ValidationError("Seleccione el producto terminado.");
+        const cajas = r4(datos.cajas);
+        if (!(cajas > 0)) throw new ValidationError("Indique las cajas producidas.");
+
+        const lineas = await prepararLineas(tx, { empresa, datos, parteIdActual: id });
+        const costoTotal = r2(lineas.reduce((a, l) => a + l.subtotal, 0));
+        // Los kilos de pesca de la sección PESCA definen el rendimiento (cajas por tonelada)
+        const pesoKg = r4(lineas.filter((l) => l.seccion === "PESCA").reduce((a, l) => a + (l.pesoKg ?? l.cantidad), 0));
+        const rendimiento = pesoKg > 0 ? r2(cajas / (pesoKg / 1000)) : null;
+        const cabecera = {
+          fechaParte: new Date(datos.fechaParte),
+          etiqueta: datos.etiqueta ? String(datos.etiqueta).trim().slice(0, 100) : null,
+          almacenProcesoId: BigInt(datos.almacenProcesoId),
+          almacenProductoTerminadoId: BigInt(datos.almacenProductoTerminadoId),
+          productoTerminadoId: BigInt(datos.productoTerminadoId),
+          cajas,
+          latas: datos.latas === null || datos.latas === undefined || datos.latas === "" ? null : r4(datos.latas),
+          pesoMateriaPrimaKg: pesoKg,
+          rendimiento,
+          costoTotal,
+          costoUnitarioCaja: r4(costoTotal / cajas),
+          observaciones: datos.observaciones || null,
+          responsableId: datos.responsableId ? BigInt(datos.responsableId) : null,
+        };
+        const detallesCrear = lineas.map((l) => ({ ...l }));
+        if (id) {
+          await tx.detalleParteProduccion.deleteMany({ where: { parteProduccionId: id } });
+          await tx.parteProduccion.update({ where: { id }, data: { ...cabecera, actualizadoPor: usuarioId ? BigInt(usuarioId) : null, detalles: { create: detallesCrear } } });
+          return { id: Number(id) };
+        }
+        const anio = new Date(datos.fechaParte).getUTCFullYear();
+        const previos = await tx.parteProduccion.findMany({ where: { empresaId: empresa.id, numeroParte: { endsWith: `/${anio}` } }, select: { numeroParte: true } });
+        const siguiente = previos.reduce((m, p) => Math.max(m, Number(String(p.numeroParte).split("/")[0]) || 0), 0) + 1;
+        const creado = await tx.parteProduccion.create({
+          data: { ...cabecera, empresaId: empresa.id, numeroParte: `${String(siguiente).padStart(3, "0")}/${anio}`, estadoId: borrador, creadoPor: usuarioId ? BigInt(usuarioId) : null, detalles: { create: detallesCrear } },
+        });
+        return { id: Number(creado.id), numeroParte: creado.numeroParte };
+      },
+      { timeout: 60000, maxWait: 10000 },
+    );
+  } catch (err) {
+    manejarError(err, "guardar el parte de producción");
+  }
+};
+
+const eliminar = async (id) => {
+  try {
+    const parte = await prisma.parteProduccion.findUnique({ where: { id: BigInt(id) }, select: { estadoId: true, numeroParte: true } });
+    if (!parte) throw new NotFoundError("El parte de producción no existe.");
+    if (parte.estadoId !== (await estadoPorDescripcion(ESTADOS.BORRADOR))) throw new ConflictError(`El parte ${parte.numeroParte} está procesado: revierta primero sus movimientos de almacén.`);
+    await prisma.parteProduccion.delete({ where: { id: BigInt(id) } });
+    return { eliminado: true };
+  } catch (err) {
+    manejarError(err, "eliminar el parte de producción");
+  }
+};
+
+// ───────────────────────── Procesar y revertir ─────────────────────────
+
+const procesar = async (id, usuarioId) => {
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "ParteProduccion" WHERE id = ${BigInt(id)} FOR UPDATE`;
+        const parte = await tx.parteProduccion.findUnique({ where: { id: BigInt(id) }, include: incluirDetalle });
+        if (!parte) throw new NotFoundError("El parte de producción no existe.");
+        if (parte.estadoId !== (await estadoPorDescripcion(ESTADOS.BORRADOR, tx))) throw new ConflictError(`El parte ${parte.numeroParte} ya fue procesado.`);
+        const { empresa, personalRespAlmacen } = await contextoEmpresa(tx, parte.empresaId);
+        const avisos = [];
+        const conceptosCreados = [];
+        const lineasStock = parte.detalles.filter((d) => d.origen === "STOCK");
+        if (lineasStock.length === 0) throw new ValidationError("El parte no tiene lotes de stock que consumir: agregue la materia prima y los insumos del kardex.");
+
+        // 1) Cada lote viaja al almacén de proceso de la planta al costo del parte
+        const transferencia = await transferirEnTransaccion(tx, {
+          empresaId: empresa.id,
+          almacenDestinoId: parte.almacenProcesoId,
+          lineas: lineasStock.map((d) => ({ saldoId: d.saldoDetProductoClienteId, cantidad: d.cantidad, costo: d.precioUnitario })),
+          fecha: parte.fechaParte,
+          observaciones: `Parte de producción ${parte.numeroParte}: transferencia a proceso`,
+          parteProduccionId: parte.id,
+          tipoConceptoId: TIPO_CONCEPTO.PRODUCCION,
+          descripcionConcepto: "PRODUCCION",
+          usuarioId,
+        });
+        conceptosCreados.push(...transferencia.conceptosCreados);
+        avisos.push(...transferencia.avisos);
+
+        // 2) Salida por consumo del almacén de proceso, a los mismos costos
+        const producto = new Map((await tx.producto.findMany({ where: { id: { in: [...new Set(lineasStock.map((d) => d.productoId))] } }, select: { id: true, unidadMedida: { select: { factorConversion: true } } } })).map((p) => [String(p.id), p]));
+        const { concepto: conceptoSalida, creado: creadoSalida } = await obtenerOCrearConcepto(tx, { tipoMovimientoId: TIPO_MOVIMIENTO.SALIDA, tipoConceptoId: TIPO_CONCEPTO.PRODUCCION, almacenOrigenId: parte.almacenProcesoId, descripcion: "PROCESO CONCLUIDO" });
+        if (creadoSalida) conceptosCreados.push(conceptoSalida.descripcionArmada);
+        const serieSalida = await serieDocumento(tx, { empresaId: empresa.id, tipoDocumentoId: TIPO_DOCUMENTO_ALMACEN.VALE_SALIDA, almacenId: parte.almacenProcesoId, avisos });
+        const detallesSalida = lineasStock.map((d) => {
+          const t = transferencia.porSaldo.get(String(d.saldoDetProductoClienteId));
+          const s = t?.saldo || transferencia.enDestino.find((x) => String(x.saldoId) === String(d.saldoDetProductoClienteId))?.saldo;
+          const proporcion = num(s.saldoCantidad) > 0 ? num(d.cantidad) / num(s.saldoCantidad) : 1;
+          return {
+            productoId: d.productoId,
+            cantidad: d.cantidad,
+            peso: num(s.saldoPeso) > 0 ? r4(num(s.saldoPeso) * proporcion) : pesoPorFactor(producto.get(String(d.productoId)), d.cantidad),
+            lote: s.lote || "",
+            fechaProduccion: s.fechaProduccion,
+            fechaVencimiento: s.fechaVencimiento,
+            fechaIngreso: s.fechaIngreso,
+            nroSerie: s.nroSerie || "",
+            nroContenedor: s.numContenedor || "",
+            estadoMercaderiaId: s.estadoId,
+            estadoCalidadId: s.estadoCalidadId,
+            entidadComercialId: s.clienteId,
+            esCustodia: false,
+            empresaId: empresa.id,
+            costoUnitario: d.precioUnitario,
+            // Si el lote viajó, llegó sin ubicación física; si ya estaba en proceso conserva la suya
+            ubicacionFisicaOrigenId: t ? null : s.ubicacionFisicaId || null,
+            permitirDimensionesNulas: true,
+          };
+        });
+        const salida = await crearMovimientoAlmacenService.crearMovimientoAlmacenCompleto(
+          { empresaId: empresa.id, tipoDocumentoId: TIPO_DOCUMENTO_ALMACEN.VALE_SALIDA, conceptoMovAlmacenId: conceptoSalida.id, serieDocId: serieSalida.id, fechaDocumento: parte.fechaParte, entidadComercialId: empresa.entidadComercialId, estadoDocAlmacenId: ESTADO_MOVIMIENTO_PENDIENTE, esCustodia: false, personalRespAlmacen, parteProduccionId: parte.id, observaciones: `Parte de producción ${parte.numeroParte}: consumo de materia prima e insumos` },
+          detallesSalida,
+          usuarioId,
+          tx,
+        );
+        const detallesSalidaCreados = await tx.detalleMovimientoAlmacen.findMany({ where: { movimientoAlmacenId: salida.movimiento.id }, orderBy: { id: "asc" }, select: { id: true } });
+
+        // 3) Ingreso del producto terminado: costo unitario = costo total del parte entre las cajas
+        const productoTerminado = await tx.producto.findUnique({ where: { id: parte.productoTerminadoId }, select: { id: true, descripcionArmada: true, unidadMedida: { select: { factorConversion: true } } } });
+        const { concepto: conceptoIngreso, creado: creadoIngreso } = await obtenerOCrearConcepto(tx, { tipoMovimientoId: TIPO_MOVIMIENTO.INGRESO, tipoConceptoId: TIPO_CONCEPTO.PRODUCCION, almacenDestinoId: parte.almacenProductoTerminadoId, descripcion: "PRODUCTO FINAL" });
+        if (creadoIngreso) conceptosCreados.push(conceptoIngreso.descripcionArmada);
+        const serieIngreso = await serieDocumento(tx, { empresaId: empresa.id, tipoDocumentoId: TIPO_DOCUMENTO_ALMACEN.VALE_INGRESO, almacenId: parte.almacenProductoTerminadoId, avisos });
+        const primerLote = lineasStock.map((d) => transferencia.porSaldo.get(String(d.saldoDetProductoClienteId))?.saldo || transferencia.enDestino.find((x) => String(x.saldoId) === String(d.saldoDetProductoClienteId))?.saldo).find(Boolean);
+        const ingreso = await crearMovimientoAlmacenService.crearMovimientoAlmacenCompleto(
+          {
+            empresaId: empresa.id,
+            tipoDocumentoId: TIPO_DOCUMENTO_ALMACEN.VALE_INGRESO,
+            conceptoMovAlmacenId: conceptoIngreso.id,
+            serieDocId: serieIngreso.id,
+            fechaDocumento: parte.fechaParte,
+            entidadComercialId: empresa.entidadComercialId,
+            estadoDocAlmacenId: ESTADO_MOVIMIENTO_PENDIENTE,
+            esCustodia: false,
+            personalRespAlmacen,
+            parteProduccionId: parte.id,
+            observaciones: `Parte de producción ${parte.numeroParte}: ingreso de producto terminado`,
+          },
+          [
+            {
+              productoId: parte.productoTerminadoId,
+              cantidad: parte.cajas,
+              peso: pesoPorFactor(productoTerminado, parte.cajas),
+              // El lote del producto terminado es el número del parte: así se rastrea de qué producción salió
+              lote: parte.numeroParte,
+              fechaProduccion: parte.fechaParte,
+              fechaVencimiento: null,
+              fechaIngreso: parte.fechaParte,
+              nroSerie: "",
+              nroContenedor: "",
+              estadoMercaderiaId: primerLote?.estadoId ?? ESTADO_MERCADERIA_DEFECTO,
+              estadoCalidadId: primerLote?.estadoCalidadId ?? ESTADO_CALIDAD_DEFECTO,
+              entidadComercialId: empresa.entidadComercialId,
+              esCustodia: false,
+              empresaId: empresa.id,
+              costoUnitario: parte.costoUnitarioCaja,
+              permitirDimensionesNulas: true,
+            },
+          ],
+          usuarioId,
+          tx,
+        );
+
+        // 4) El parte queda PROCESADO y cada línea de stock conserva el detalle de su salida
+        for (let i = 0; i < lineasStock.length; i += 1) {
+          await tx.detalleParteProduccion.update({ where: { id: lineasStock[i].id }, data: { detalleMovimientoAlmacenId: detallesSalidaCreados[i].id } });
+        }
+        await tx.parteProduccion.update({ where: { id: parte.id }, data: { estadoId: await estadoPorDescripcion(ESTADOS.PROCESADO, tx), actualizadoPor: usuarioId ? BigInt(usuarioId) : null } });
+
+        const movimientos = [...transferencia.movimientos.map((m) => ({ ...m, tipo: "TRANSFERENCIA" })), { id: Number(salida.movimiento.id), numeroDocumento: salida.movimiento.numeroDocumento, tipo: "SALIDA" }, { id: Number(ingreso.movimiento.id), numeroDocumento: ingreso.movimiento.numeroDocumento, tipo: "INGRESO" }];
+        return {
+          id: Number(parte.id),
+          movimientos,
+          conceptosCreados,
+          avisos,
+          mensaje: `Parte ${parte.numeroParte} procesado: ${movimientos.map((m) => `${m.tipo.toLowerCase()} ${m.numeroDocumento}`).join(", ")}. Costo total S/ ${num(parte.costoTotal).toFixed(2)} y costo por caja S/ ${num(parte.costoUnitarioCaja).toFixed(4)}.${conceptosCreados.length ? ` Se crearon los conceptos de movimiento: ${conceptosCreados.join("; ")}.` : ""}`,
+        };
+      },
+      { timeout: 180000, maxWait: 15000 },
+    );
+  } catch (err) {
+    manejarError(err, "procesar el parte de producción");
+  }
+};
+
+const revertir = async (id) => {
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        const parte = await tx.parteProduccion.findUnique({ where: { id: BigInt(id) }, select: { id: true, numeroParte: true, estadoId: true } });
+        if (!parte) throw new NotFoundError("El parte de producción no existe.");
+        if (parte.estadoId !== (await estadoPorDescripcion(ESTADOS.PROCESADO, tx))) throw new ConflictError(`El parte ${parte.numeroParte} no está procesado: no hay movimientos que revertir.`);
+        const movimientos = await tx.movimientoAlmacen.findMany({ where: { parteProduccionId: parte.id }, orderBy: { id: "desc" }, select: { id: true, numeroDocumento: true } });
+        // Se eliminan en orden inverso al de su creación: producto terminado, consumo y transferencias
+        for (const m of movimientos) await eliminarMovimientoAlmacenService.eliminarMovimientoAlmacenCompleto(m.id, tx);
+        await tx.detalleParteProduccion.updateMany({ where: { parteProduccionId: parte.id }, data: { detalleMovimientoAlmacenId: null } });
+        await tx.parteProduccion.update({ where: { id: parte.id }, data: { estadoId: await estadoPorDescripcion(ESTADOS.BORRADOR, tx) } });
+        return { id: Number(parte.id), eliminados: movimientos.map((m) => m.numeroDocumento), mensaje: `Parte ${parte.numeroParte} revertido: se eliminaron ${movimientos.length} movimientos de almacén y el parte volvió a BORRADOR.` };
+      },
+      { timeout: 180000, maxWait: 15000 },
+    );
+  } catch (err) {
+    manejarError(err, "revertir el parte de producción");
+  }
+};
+
+export { listarLotesStock, listarFacturasCompra, obtener, listar, guardar, eliminar, procesar, revertir };
+export default { listarLotesStock, listarFacturasCompra, obtener, listar, guardar, eliminar, procesar, revertir };

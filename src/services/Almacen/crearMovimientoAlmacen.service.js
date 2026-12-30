@@ -173,6 +173,8 @@ const crearMovimientoAlmacenCompleto = async (
           personalRespAlmacen: cabecera.personalRespAlmacen || null,
           ordenCompraId: cabecera.ordenCompraId || null,
           pedidoVentaId: cabecera.pedidoVentaId || null,
+          // Movimientos de un parte de producción: sus salidas se valorizan al costo escrito en el parte (ver valorizarClaveGeneralSAP)
+          parteProduccionId: cabecera.parteProduccionId || null,
           unidadNegocioId: cabecera.unidadNegocioId || null,
           observaciones: cabecera.observaciones || null,
 

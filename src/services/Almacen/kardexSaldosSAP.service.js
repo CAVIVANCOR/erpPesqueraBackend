@@ -602,20 +602,22 @@ const valorizarClaveGeneralSAP = async (tx, k) => {
     const idsDetalleSalida = registros.filter((r) => !r.esIngresoEgreso).map((r) => r.detalleMovimientoAlmacenId);
     if (idsDetalleSalida.length > 0) {
         const detallesSalida = await tx.detalleMovimientoAlmacen.findMany({
-            where: { id: { in: idsDetalleSalida }, movimientoAlmacen: { ordenCompraId: { not: null } } },
-            select: { id: true, costoUnitario: true, movimientoAlmacen: { select: { ordenCompraId: true } } },
+            where: { id: { in: idsDetalleSalida }, movimientoAlmacen: { OR: [{ ordenCompraId: { not: null } }, { parteProduccionId: { not: null } }] } },
+            select: { id: true, costoUnitario: true, movimientoAlmacen: { select: { ordenCompraId: true, parteProduccionId: true } } },
         });
         if (detallesSalida.length > 0) {
-            const notasCredito = await tx.ordenCompra.findMany({
-                where: {
-                    id: { in: [...new Set(detallesSalida.map((d) => d.movimientoAlmacen.ordenCompraId))] },
-                    OR: [{ tipoDocumentoFinalId: TIPO_DOC_ID.NOTA_CREDITO }, { tipoDocumentoId: TIPO_DOC_ID.NOTA_CREDITO }],
-                },
-                select: { id: true },
-            });
+            const idsOrdenes = [...new Set(detallesSalida.map((d) => d.movimientoAlmacen.ordenCompraId).filter(Boolean))];
+            const notasCredito = idsOrdenes.length
+                ? await tx.ordenCompra.findMany({
+                      where: { id: { in: idsOrdenes }, OR: [{ tipoDocumentoFinalId: TIPO_DOC_ID.NOTA_CREDITO }, { tipoDocumentoId: TIPO_DOC_ID.NOTA_CREDITO }] },
+                      select: { id: true },
+                  })
+                : [];
             const idsNC = new Set(notasCredito.map((n) => String(n.id)));
             detallesSalida.forEach((d) => {
-                if (idsNC.has(String(d.movimientoAlmacen.ordenCompraId)) && Number(d.costoUnitario) > 0) costoDeLaFactura.set(String(d.id), Number(d.costoUnitario));
+                // Parte de producción: el costo lo fija el usuario en el parte (incluso 0); nota de crédito: el costo de la factura que ingresó
+                if (d.movimientoAlmacen.parteProduccionId) costoDeLaFactura.set(String(d.id), Number(d.costoUnitario || 0));
+                else if (idsNC.has(String(d.movimientoAlmacen.ordenCompraId)) && Number(d.costoUnitario) > 0) costoDeLaFactura.set(String(d.id), Number(d.costoUnitario));
             });
         }
     }
