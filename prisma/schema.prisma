@@ -2668,6 +2668,7 @@ model Empresa {
   liquidacionesImpuesto   LiquidacionImpuesto[]
   porcentajesRenta        PorcentajeRentaEmpresa[]
   turnosAdicionales      TurnoAdicionalPersonal[]
+  partesProduccion       ParteProduccion[]
 
   @@index([monedaCalculosLiqId])
   @@index([regimenLaboralId])
@@ -3788,6 +3789,7 @@ model MovimientoAlmacen {
   personalRespAlmacen      BigInt?
   ordenCompraId            BigInt?
   pedidoVentaId             BigInt?
+  parteProduccionId        BigInt?
   estadoDocAlmacenId        BigInt
   esCustodia                Boolean                    @default(false)
   observaciones             String?
@@ -3818,7 +3820,8 @@ model MovimientoAlmacen {
   descargasSalidaFaenaConsumo     DescargaFaenaConsumo[] @relation("DescargaConsumoMovimientoSalida")
   unidadNegocio                   UnidadNegocio? @relation(fields: [unidadNegocioId], references: [id])
   asientosContables               AsientoContable[]  // Relación inversa - Asientos generados
-
+  parteProduccion ParteProduccion? @relation(fields: [parteProduccionId], references: [id])
+  
 @@index([unidadNegocioId])
 
 }
@@ -3861,6 +3864,70 @@ model DetalleMovimientoAlmacen {
   @@index([ubicacionFisicaOrigenId], name: "idx_det_mov_ubicacion_origen")
   @@index([ubicacionFisicaDestinoId], name: "idx_det_mov_ubicacion_destino")
 
+}
+
+
+// Parte de producción de conservas: cabecera
+model ParteProduccion {
+  id                          BigInt   @id @default(autoincrement())
+  empresaId                   BigInt
+  numeroParte                 String   @db.VarChar(20)
+  fechaParte                  DateTime
+  etiqueta                    String?  @db.VarChar(100)
+  almacenProcesoId            BigInt
+  almacenProductoTerminadoId  BigInt
+  productoTerminadoId         BigInt
+  cajas                       Decimal  @db.Decimal(18, 3)
+  latas                       Decimal? @db.Decimal(18, 3)
+  pesoMateriaPrimaKg          Decimal  @db.Decimal(18, 3)
+  rendimiento                 Decimal? @db.Decimal(18, 2)
+  costoTotal                  Decimal  @db.Decimal(18, 2)
+  costoUnitarioCaja           Decimal  @db.Decimal(18, 4)
+  estadoId                    BigInt
+  observaciones               String?  @db.Text
+  responsableId               BigInt?
+  creadoEn                    DateTime @default(now())
+  creadoPor                   BigInt?
+  actualizadoEn               DateTime @updatedAt
+  actualizadoPor              BigInt?
+
+  empresa                     Empresa                  @relation(fields: [empresaId], references: [id])
+  detalles                    DetalleParteProduccion[]
+  movimientos                 MovimientoAlmacen[]
+
+  @@unique([empresaId, numeroParte])
+}
+
+// Parte de producción: líneas
+model DetalleParteProduccion {
+  id                         BigInt    @id @default(autoincrement())
+  parteProduccionId          BigInt
+  seccion                    String    @db.VarChar(20)
+  origen                     String    @db.VarChar(10)
+  productoId                 BigInt?
+  descripcion                String?   @db.VarChar(255)
+  proveedorId                BigInt?
+  almacenOrigenId            BigInt?
+  saldoDetProductoClienteId  BigInt?
+  guiaIngresoPlanta          String?   @db.VarChar(40)
+  guiaFactura                String?   @db.VarChar(40)
+  fechaIngresoPlanta         DateTime?
+  cubetas                    Decimal?  @db.Decimal(18, 3)
+  kgPorCubeta                Decimal?  @db.Decimal(18, 3)
+  ordenCompraId              BigInt?
+  detalleOrdenCompraId       BigInt?
+  cantidad                   Decimal   @db.Decimal(18, 4)
+  pesoKg                     Decimal?  @db.Decimal(18, 3)
+  precioUnitario             Decimal   @db.Decimal(18, 4)
+  costoKardexReferencia      Decimal?  @db.Decimal(18, 4)
+  subtotal                   Decimal   @db.Decimal(18, 2)
+  igv                        Decimal   @default(0) @db.Decimal(18, 2)
+  total                      Decimal   @db.Decimal(18, 2)
+  detalleMovimientoAlmacenId BigInt?
+
+  parteProduccion            ParteProduccion @relation(fields: [parteProduccionId], references: [id], onDelete: Cascade)
+
+  @@index([parteProduccionId])
 }
 
 
