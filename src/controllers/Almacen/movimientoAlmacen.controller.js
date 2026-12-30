@@ -1,4 +1,5 @@
 import movimientoAlmacenService from '../../services/Almacen/movimientoAlmacen.service.js';
+import regeneracionKardexMasivaService from '../../services/Almacen/regeneracionKardexMasiva.service.js';
 import toJSONBigInt from '../../utils/toJSONBigInt.js';
 import multer from 'multer';
 import path from 'path';
@@ -282,6 +283,31 @@ export async function eliminarAsientoContable(req, res, next) {
       success: true,
       mensaje: "Asiento contable eliminado exitosamente"
     }));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Inicia la regeneración masiva del kardex en segundo plano (prueba o guardado)
+ * POST /api/movimientos-almacen/regenerar-kardex/iniciar   body: { empresaId, guardar, confirmar }
+ */
+export async function iniciarRegeneracionKardex(req, res, next) {
+  try {
+    const resultado = regeneracionKardexMasivaService.iniciar(req.body || {}, req.user?.id || null);
+    res.status(202).json(resultado);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Avance e informe de la regeneración masiva
+ * GET /api/movimientos-almacen/regenerar-kardex/estado/:jobId
+ */
+export async function estadoRegeneracionKardex(req, res, next) {
+  try {
+    res.json(toJSONBigInt(regeneracionKardexMasivaService.estado(req.params.jobId)));
   } catch (err) {
     next(err);
   }

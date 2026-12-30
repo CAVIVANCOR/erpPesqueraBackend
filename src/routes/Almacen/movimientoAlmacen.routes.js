@@ -18,6 +18,21 @@ router.get(
   movimientoAlmacenController.consultarStock
 );
 
+// Regeneración masiva del kardex (prueba o guardado) en segundo plano
+router.post(
+  '/regenerar-kardex/iniciar',
+  autenticarJWT,
+  checkPermission('movimientoAlmacen', 'editar'),
+  movimientoAlmacenController.iniciarRegeneracionKardex
+);
+
+router.get(
+  '/regenerar-kardex/estado/:jobId',
+  autenticarJWT,
+  checkPermission('movimientoAlmacen', 'editar'),
+  movimientoAlmacenController.estadoRegeneracionKardex
+);
+
 router.get(
   '/series-doc', 
   autenticarJWT, 
