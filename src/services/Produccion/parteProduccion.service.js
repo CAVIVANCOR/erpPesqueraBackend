@@ -2,7 +2,7 @@
 // PARTE DE PRODUCCIÓN DE CONSERVAS. Reúne en un solo documento lo que cuesta producir un lote de producto terminado y genera los movimientos de almacén:
 //
 //  Líneas del parte (cada una de ORIGEN "STOCK" o "COMPRA", agrupadas en secciones solo para el reporte):
-//   - STOCK: lotes del kardex (pesca, aceite, envases...) de CUALQUIER almacén o planta. El usuario escribe el COSTO con el que se trabaja en el parte.
+//   - STOCK: lotes del kardex (materia prima, insumos con stock como envases o aceite...) de CUALQUIER almacén o planta. El usuario escribe el COSTO con el que se trabaja en el parte.
 //   - COMPRA: líneas de facturas de compra (maquila, ayudín, sal, gasa, etiquetas...). No pasan por el almacén: solo suman al costo. Se consume parte de la línea
 //     y el sistema evita cargar dos veces la misma cantidad. Van en soles: una factura en dólares entra al tipo de cambio de su propia fecha.
 //
@@ -35,7 +35,10 @@ import {
   transferirEnTransaccion,
 } from "./transferenciaStock.service.js";
 
-const SECCIONES = ["PESCA", "ACEITE", "ENVASE", "MAQUILA", "ETIQUETA", "INSUMO", "EMPAQUE"];
+// Secciones del parte (solo agrupan el reporte; la materia prima define el rendimiento). Las secciones de la primera versión se convierten a las nuevas.
+const SECCIONES = ["MATERIA_PRIMA", "INSUMO_STOCK", "OTRO_INSUMO", "MAQUILA"];
+const SECCION_ANTERIOR = { PESCA: "MATERIA_PRIMA", ACEITE: "INSUMO_STOCK", ENVASE: "INSUMO_STOCK", ETIQUETA: "OTRO_INSUMO", INSUMO: "OTRO_INSUMO", EMPAQUE: "OTRO_INSUMO" };
+const normalizarSeccion = (seccion) => SECCION_ANTERIOR[seccion] || seccion;
 const ORIGENES = ["STOCK", "COMPRA"];
 const ESTADO_MOVIMIENTO_PENDIENTE = 30;
 // Estado y calidad de la mercadería cuando el parte no puede heredarlos de un lote (los mismos que usa el ingreso de compras)
@@ -358,7 +361,7 @@ const armarParte = async (parte) => {
     movimientos: movimientos.map((m) => ({ id: Number(m.id), numeroDocumento: m.numeroDocumento, tipo: Number(m.conceptoMovAlmacen.tipoMovimientoId) === TIPO_MOVIMIENTO.TRANSFERENCIA ? "TRANSFERENCIA" : Number(m.conceptoMovAlmacen.tipoMovimientoId) === TIPO_MOVIMIENTO.SALIDA ? "SALIDA" : "INGRESO" })),
     detalles: parte.detalles.map((d) => ({
       id: Number(d.id),
-      seccion: d.seccion,
+      seccion: normalizarSeccion(d.seccion),
       origen: d.origen,
       productoId: d.productoId ? Number(d.productoId) : null,
       producto: d.productoId ? nombres.producto.get(String(d.productoId))?.descripcionArmada : d.descripcion,
@@ -446,22 +449,23 @@ const prepararLineas = async (tx, { empresa, datos, parteIdActual }) => {
 
   return lineasEntrada.map((l, i) => {
     const etiqueta = `Línea ${i + 1}`;
-    if (!SECCIONES.includes(l.seccion)) throw new ValidationError(`${etiqueta}: la sección "${l.seccion}" no es válida.`);
+    const seccion = normalizarSeccion(l.seccion);
+    if (!SECCIONES.includes(seccion)) throw new ValidationError(`${etiqueta}: la sección "${l.seccion}" no es válida (use materia prima, insumos con stock, otros insumos o servicio de maquila).`);
     if (!ORIGENES.includes(l.origen)) throw new ValidationError(`${etiqueta}: el origen debe ser STOCK o COMPRA.`);
     const cantidad = r4(l.cantidad);
-    if (!(cantidad > 0)) throw new ValidationError(`${etiqueta} (${l.seccion}): indique la cantidad.`);
+    if (!(cantidad > 0)) throw new ValidationError(`${etiqueta} (${seccion}): indique la cantidad.`);
     const precio = r4(l.precioUnitario);
-    if (!(precio >= 0) || l.precioUnitario === "" || l.precioUnitario === null || l.precioUnitario === undefined) throw new ValidationError(`${etiqueta} (${l.seccion}): indique el costo unitario con el que se trabaja en el parte.`);
-    const base = { seccion: l.seccion, origen: l.origen, cantidad, precioUnitario: precio, pesoKg: l.pesoKg === null || l.pesoKg === undefined || l.pesoKg === "" ? null : r4(l.pesoKg), guiaIngresoPlanta: l.guiaIngresoPlanta || null, guiaFactura: l.guiaFactura || null, fechaIngresoPlanta: l.fechaIngresoPlanta ? new Date(l.fechaIngresoPlanta) : null, cubetas: l.cubetas ?? null, kgPorCubeta: l.kgPorCubeta ?? null, descripcion: l.descripcion || null };
+    if (!(precio >= 0) || l.precioUnitario === "" || l.precioUnitario === null || l.precioUnitario === undefined) throw new ValidationError(`${etiqueta} (${seccion}): indique el costo unitario con el que se trabaja en el parte.`);
+    const base = { seccion, origen: l.origen, cantidad, precioUnitario: precio, pesoKg: l.pesoKg === null || l.pesoKg === undefined || l.pesoKg === "" ? null : r4(l.pesoKg), guiaIngresoPlanta: l.guiaIngresoPlanta || null, guiaFactura: l.guiaFactura || null, fechaIngresoPlanta: l.fechaIngresoPlanta ? new Date(l.fechaIngresoPlanta) : null, cubetas: l.cubetas ?? null, kgPorCubeta: l.kgPorCubeta ?? null, descripcion: l.descripcion || null };
     const subtotal = r2(cantidad * precio);
     if (l.origen === "STOCK") {
       const s = saldos.get(String(l.saldoDetProductoClienteId));
-      if (!s) throw new ValidationError(`${etiqueta} (${l.seccion}): el lote elegido ya no existe. Vuelva a seleccionarlo.`);
+      if (!s) throw new ValidationError(`${etiqueta} (${seccion}): el lote elegido ya no existe. Vuelva a seleccionarlo.`);
       if (String(s.empresaId) !== String(empresa.id)) throw new ValidationError(`${etiqueta}: el lote no pertenece a la empresa del parte.`);
       return { ...base, productoId: s.productoId, almacenOrigenId: s.almacenId, saldoDetProductoClienteId: s.id, proveedorId: l.proveedorId ? BigInt(l.proveedorId) : null, costoKardexReferencia: l.costoKardexReferencia === null || l.costoKardexReferencia === undefined ? null : r4(l.costoKardexReferencia), subtotal, igv: 0, total: subtotal };
     }
     const d = detallesOC.get(String(l.detalleOrdenCompraId));
-    if (!d) throw new ValidationError(`${etiqueta} (${l.seccion}): la línea de la factura ya no existe. Vuelva a seleccionarla.`);
+    if (!d) throw new ValidationError(`${etiqueta} (${seccion}): la línea de la factura ya no existe. Vuelva a seleccionarla.`);
     if (String(d.ordenCompra.empresaId) !== String(empresa.id)) throw new ValidationError(`${etiqueta}: la factura ${d.ordenCompra.numeroDocumentoFinal} no pertenece a la empresa del parte.`);
     const usado = (consumoPorCompra.get(String(d.id)) || 0) + cantidad;
     consumoPorCompra.set(String(d.id), usado);
@@ -512,8 +516,8 @@ const guardar = async (datos, usuarioId) => {
 
         const lineas = await prepararLineas(tx, { empresa, datos, parteIdActual: id });
         const costoTotal = r2(lineas.reduce((a, l) => a + l.subtotal, 0));
-        // Los kilos de pesca de la sección PESCA definen el rendimiento (unidades producidas por tonelada)
-        const pesoKg = r4(lineas.filter((l) => l.seccion === "PESCA").reduce((a, l) => a + (l.pesoKg ?? l.cantidad), 0));
+        // Los kilos de la sección MATERIA PRIMA definen el rendimiento (unidades producidas por tonelada)
+        const pesoKg = r4(lineas.filter((l) => l.seccion === "MATERIA_PRIMA").reduce((a, l) => a + (l.pesoKg ?? l.cantidad), 0));
         const rendimiento = pesoKg > 0 ? r2(cajas / (pesoKg / 1000)) : null;
         const repartidos = repartirCostoProductos(productos, info, costoTotal);
         const cabecera = {
