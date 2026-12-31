@@ -3894,9 +3894,29 @@ model ParteProduccion {
   empresa                     Empresa                  @relation(fields: [empresaId], references: [id])
   detalles                    DetalleParteProduccion[]
   movimientos                 MovimientoAlmacen[]
+  productos ParteProduccionProducto[]
 
   @@unique([empresaId, numeroParte])
 }
+
+// Parte de producción: productos terminados (uno o varios por parte)
+model ParteProduccionProducto {
+  id                         BigInt   @id @default(autoincrement())
+  parteProduccionId          BigInt
+  productoId                 BigInt
+  almacenId                  BigInt                              // almacén donde ingresa este producto
+  cantidad                   Decimal  @db.Decimal(18, 3)         // en la unidad de medida del producto
+  latas                      Decimal? @db.Decimal(18, 3)
+  porcentajeCosto            Decimal  @db.Decimal(9, 4)          // % del costo total que absorbe este producto
+  costoTotal                 Decimal  @db.Decimal(18, 2)
+  costoUnitario              Decimal  @db.Decimal(18, 4)         // por unidad de medida del producto
+  detalleMovimientoAlmacenId BigInt?                             // detalle del ingreso generado
+
+  parteProduccion            ParteProduccion @relation(fields: [parteProduccionId], references: [id], onDelete: Cascade)
+
+  @@index([parteProduccionId])
+}
+
 
 // Parte de producción: líneas
 model DetalleParteProduccion {
