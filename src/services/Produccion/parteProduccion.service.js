@@ -9,7 +9,9 @@
 //  Al PROCESAR (en una sola transacción, reversible) se generan:
 //   1. Transferencia de cada lote al almacén de proceso de la planta, al costo escrito en el parte (si el lote ya está allí no se transfiere).
 //   2. Salida por consumo del almacén de proceso, a esos mismos costos.
-//   3. Ingreso del producto terminado al almacén de producto terminado, a costo unitario = costo total del parte / cajas.
+//   3. Ingreso de los productos terminados (uno o varios), cada uno a su almacén y a su costo unitario. El costo total del parte se reparte entre los productos
+//     en proporción a su cantidad en su unidad de medida (si las unidades difieren, por su peso equivalente: cantidad x factor de conversión) o por los
+//     porcentajes que escriba el usuario (deben sumar 100). El último producto absorbe el redondeo.
 //  Los movimientos llevan la marca parteProduccionId: el kardex valoriza sus salidas al costo del detalle (no al promedio). Los conceptos de movimiento que falten
 //  se crean y se informa al usuario. El IGV se muestra aparte y NO es costo (es crédito fiscal).
 import prisma from "../../config/prismaClient.js";
@@ -73,6 +75,68 @@ const mapaNombres = async (db, { productos = [], almacenes = [], entidades = [],
     entidad: new Map(e.map((x) => [String(x.id), x])),
     personal: new Map(pe.map((x) => [String(x.id), `${x.apellidos || ""} ${x.nombres || ""}`.trim()])),
   };
+};
+
+/** Producto con su unidad de medida y factor de conversión (base del reparto del costo entre productos terminados). */
+const infoProductos = async (db, ids) => {
+  const unicos = [...new Set(ids.filter(Boolean).map((i) => String(i)))].map(BigInt);
+  const filas = unicos.length ? await db.producto.findMany({ where: { id: { in: unicos } }, select: { id: true, descripcionArmada: true, unidadMedidaId: true, unidadMedida: { select: { simbolo: true, factorConversion: true } } } }) : [];
+  return new Map(filas.map((f) => [String(f.id), f]));
+};
+
+/**
+ * Reparte el costo total del parte entre los productos terminados.
+ *  - Automático: proporcional a la cantidad de cada producto en su unidad de medida; si las unidades son distintas (cajas con kilos) la base común es el peso
+ *    equivalente (cantidad x factor de conversión de la unidad).
+ *  - Manual: el usuario escribe el porcentaje de TODOS los productos y deben sumar 100.
+ * El último producto absorbe la diferencia de redondeo, de modo que la suma de los costos es exactamente el costo total.
+ */
+const repartirCostoProductos = (productos, info, costoTotal) => {
+  const manual = productos.some((p) => p.porcentajeCosto !== null && p.porcentajeCosto !== undefined && p.porcentajeCosto !== "");
+  let porcentajes;
+  if (manual) {
+    if (!productos.every((p) => p.porcentajeCosto !== null && p.porcentajeCosto !== undefined && p.porcentajeCosto !== "")) {
+      throw new ValidationError("Reparto manual del costo: indique el porcentaje de TODOS los productos terminados (o de ninguno, para repartirlo por unidad de medida).");
+    }
+    porcentajes = productos.map((p) => r4(p.porcentajeCosto));
+    const suma = r4(porcentajes.reduce((a, x) => a + x, 0));
+    if (Math.abs(suma - 100) > 0.01) throw new ValidationError(`Los porcentajes de costo de los productos terminados suman ${suma} y deben sumar 100.`);
+  } else {
+    const unidades = new Set(productos.map((p) => String(info.get(String(p.productoId)).unidadMedidaId)));
+    const bases = productos.map((p) => {
+      const i = info.get(String(p.productoId));
+      const base = unidades.size === 1 ? num(p.cantidad) : num(p.cantidad) * num(i.unidadMedida?.factorConversion);
+      if (!(base > 0)) throw new ValidationError(`${i.descripcionArmada}: su unidad de medida no tiene factor de conversión, por eso no se puede repartir el costo entre productos de unidades distintas. Escriba los porcentajes de costo a mano.`);
+      return base;
+    });
+    const total = bases.reduce((a, b) => a + b, 0);
+    porcentajes = bases.map((b) => r4((b / total) * 100));
+    porcentajes[porcentajes.length - 1] = r4(100 - porcentajes.slice(0, -1).reduce((a, x) => a + x, 0));
+  }
+  let acumulado = 0;
+  return productos.map((p, i) => {
+    const costo = i === productos.length - 1 ? r2(costoTotal - acumulado) : r2((costoTotal * porcentajes[i]) / 100);
+    acumulado = r2(acumulado + costo);
+    return { ...p, porcentajeCosto: porcentajes[i], costoTotal: costo, costoUnitario: r4(costo / p.cantidad) };
+  });
+};
+
+/** Productos terminados de un parte. Un parte anterior al reparto (un solo producto en la cabecera) se presenta como un producto con el 100 % del costo. */
+const productosDelParte = async (db, parte) => {
+  const filas = await db.parteProduccionProducto.findMany({ where: { parteProduccionId: parte.id }, orderBy: { id: "asc" } });
+  if (filas.length) return filas;
+  return [{ id: null, productoId: parte.productoTerminadoId, almacenId: parte.almacenProductoTerminadoId, cantidad: parte.cajas, latas: parte.latas, porcentajeCosto: 100, costoTotal: parte.costoTotal, costoUnitario: parte.costoUnitarioCaja }];
+};
+
+/** Datos de un producto para el formulario: su unidad de medida y el factor con el que se reparte el costo entre productos de unidades distintas. */
+const obtenerProductoInfo = async (id) => {
+  try {
+    const i = (await infoProductos(prisma, [id])).get(String(id));
+    if (!i) throw new NotFoundError("El producto no existe.");
+    return { id: Number(i.id), descripcion: i.descripcionArmada, unidadMedidaId: i.unidadMedidaId ? Number(i.unidadMedidaId) : null, unidad: i.unidadMedida?.simbolo || "", factorConversion: num(i.unidadMedida?.factorConversion) };
+  } catch (err) {
+    manejarError(err, "obtener el producto");
+  }
 };
 
 // ───────────────────────── Consultas para armar el parte ─────────────────────────
@@ -235,12 +299,12 @@ const listarFacturasCompra = async ({ empresaId, texto, desde, hasta, excluirPar
 
 // ───────────────────────── CRUD del parte ─────────────────────────
 
-const incluirDetalle = { detalles: { orderBy: { id: "asc" } } };
+const incluirDetalle = { detalles: { orderBy: { id: "asc" } }, productos: { orderBy: { id: "asc" } } };
 
 const armarParte = async (parte) => {
   const nombres = await mapaNombres(prisma, {
-    productos: [parte.productoTerminadoId, ...parte.detalles.map((d) => d.productoId)],
-    almacenes: [parte.almacenProcesoId, parte.almacenProductoTerminadoId, ...parte.detalles.map((d) => d.almacenOrigenId)],
+    productos: [parte.productoTerminadoId, ...parte.detalles.map((d) => d.productoId), ...(parte.productos || []).map((x) => x.productoId)],
+    almacenes: [parte.almacenProcesoId, parte.almacenProductoTerminadoId, ...parte.detalles.map((d) => d.almacenOrigenId), ...(parte.productos || []).map((x) => x.almacenId)],
     entidades: parte.detalles.map((d) => d.proveedorId),
     personal: [parte.responsableId],
   });
@@ -250,6 +314,20 @@ const armarParte = async (parte) => {
   const orden = await prisma.ordenCompra.findMany({ where: { id: { in: parte.detalles.map((d) => d.ordenCompraId).filter(Boolean) } }, select: { id: true, numeroDocumentoFinal: true } });
   const facturaPorOC = new Map(orden.map((o) => [String(o.id), o.numeroDocumentoFinal]));
   const PT = nombres.producto.get(String(parte.productoTerminadoId));
+  const filasProducto = parte.productos?.length ? parte.productos : [{ id: null, productoId: parte.productoTerminadoId, almacenId: parte.almacenProductoTerminadoId, cantidad: parte.cajas, latas: parte.latas, porcentajeCosto: 100, costoTotal: parte.costoTotal, costoUnitario: parte.costoUnitarioCaja }];
+  const productosArmados = filasProducto.map((x) => ({
+    id: x.id ? Number(x.id) : null,
+    productoId: Number(x.productoId),
+    producto: nombres.producto.get(String(x.productoId))?.descripcionArmada,
+    unidad: nombres.producto.get(String(x.productoId))?.unidadMedida?.simbolo || "",
+    almacenId: Number(x.almacenId),
+    almacen: nombres.almacen.get(String(x.almacenId)),
+    cantidad: num(x.cantidad),
+    latas: x.latas === null ? null : num(x.latas),
+    porcentajeCosto: num(x.porcentajeCosto),
+    costoTotal: num(x.costoTotal),
+    costoUnitario: num(x.costoUnitario),
+  }));
   return {
     id: Number(parte.id),
     empresaId: Number(parte.empresaId),
@@ -265,6 +343,7 @@ const armarParte = async (parte) => {
     productoTerminadoId: Number(parte.productoTerminadoId),
     productoTerminado: PT?.descripcionArmada,
     unidadProductoTerminado: PT?.unidadMedida?.simbolo || "",
+    productos: productosArmados,
     cajas: num(parte.cajas),
     latas: parte.latas === null ? null : num(parte.latas),
     pesoMateriaPrimaKg: num(parte.pesoMateriaPrimaKg),
@@ -324,8 +403,8 @@ const listar = async ({ empresaId, desde, hasta }) => {
     if (!empresaId) return [];
     const where = { empresaId: BigInt(empresaId) };
     if (desde || hasta) where.fechaParte = { ...(desde ? { gte: new Date(desde) } : {}), ...(hasta ? { lte: new Date(hasta) } : {}) };
-    const partes = await prisma.parteProduccion.findMany({ where, orderBy: [{ fechaParte: "desc" }, { id: "desc" }], take: 500 });
-    const nombres = await mapaNombres(prisma, { productos: partes.map((p) => p.productoTerminadoId), almacenes: partes.map((p) => p.almacenProcesoId) });
+    const partes = await prisma.parteProduccion.findMany({ where, orderBy: [{ fechaParte: "desc" }, { id: "desc" }], take: 500, include: { productos: { orderBy: { id: "asc" } } } });
+    const nombres = await mapaNombres(prisma, { productos: [...partes.map((p) => p.productoTerminadoId), ...partes.flatMap((p) => p.productos.map((x) => x.productoId))], almacenes: partes.map((p) => p.almacenProcesoId) });
     const estados = new Map((await prisma.estadoMultiFuncion.findMany({ where: { id: { in: [...new Set(partes.map((p) => p.estadoId))] } }, select: { id: true, descripcion: true, severityColor: true } })).map((e) => [String(e.id), e]));
     return partes.map((p) => ({
       id: Number(p.id),
@@ -333,7 +412,7 @@ const listar = async ({ empresaId, desde, hasta }) => {
       fechaParte: p.fechaParte,
       etiqueta: p.etiqueta,
       almacenProceso: nombres.almacen.get(String(p.almacenProcesoId)),
-      productoTerminado: nombres.producto.get(String(p.productoTerminadoId))?.descripcionArmada,
+      productoTerminado: p.productos.length > 1 ? `${nombres.producto.get(String(p.productos[0].productoId))?.descripcionArmada} (+${p.productos.length - 1} más)` : nombres.producto.get(String(p.productoTerminadoId))?.descripcionArmada,
       cajas: num(p.cajas),
       rendimiento: p.rendimiento === null ? null : num(p.rendimiento),
       costoTotal: num(p.costoTotal),
@@ -411,24 +490,41 @@ const guardar = async (datos, usuarioId) => {
         }
         if (!datos.fechaParte) throw new ValidationError("La fecha del parte es obligatoria.");
         if (!datos.almacenProcesoId) throw new ValidationError("Seleccione el almacén de proceso de la planta.");
-        if (!datos.almacenProductoTerminadoId) throw new ValidationError("Seleccione el almacén donde ingresará el producto terminado.");
-        if (!datos.productoTerminadoId) throw new ValidationError("Seleccione el producto terminado.");
-        const cajas = r4(datos.cajas);
-        if (!(cajas > 0)) throw new ValidationError("Indique las cajas producidas.");
+        // Productos terminados: uno o varios. Un parte enviado con los campos antiguos (un solo producto) sigue funcionando
+        const productosEntrada = Array.isArray(datos.productos) && datos.productos.length ? datos.productos : datos.productoTerminadoId ? [{ productoId: datos.productoTerminadoId, almacenId: datos.almacenProductoTerminadoId, cantidad: datos.cajas, latas: datos.latas }] : [];
+        if (productosEntrada.length === 0) throw new ValidationError("Agregue al menos un producto terminado con su cantidad y el almacén donde ingresa.");
+        const info = await infoProductos(tx, productosEntrada.map((p) => p.productoId));
+        const vistos = new Set();
+        const productos = productosEntrada.map((p, i) => {
+          const etiqueta = `Producto terminado ${i + 1}`;
+          if (!p.productoId || !info.has(String(p.productoId))) throw new ValidationError(`${etiqueta}: seleccione el producto.`);
+          const nombre = info.get(String(p.productoId)).descripcionArmada;
+          if (!p.almacenId) throw new ValidationError(`${etiqueta} (${nombre}): seleccione el almacén donde ingresa.`);
+          const cantidad = r4(p.cantidad);
+          if (!(cantidad > 0)) throw new ValidationError(`${etiqueta} (${nombre}): indique la cantidad producida.`);
+          const clave = `${p.productoId}|${p.almacenId}`;
+          if (vistos.has(clave)) throw new ValidationError(`${etiqueta} (${nombre}): está repetido para el mismo almacén; sume sus cantidades en una sola fila.`);
+          vistos.add(clave);
+          return { productoId: BigInt(p.productoId), almacenId: BigInt(p.almacenId), cantidad, latas: p.latas === null || p.latas === undefined || p.latas === "" ? null : r4(p.latas), porcentajeCosto: p.porcentajeCosto };
+        });
+        // Con varios productos, el rendimiento y el costo por unidad de la cabecera usan la suma de las cantidades de todos (criterio del usuario)
+        const cajas = r4(productos.reduce((a, p) => a + p.cantidad, 0));
 
         const lineas = await prepararLineas(tx, { empresa, datos, parteIdActual: id });
         const costoTotal = r2(lineas.reduce((a, l) => a + l.subtotal, 0));
-        // Los kilos de pesca de la sección PESCA definen el rendimiento (cajas por tonelada)
+        // Los kilos de pesca de la sección PESCA definen el rendimiento (unidades producidas por tonelada)
         const pesoKg = r4(lineas.filter((l) => l.seccion === "PESCA").reduce((a, l) => a + (l.pesoKg ?? l.cantidad), 0));
         const rendimiento = pesoKg > 0 ? r2(cajas / (pesoKg / 1000)) : null;
+        const repartidos = repartirCostoProductos(productos, info, costoTotal);
         const cabecera = {
           fechaParte: new Date(datos.fechaParte),
           etiqueta: datos.etiqueta ? String(datos.etiqueta).trim().slice(0, 100) : null,
           almacenProcesoId: BigInt(datos.almacenProcesoId),
-          almacenProductoTerminadoId: BigInt(datos.almacenProductoTerminadoId),
-          productoTerminadoId: BigInt(datos.productoTerminadoId),
+          // La cabecera conserva el primer producto (compatibilidad con los partes anteriores); el detalle completo está en ParteProduccionProducto
+          almacenProductoTerminadoId: productos[0].almacenId,
+          productoTerminadoId: productos[0].productoId,
           cajas,
-          latas: datos.latas === null || datos.latas === undefined || datos.latas === "" ? null : r4(datos.latas),
+          latas: productos.some((p) => p.latas !== null) ? r4(productos.reduce((a, p) => a + num(p.latas), 0)) : null,
           pesoMateriaPrimaKg: pesoKg,
           rendimiento,
           costoTotal,
@@ -437,16 +533,18 @@ const guardar = async (datos, usuarioId) => {
           responsableId: datos.responsableId ? BigInt(datos.responsableId) : null,
         };
         const detallesCrear = lineas.map((l) => ({ ...l }));
+        const productosCrear = repartidos.map((x) => ({ productoId: x.productoId, almacenId: x.almacenId, cantidad: x.cantidad, latas: x.latas, porcentajeCosto: x.porcentajeCosto, costoTotal: x.costoTotal, costoUnitario: x.costoUnitario }));
         if (id) {
           await tx.detalleParteProduccion.deleteMany({ where: { parteProduccionId: id } });
-          await tx.parteProduccion.update({ where: { id }, data: { ...cabecera, actualizadoPor: usuarioId ? BigInt(usuarioId) : null, detalles: { create: detallesCrear } } });
+          await tx.parteProduccionProducto.deleteMany({ where: { parteProduccionId: id } });
+          await tx.parteProduccion.update({ where: { id }, data: { ...cabecera, actualizadoPor: usuarioId ? BigInt(usuarioId) : null, detalles: { create: detallesCrear }, productos: { create: productosCrear } } });
           return { id: Number(id) };
         }
         const anio = new Date(datos.fechaParte).getUTCFullYear();
         const previos = await tx.parteProduccion.findMany({ where: { empresaId: empresa.id, numeroParte: { endsWith: `/${anio}` } }, select: { numeroParte: true } });
         const siguiente = previos.reduce((m, p) => Math.max(m, Number(String(p.numeroParte).split("/")[0]) || 0), 0) + 1;
         const creado = await tx.parteProduccion.create({
-          data: { ...cabecera, empresaId: empresa.id, numeroParte: `${String(siguiente).padStart(3, "0")}/${anio}`, estadoId: borrador, creadoPor: usuarioId ? BigInt(usuarioId) : null, detalles: { create: detallesCrear } },
+          data: { ...cabecera, empresaId: empresa.id, numeroParte: `${String(siguiente).padStart(3, "0")}/${anio}`, estadoId: borrador, creadoPor: usuarioId ? BigInt(usuarioId) : null, detalles: { create: detallesCrear }, productos: { create: productosCrear } },
         });
         return { id: Number(creado.id), numeroParte: creado.numeroParte };
       },
@@ -538,31 +636,39 @@ const procesar = async (id, usuarioId) => {
         );
         const detallesSalidaCreados = await tx.detalleMovimientoAlmacen.findMany({ where: { movimientoAlmacenId: salida.movimiento.id }, orderBy: { id: "asc" }, select: { id: true } });
 
-        // 3) Ingreso del producto terminado: costo unitario = costo total del parte entre las cajas
-        const productoTerminado = await tx.producto.findUnique({ where: { id: parte.productoTerminadoId }, select: { id: true, descripcionArmada: true, unidadMedida: { select: { factorConversion: true } } } });
-        const { concepto: conceptoIngreso, creado: creadoIngreso } = await obtenerOCrearConcepto(tx, { tipoMovimientoId: TIPO_MOVIMIENTO.INGRESO, tipoConceptoId: TIPO_CONCEPTO.PRODUCCION, almacenDestinoId: parte.almacenProductoTerminadoId, descripcion: "PRODUCTO FINAL" });
-        if (creadoIngreso) conceptosCreados.push(conceptoIngreso.descripcionArmada);
-        const serieIngreso = await serieDocumento(tx, { empresaId: empresa.id, tipoDocumentoId: TIPO_DOCUMENTO_ALMACEN.VALE_INGRESO, almacenId: parte.almacenProductoTerminadoId, avisos });
+        // 3) Ingreso de los productos terminados: cada uno a su almacén y a su costo unitario (el costo del parte repartido entre ellos). Un movimiento por almacén.
+        const productosParte = await productosDelParte(tx, parte);
+        const infoPT = await infoProductos(tx, productosParte.map((x) => x.productoId));
         const primerLote = lineasStock.map((d) => transferencia.porSaldo.get(String(d.saldoDetProductoClienteId))?.saldo || transferencia.enDestino.find((x) => String(x.saldoId) === String(d.saldoDetProductoClienteId))?.saldo).find(Boolean);
-        const ingreso = await crearMovimientoAlmacenService.crearMovimientoAlmacenCompleto(
-          {
-            empresaId: empresa.id,
-            tipoDocumentoId: TIPO_DOCUMENTO_ALMACEN.VALE_INGRESO,
-            conceptoMovAlmacenId: conceptoIngreso.id,
-            serieDocId: serieIngreso.id,
-            fechaDocumento: parte.fechaParte,
-            entidadComercialId: empresa.entidadComercialId,
-            estadoDocAlmacenId: ESTADO_MOVIMIENTO_PENDIENTE,
-            esCustodia: false,
-            personalRespAlmacen,
-            parteProduccionId: parte.id,
-            observaciones: `Parte de producción ${parte.numeroParte}: ingreso de producto terminado`,
-          },
-          [
+        const porAlmacen = new Map();
+        productosParte.forEach((x) => {
+          const k = String(x.almacenId);
+          if (!porAlmacen.has(k)) porAlmacen.set(k, []);
+          porAlmacen.get(k).push(x);
+        });
+        const ingresos = [];
+        for (const [almacenId, grupo] of porAlmacen) {
+          const { concepto: conceptoIngreso, creado: creadoIngreso } = await obtenerOCrearConcepto(tx, { tipoMovimientoId: TIPO_MOVIMIENTO.INGRESO, tipoConceptoId: TIPO_CONCEPTO.PRODUCCION, almacenDestinoId: BigInt(almacenId), descripcion: "PRODUCTO FINAL" });
+          if (creadoIngreso) conceptosCreados.push(conceptoIngreso.descripcionArmada);
+          const serieIngreso = await serieDocumento(tx, { empresaId: empresa.id, tipoDocumentoId: TIPO_DOCUMENTO_ALMACEN.VALE_INGRESO, almacenId, avisos });
+          const ingreso = await crearMovimientoAlmacenService.crearMovimientoAlmacenCompleto(
             {
-              productoId: parte.productoTerminadoId,
-              cantidad: parte.cajas,
-              peso: pesoPorFactor(productoTerminado, parte.cajas),
+              empresaId: empresa.id,
+              tipoDocumentoId: TIPO_DOCUMENTO_ALMACEN.VALE_INGRESO,
+              conceptoMovAlmacenId: conceptoIngreso.id,
+              serieDocId: serieIngreso.id,
+              fechaDocumento: parte.fechaParte,
+              entidadComercialId: empresa.entidadComercialId,
+              estadoDocAlmacenId: ESTADO_MOVIMIENTO_PENDIENTE,
+              esCustodia: false,
+              personalRespAlmacen,
+              parteProduccionId: parte.id,
+              observaciones: `Parte de producción ${parte.numeroParte}: ingreso de producto terminado`,
+            },
+            grupo.map((x) => ({
+              productoId: x.productoId,
+              cantidad: x.cantidad,
+              peso: pesoPorFactor(infoPT.get(String(x.productoId)), x.cantidad),
               // El lote del producto terminado es el número del parte: así se rastrea de qué producción salió
               lote: parte.numeroParte,
               fechaProduccion: parte.fechaParte,
@@ -575,13 +681,18 @@ const procesar = async (id, usuarioId) => {
               entidadComercialId: empresa.entidadComercialId,
               esCustodia: false,
               empresaId: empresa.id,
-              costoUnitario: parte.costoUnitarioCaja,
+              costoUnitario: x.costoUnitario,
               permitirDimensionesNulas: true,
-            },
-          ],
-          usuarioId,
-          tx,
-        );
+            })),
+            usuarioId,
+            tx,
+          );
+          const detallesIngreso = await tx.detalleMovimientoAlmacen.findMany({ where: { movimientoAlmacenId: ingreso.movimiento.id }, orderBy: { id: "asc" }, select: { id: true } });
+          for (let i = 0; i < grupo.length; i += 1) {
+            if (grupo[i].id) await tx.parteProduccionProducto.update({ where: { id: grupo[i].id }, data: { detalleMovimientoAlmacenId: detallesIngreso[i].id } });
+          }
+          ingresos.push({ id: Number(ingreso.movimiento.id), numeroDocumento: ingreso.movimiento.numeroDocumento });
+        }
 
         // 4) El parte queda PROCESADO y cada línea de stock conserva el detalle de su salida
         for (let i = 0; i < lineasStock.length; i += 1) {
@@ -589,7 +700,7 @@ const procesar = async (id, usuarioId) => {
         }
         await tx.parteProduccion.update({ where: { id: parte.id }, data: { estadoId: await estadoPorDescripcion(ESTADOS.PROCESADO, tx), actualizadoPor: usuarioId ? BigInt(usuarioId) : null } });
 
-        const movimientos = [...transferencia.movimientos.map((m) => ({ ...m, tipo: "TRANSFERENCIA" })), { id: Number(salida.movimiento.id), numeroDocumento: salida.movimiento.numeroDocumento, tipo: "SALIDA" }, { id: Number(ingreso.movimiento.id), numeroDocumento: ingreso.movimiento.numeroDocumento, tipo: "INGRESO" }];
+        const movimientos = [...transferencia.movimientos.map((m) => ({ ...m, tipo: "TRANSFERENCIA" })), { id: Number(salida.movimiento.id), numeroDocumento: salida.movimiento.numeroDocumento, tipo: "SALIDA" }, ...ingresos.map((m) => ({ ...m, tipo: "INGRESO" }))];
         return {
           id: Number(parte.id),
           movimientos,
@@ -616,6 +727,7 @@ const revertir = async (id) => {
         // Se eliminan en orden inverso al de su creación: producto terminado, consumo y transferencias
         for (const m of movimientos) await eliminarMovimientoAlmacenService.eliminarMovimientoAlmacenCompleto(m.id, tx);
         await tx.detalleParteProduccion.updateMany({ where: { parteProduccionId: parte.id }, data: { detalleMovimientoAlmacenId: null } });
+        await tx.parteProduccionProducto.updateMany({ where: { parteProduccionId: parte.id }, data: { detalleMovimientoAlmacenId: null } });
         await tx.parteProduccion.update({ where: { id: parte.id }, data: { estadoId: await estadoPorDescripcion(ESTADOS.BORRADOR, tx) } });
         return { id: Number(parte.id), eliminados: movimientos.map((m) => m.numeroDocumento), mensaje: `Parte ${parte.numeroParte} revertido: se eliminaron ${movimientos.length} movimientos de almacén y el parte volvió a BORRADOR.` };
       },
@@ -626,5 +738,5 @@ const revertir = async (id) => {
   }
 };
 
-export { listarLotesStock, listarFacturasCompra, obtener, listar, guardar, eliminar, procesar, revertir };
-export default { listarLotesStock, listarFacturasCompra, obtener, listar, guardar, eliminar, procesar, revertir };
+export { listarLotesStock, listarFacturasCompra, obtener, obtenerProductoInfo, listar, guardar, eliminar, procesar, revertir };
+export default { listarLotesStock, listarFacturasCompra, obtener, obtenerProductoInfo, listar, guardar, eliminar, procesar, revertir };

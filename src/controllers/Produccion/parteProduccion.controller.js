@@ -15,6 +15,7 @@ const usuarioDe = (req) => (req.user?.id ? Number(req.user.id) : null);
 export const listar = responder((req) => parteProduccionService.listar(req.query));
 export const lotesStock = responder((req) => parteProduccionService.listarLotesStock(req.query));
 export const facturasCompra = responder((req) => parteProduccionService.listarFacturasCompra(req.query));
+export const productoInfo = responder((req) => parteProduccionService.obtenerProductoInfo(req.params.id));
 export const obtener = responder((req) => parteProduccionService.obtener(req.params.id));
 export const crear = responder((req) => parteProduccionService.guardar({ ...req.body, id: null }, usuarioDe(req)), 201);
 export const actualizar = responder((req) => parteProduccionService.guardar({ ...req.body, id: req.params.id }, usuarioDe(req)));

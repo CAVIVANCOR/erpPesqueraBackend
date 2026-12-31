@@ -12,6 +12,7 @@ const router = express.Router();
 // Rutas fijas ANTES de /:id
 router.get("/lotes-stock", autenticarJWT, checkPermission("parte-produccion", "ver"), controller.lotesStock);
 router.get("/facturas-compra", autenticarJWT, checkPermission("parte-produccion", "ver"), controller.facturasCompra);
+router.get("/producto/:id", autenticarJWT, checkPermission("parte-produccion", "ver"), controller.productoInfo);
 router.post("/transferir-stock", autenticarJWT, checkPermission("parte-produccion", "crear"), controller.transferir);
 
 router.get("/", autenticarJWT, checkPermission("parte-produccion", "ver"), controller.listar);
