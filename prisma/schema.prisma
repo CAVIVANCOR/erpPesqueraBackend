@@ -8832,7 +8832,7 @@ model DetalleOrdenCompra {
 
     // ⭐ NUEVOS CAMPOS - DATOS COMERCIALES (Lo que ingresa el usuario)
   cantidadCompra              Decimal?    @db.Decimal(18, 3)      // Cantidad en unidad comercial (ej: 1.5 TN)
-  precioUnitarioCompra        Decimal?    @db.Decimal(18, 6)      // Precio en unidad comercial (ej: $2,500/TN)
+  precioUnitarioCompra        Decimal?    @db.Decimal(18, 8)      // Precio en unidad comercial (ej: $2,500/TN)
 
   // ========================================
   // ⚖️ TRIPLETA TRIBUTARIA POR ÍTEM (AÑADIDOS)
