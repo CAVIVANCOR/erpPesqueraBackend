@@ -3940,6 +3940,13 @@ model DetalleParteProduccion {
   pesoKg                     Decimal?  @db.Decimal(18, 3)
   precioUnitario             Decimal   @db.Decimal(18, 4)
   costoKardexReferencia      Decimal?  @db.Decimal(18, 4)
+    // Control de envases (insumos con stock): el total utilizado es la suma de los cuatro conceptos, en unidades (latas)
+  mermaMaquina               Decimal?  @db.Decimal(18, 3)
+  mermaCierre                Decimal?  @db.Decimal(18, 3)
+  abolladasFabrica           Decimal?  @db.Decimal(18, 3)
+  produccionBuena            Decimal?  @db.Decimal(18, 3)
+  unidadesPorEmpaque         Decimal?  @db.Decimal(18, 3)  // unidades por unidad de stock (ej. 48 latas por caja); convierte el total en cantidad de kardex
+  
   subtotal                   Decimal   @db.Decimal(18, 2)
   igv                        Decimal   @default(0) @db.Decimal(18, 2)
   total                      Decimal   @db.Decimal(18, 2)
