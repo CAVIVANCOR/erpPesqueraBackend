@@ -257,10 +257,10 @@ const listarFacturasCompra = async ({ empresaId, texto, desde, hasta, excluirPar
       ? await prisma.detalleParteProduccion.groupBy({
           by: ["detalleOrdenCompraId"],
           where: { detalleOrdenCompraId: { in: idsDetalle }, parteProduccion: { estadoId: { not: await estadoPorDescripcion(ESTADOS.ANULADO) }, ...(excluirParteId ? { id: { not: BigInt(excluirParteId) } } : {}) } },
-          _sum: { cantidad: true },
+          _sum: { subtotal: true },
         })
       : [];
-    const yaCargado = new Map(consumidos.map((c) => [String(c.detalleOrdenCompraId), num(c._sum.cantidad)]));
+    const yaCargado = new Map(consumidos.map((c) => [String(c.detalleOrdenCompraId), num(c._sum.subtotal)]));
     const conIngreso = new Set(
       (await prisma.movimientoAlmacen.findMany({ where: { ordenCompraId: { in: ocs.map((o) => o.id) }, conceptoMovAlmacen: { tipoMovimientoId: TIPO_MOVIMIENTO.INGRESO } }, select: { ordenCompraId: true } })).map((m) => String(m.ordenCompraId)),
     );
@@ -271,6 +271,7 @@ const listarFacturasCompra = async ({ empresaId, texto, desde, hasta, excluirPar
       const razonIgv = num(oc.subtotal) > 0 ? num(oc.totalIGV) / num(oc.subtotal) : 0;
       for (const d of oc.detalles) {
         const cargado = yaCargado.get(String(d.id)) || 0;
+        const montoLinea = r2(num(d.subtotal) * tc);
         filas.push({
           detalleOrdenCompraId: Number(d.id),
           ordenCompraId: Number(oc.id),
@@ -282,8 +283,10 @@ const listarFacturasCompra = async ({ empresaId, texto, desde, hasta, excluirPar
           producto: d.producto.descripcionArmada,
           unidad: d.producto.unidadMedida?.simbolo || "",
           cantidad: num(d.cantidad),
-          yaCargado: cargado,
-          disponible: Math.max(0, r4(num(d.cantidad) - cargado)),
+          // Las facturas de gasto se descuentan por MONTO (S/ sin IGV), no por cantidad: es un monto global que se reparte entre partes
+          montoLinea,
+          montoCargado: r2(cargado),
+          montoDisponible: Math.max(0, r2(montoLinea - cargado)),
           moneda: oc.moneda?.simbolo,
           tipoCambio: enSoles ? null : tc,
           precioUnitario: r4(num(d.precioUnitario) * tc),
@@ -440,8 +443,8 @@ const prepararLineas = async (tx, { empresa, datos, parteIdActual }) => {
     (await tx.detalleParteProduccion.groupBy({
       by: ["detalleOrdenCompraId"],
       where: { detalleOrdenCompraId: { in: idsDetOC }, parteProduccion: { estadoId: { not: await estadoPorDescripcion(ESTADOS.ANULADO, tx) }, ...(parteIdActual ? { id: { not: BigInt(parteIdActual) } } : {}) } },
-      _sum: { cantidad: true },
-    })).map((c) => [String(c.detalleOrdenCompraId), num(c._sum.cantidad)]),
+      _sum: { subtotal: true },
+    })).map((c) => [String(c.detalleOrdenCompraId), num(c._sum.subtotal)]),
   );
   const consumoPorCompra = new Map();
 
@@ -450,10 +453,14 @@ const prepararLineas = async (tx, { empresa, datos, parteIdActual }) => {
     const seccion = normalizarSeccion(l.seccion);
     if (!SECCIONES.includes(seccion)) throw new ValidationError(`${etiqueta}: la sección "${l.seccion}" no es válida (use materia prima, insumos con stock, otros insumos o servicio de maquila).`);
     if (!ORIGENES.includes(l.origen)) throw new ValidationError(`${etiqueta}: el origen debe ser STOCK o COMPRA.`);
-    const cantidad = r4(l.cantidad);
+    // Línea de FACTURA: es un monto global a descontar (S/ sin IGV), no se pide cantidad (queda en 1 y el precio es el monto). Línea de STOCK: cantidad x costo unitario.
+    const esCompra = l.origen === "COMPRA";
+    const monto = esCompra ? r2(l.monto ?? num(l.cantidad) * num(l.precioUnitario)) : null;
+    if (esCompra && !(monto > 0)) throw new ValidationError(`${etiqueta} (${seccion}): indique el monto a descontar de la factura.`);
+    const cantidad = esCompra ? 1 : r4(l.cantidad);
     if (!(cantidad > 0)) throw new ValidationError(`${etiqueta} (${seccion}): indique la cantidad.`);
-    const precio = r4(l.precioUnitario);
-    if (!(precio >= 0) || l.precioUnitario === "" || l.precioUnitario === null || l.precioUnitario === undefined) throw new ValidationError(`${etiqueta} (${seccion}): indique el costo unitario con el que se trabaja en el parte.`);
+    const precio = esCompra ? monto : r4(l.precioUnitario);
+    if (!esCompra && (!(precio >= 0) || l.precioUnitario === "" || l.precioUnitario === null || l.precioUnitario === undefined)) throw new ValidationError(`${etiqueta} (${seccion}): indique el costo unitario con el que se trabaja en el parte.`);
     const base = { seccion, origen: l.origen, cantidad, precioUnitario: precio, pesoKg: l.pesoKg === null || l.pesoKg === undefined || l.pesoKg === "" ? null : r4(l.pesoKg), guiaIngresoPlanta: l.guiaIngresoPlanta || null, guiaFactura: l.guiaFactura || null, fechaIngresoPlanta: l.fechaIngresoPlanta ? new Date(l.fechaIngresoPlanta) : null, cubetas: l.cubetas ?? null, kgPorCubeta: l.kgPorCubeta ?? null, descripcion: l.descripcion || null };
     const subtotal = r2(cantidad * precio);
     if (l.origen === "STOCK") {
@@ -465,11 +472,15 @@ const prepararLineas = async (tx, { empresa, datos, parteIdActual }) => {
     const d = detallesOC.get(String(l.detalleOrdenCompraId));
     if (!d) throw new ValidationError(`${etiqueta} (${seccion}): la línea de la factura ya no existe. Vuelva a seleccionarla.`);
     if (String(d.ordenCompra.empresaId) !== String(empresa.id)) throw new ValidationError(`${etiqueta}: la factura ${d.ordenCompra.numeroDocumentoFinal} no pertenece a la empresa del parte.`);
-    const usado = (consumoPorCompra.get(String(d.id)) || 0) + cantidad;
+    // La factura está en soles (o en su moneda convertida al tipo de cambio de su propia fecha): se compara el monto con lo que queda de la línea
+    const tc = !d.ordenCompra.moneda || d.ordenCompra.moneda.codigoSunat === "PEN" ? 1 : num(d.ordenCompra.tipoCambio);
+    const montoLinea = r2(num(d.subtotal) * tc);
+    const usado = r2((consumoPorCompra.get(String(d.id)) || 0) + monto);
     consumoPorCompra.set(String(d.id), usado);
-    const disponible = num(d.cantidad) - (yaCargado.get(String(d.id)) || 0);
-    if (usado > disponible + TOLERANCIA) {
-      throw new ValidationError(`${etiqueta}: de la factura ${d.ordenCompra.numeroDocumentoFinal} solo quedan ${r4(disponible)} por cargar (ya se cargaron ${r4(yaCargado.get(String(d.id)) || 0)} a otros partes) y usted indicó ${r4(usado)}.`);
+    const cargado = yaCargado.get(String(d.id)) || 0;
+    const disponible = r2(montoLinea - cargado);
+    if (usado > disponible + 0.01) {
+      throw new ValidationError(`${etiqueta}: de la factura ${d.ordenCompra.numeroDocumentoFinal} solo quedan S/ ${disponible.toFixed(2)} por descontar (la línea es de S/ ${montoLinea.toFixed(2)} y ya se descontaron S/ ${r2(cargado).toFixed(2)} en otros partes) y usted indicó S/ ${usado.toFixed(2)}.`);
     }
     const razonIgv = num(d.ordenCompra.subtotal) > 0 ? num(d.ordenCompra.totalIGV) / num(d.ordenCompra.subtotal) : 0;
     const igv = r2(subtotal * razonIgv);
