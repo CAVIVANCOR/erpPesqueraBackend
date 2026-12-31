@@ -81,12 +81,16 @@ const mapaNombres = async (db, { productos = [], almacenes = [], entidades = [],
  * Lotes con saldo (cualquier almacén o planta) con su origen: compra, proveedor, guía y costo de ingreso del lote.
  * Filtros: productoId, almacenId, texto (producto, almacén o lote).
  */
-const listarLotesStock = async ({ empresaId, productoId, almacenId, texto }) => {
+const listarLotesStock = async ({ empresaId, productoId, almacenId, centroAlmacenId, texto }) => {
   try {
     const { empresa } = await contextoEmpresa(prisma, empresaId);
     const where = { empresaId: empresa.id, clienteId: empresa.entidadComercialId, esCustodia: false, saldoCantidad: { gt: 0 } };
     if (productoId) where.productoId = BigInt(productoId);
-    if (almacenId) where.almacenId = BigInt(almacenId);
+    // Filtro por almacén, por centro de almacén (la planta con todos sus almacenes) o sin filtro (todos los almacenes)
+    if (centroAlmacenId) {
+      const delCentro = (await prisma.almacen.findMany({ where: { centroAlmacenId: BigInt(centroAlmacenId) }, select: { id: true } })).map((a) => a.id);
+      where.almacenId = almacenId ? (delCentro.some((id) => String(id) === String(almacenId)) ? BigInt(almacenId) : { in: [] }) : { in: delCentro };
+    } else if (almacenId) where.almacenId = BigInt(almacenId);
     const t = String(texto || "").trim();
     if (t) {
       const [ps, as] = await Promise.all([
