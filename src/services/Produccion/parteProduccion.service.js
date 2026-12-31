@@ -34,10 +34,26 @@ import {
 } from "./transferenciaStock.service.js";
 
 // Secciones del parte (solo agrupan el reporte; la materia prima define el rendimiento). Las secciones de la primera versión se convierten a las nuevas.
+const r3 = (v) => Math.round((num(v) + Number.EPSILON) * 1000) / 1000;
 const SECCIONES = ["MATERIA_PRIMA", "INSUMO_STOCK", "OTRO_INSUMO", "MAQUILA"];
 const SECCION_ANTERIOR = { PESCA: "MATERIA_PRIMA", ACEITE: "INSUMO_STOCK", ENVASE: "INSUMO_STOCK", ETIQUETA: "OTRO_INSUMO", INSUMO: "OTRO_INSUMO", EMPAQUE: "OTRO_INSUMO" };
 const normalizarSeccion = (seccion) => SECCION_ANTERIOR[seccion] || seccion;
-const ORIGENES = ["STOCK", "COMPRA"];
+
+/**
+ * CONTROL DE INSUMOS SIN STOCK (etiquetas, sal, ayudín, gasa, alcohol, sacagrasa, cola sintética...). Cada insumo se registra con su producto, cantidad usada y costo unitario
+ * (origen CONSUMO): su costo total es un CONTROL y no suma al costo del parte, porque el costo real es el monto descontado de las facturas de gasto (origen COMPRA, sección
+ * Otros insumos). Ambos deben cuadrar: el servidor avisa al guardar y no permite procesar un parte descuadrado.
+ */
+const TOLERANCIA_CONTROL = 0.05;
+const controlInsumosSinStock = (lineas) => {
+  const consumo = r2(lineas.filter((l) => l.origen === "CONSUMO").reduce((a, l) => a + num(l.subtotal), 0));
+  const facturas = r2(lineas.filter((l) => l.origen === "COMPRA" && l.seccion === "OTRO_INSUMO").reduce((a, l) => a + num(l.subtotal), 0));
+  const diferencia = r2(consumo - facturas);
+  return { hay: lineas.some((l) => l.origen === "CONSUMO"), consumo, facturas, diferencia, cuadra: Math.abs(diferencia) <= TOLERANCIA_CONTROL };
+};
+const mensajeControl = (c) =>
+  `Los insumos sin stock no cuadran con las facturas de gasto: el consumo (cantidad usada por costo unitario) suma S/ ${c.consumo.toFixed(2)} y lo descontado de las facturas en Otros insumos suma S/ ${c.facturas.toFixed(2)} (diferencia de S/ ${Math.abs(c.diferencia).toFixed(2)}). Ajuste las cantidades o costos del consumo, o el monto descontado de las facturas.`;
+const ORIGENES = ["STOCK", "COMPRA", "CONSUMO"];
 const ESTADO_MOVIMIENTO_PENDIENTE = 30;
 // Estado y calidad de la mercadería cuando el parte no puede heredarlos de un lote (los mismos que usa el ingreso de compras)
 const ESTADO_MERCADERIA_DEFECTO = 6;
@@ -383,6 +399,11 @@ const armarParte = async (parte) => {
       detalleOrdenCompraId: d.detalleOrdenCompraId ? Number(d.detalleOrdenCompraId) : null,
       cantidad: num(d.cantidad),
       pesoKg: d.pesoKg === null ? null : num(d.pesoKg),
+      mermaMaquina: d.mermaMaquina === null || d.mermaMaquina === undefined ? null : num(d.mermaMaquina),
+      mermaCierre: d.mermaCierre === null || d.mermaCierre === undefined ? null : num(d.mermaCierre),
+      abolladasFabrica: d.abolladasFabrica === null || d.abolladasFabrica === undefined ? null : num(d.abolladasFabrica),
+      produccionBuena: d.produccionBuena === null || d.produccionBuena === undefined ? null : num(d.produccionBuena),
+      unidadesPorEmpaque: d.unidadesPorEmpaque === null || d.unidadesPorEmpaque === undefined ? null : num(d.unidadesPorEmpaque),
       precioUnitario: num(d.precioUnitario),
       costoKardexReferencia: d.costoKardexReferencia === null ? null : num(d.costoKardexReferencia),
       subtotal: num(d.subtotal),
@@ -447,27 +468,56 @@ const prepararLineas = async (tx, { empresa, datos, parteIdActual }) => {
     })).map((c) => [String(c.detalleOrdenCompraId), num(c._sum.subtotal)]),
   );
   const consumoPorCompra = new Map();
+  const productosConsumo = new Map(
+    (await tx.producto.findMany({ where: { id: { in: lineasEntrada.filter((l) => l.origen === "CONSUMO").map((l) => BigInt(l.productoId || 0)) } }, select: { id: true, descripcionArmada: true } })).map((x) => [String(x.id), x]),
+  );
 
   return lineasEntrada.map((l, i) => {
     const etiqueta = `Línea ${i + 1}`;
-    const seccion = normalizarSeccion(l.seccion);
+    // Los insumos sin stock siempre van en Otros insumos
+    const seccion = l.origen === "CONSUMO" ? "OTRO_INSUMO" : normalizarSeccion(l.seccion);
     if (!SECCIONES.includes(seccion)) throw new ValidationError(`${etiqueta}: la sección "${l.seccion}" no es válida (use materia prima, insumos con stock, otros insumos o servicio de maquila).`);
-    if (!ORIGENES.includes(l.origen)) throw new ValidationError(`${etiqueta}: el origen debe ser STOCK o COMPRA.`);
+    if (!ORIGENES.includes(l.origen)) throw new ValidationError(`${etiqueta}: el origen debe ser STOCK, COMPRA o CONSUMO.`);
     // Línea de FACTURA: es un monto global a descontar (S/ sin IGV), no se pide cantidad (queda en 1 y el precio es el monto). Línea de STOCK: cantidad x costo unitario.
     const esCompra = l.origen === "COMPRA";
     const monto = esCompra ? r2(l.monto ?? num(l.cantidad) * num(l.precioUnitario)) : null;
     if (esCompra && !(monto > 0)) throw new ValidationError(`${etiqueta} (${seccion}): indique el monto a descontar de la factura.`);
-    const cantidad = esCompra ? 1 : r4(l.cantidad);
+    // Control de envases (solo insumos con stock): el total utilizado es la suma de merma por máquina, merma por cierre, abolladas de fábrica y producción buena (en unidades,
+    // p. ej. latas). La cantidad del kardex es ese total entre las unidades por caja. Todo el total utilizado, mermas incluidas, es costo del producto.
+    const NOMBRE_CONTROL = { mermaMaquina: "la merma por máquina", mermaCierre: "la merma por cierre", abolladasFabrica: "las abolladas de fábrica", produccionBuena: "la producción (buenas)" };
+    const vacio = (v) => v === null || v === undefined || v === "";
+    const hayControl = l.origen === "STOCK" && seccion === "INSUMO_STOCK" && Object.keys(NOMBRE_CONTROL).some((c) => !vacio(l[c]));
+    let control = {};
+    let cantidadControl = null;
+    if (hayControl) {
+      let total = 0;
+      for (const c of Object.keys(NOMBRE_CONTROL)) {
+        const v = vacio(l[c]) ? 0 : num(l[c]);
+        if (v < 0) throw new ValidationError(`${etiqueta} (${seccion}): ${NOMBRE_CONTROL[c]} no puede ser negativa.`);
+        control[c] = vacio(l[c]) ? null : r3(v);
+        total += v;
+      }
+      if (!(total > 0)) throw new ValidationError(`${etiqueta} (${seccion}): el total utilizado de envases es 0; escriba al menos la producción (buenas).`);
+      if (!(num(l.unidadesPorEmpaque) > 0)) throw new ValidationError(`${etiqueta} (${seccion}): indique las unidades por caja (por ejemplo 48 latas por caja) para convertir el total utilizado en la cantidad del kardex.`);
+      control.unidadesPorEmpaque = r3(l.unidadesPorEmpaque);
+      cantidadControl = r3(total / num(l.unidadesPorEmpaque));
+    }
+    const cantidad = esCompra ? 1 : cantidadControl ?? r4(l.cantidad);
     if (!(cantidad > 0)) throw new ValidationError(`${etiqueta} (${seccion}): indique la cantidad.`);
     const precio = esCompra ? monto : r4(l.precioUnitario);
     if (!esCompra && (!(precio >= 0) || l.precioUnitario === "" || l.precioUnitario === null || l.precioUnitario === undefined)) throw new ValidationError(`${etiqueta} (${seccion}): indique el costo unitario con el que se trabaja en el parte.`);
-    const base = { seccion, origen: l.origen, cantidad, precioUnitario: precio, pesoKg: l.pesoKg === null || l.pesoKg === undefined || l.pesoKg === "" ? null : r4(l.pesoKg), guiaIngresoPlanta: l.guiaIngresoPlanta || null, guiaFactura: l.guiaFactura || null, fechaIngresoPlanta: l.fechaIngresoPlanta ? new Date(l.fechaIngresoPlanta) : null, cubetas: l.cubetas ?? null, kgPorCubeta: l.kgPorCubeta ?? null, descripcion: l.descripcion || null };
+    const base = { ...control, seccion, origen: l.origen, cantidad, precioUnitario: precio, pesoKg: l.pesoKg === null || l.pesoKg === undefined || l.pesoKg === "" ? null : r4(l.pesoKg), guiaIngresoPlanta: l.guiaIngresoPlanta || null, guiaFactura: l.guiaFactura || null, fechaIngresoPlanta: l.fechaIngresoPlanta ? new Date(l.fechaIngresoPlanta) : null, cubetas: l.cubetas ?? null, kgPorCubeta: l.kgPorCubeta ?? null, descripcion: l.descripcion || null };
     const subtotal = r2(cantidad * precio);
     if (l.origen === "STOCK") {
       const s = saldos.get(String(l.saldoDetProductoClienteId));
       if (!s) throw new ValidationError(`${etiqueta} (${seccion}): el lote elegido ya no existe. Vuelva a seleccionarlo.`);
       if (String(s.empresaId) !== String(empresa.id)) throw new ValidationError(`${etiqueta}: el lote no pertenece a la empresa del parte.`);
       return { ...base, productoId: s.productoId, almacenOrigenId: s.almacenId, saldoDetProductoClienteId: s.id, proveedorId: l.proveedorId ? BigInt(l.proveedorId) : null, costoKardexReferencia: l.costoKardexReferencia === null || l.costoKardexReferencia === undefined ? null : r4(l.costoKardexReferencia), subtotal, igv: 0, total: subtotal };
+    }
+    if (l.origen === "CONSUMO") {
+      const prod = productosConsumo.get(String(l.productoId));
+      if (!prod) throw new ValidationError(`${etiqueta} (${seccion}): seleccione el insumo (producto) que se consumió.`);
+      return { ...base, productoId: prod.id, almacenOrigenId: null, saldoDetProductoClienteId: null, ordenCompraId: null, detalleOrdenCompraId: null, proveedorId: null, costoKardexReferencia: null, subtotal, igv: 0, total: subtotal };
     }
     const d = detallesOC.get(String(l.detalleOrdenCompraId));
     if (!d) throw new ValidationError(`${etiqueta} (${seccion}): la línea de la factura ya no existe. Vuelva a seleccionarla.`);
@@ -524,7 +574,10 @@ const guardar = async (datos, usuarioId) => {
         const cajas = r4(productos.reduce((a, p) => a + p.cantidad, 0));
 
         const lineas = await prepararLineas(tx, { empresa, datos, parteIdActual: id });
-        const costoTotal = r2(lineas.reduce((a, l) => a + l.subtotal, 0));
+        // El consumo de insumos sin stock es solo control: el costo del parte son los consumos del stock y las facturas descontadas
+        const costoTotal = r2(lineas.filter((l) => l.origen !== "CONSUMO").reduce((a, l) => a + l.subtotal, 0));
+        const control = controlInsumosSinStock(lineas);
+        const avisos = control.hay && !control.cuadra ? [mensajeControl(control)] : [];
         // Los kilos de la sección MATERIA PRIMA definen el rendimiento (unidades producidas por tonelada)
         const pesoKg = r4(lineas.filter((l) => l.seccion === "MATERIA_PRIMA").reduce((a, l) => a + (l.pesoKg ?? l.cantidad), 0));
         const rendimiento = pesoKg > 0 ? r2(cajas / (pesoKg / 1000)) : null;
@@ -551,7 +604,7 @@ const guardar = async (datos, usuarioId) => {
           await tx.detalleParteProduccion.deleteMany({ where: { parteProduccionId: id } });
           await tx.parteProduccionProducto.deleteMany({ where: { parteProduccionId: id } });
           await tx.parteProduccion.update({ where: { id }, data: { ...cabecera, actualizadoPor: usuarioId ? BigInt(usuarioId) : null, detalles: { create: detallesCrear }, productos: { create: productosCrear } } });
-          return { id: Number(id) };
+          return { id: Number(id), avisos, controlInsumos: control };
         }
         const anio = new Date(datos.fechaParte).getUTCFullYear();
         const previos = await tx.parteProduccion.findMany({ where: { empresaId: empresa.id, numeroParte: { endsWith: `/${anio}` } }, select: { numeroParte: true } });
@@ -559,7 +612,7 @@ const guardar = async (datos, usuarioId) => {
         const creado = await tx.parteProduccion.create({
           data: { ...cabecera, empresaId: empresa.id, numeroParte: `${String(siguiente).padStart(3, "0")}/${anio}`, estadoId: borrador, creadoPor: usuarioId ? BigInt(usuarioId) : null, detalles: { create: detallesCrear }, productos: { create: productosCrear } },
         });
-        return { id: Number(creado.id), numeroParte: creado.numeroParte };
+        return { id: Number(creado.id), numeroParte: creado.numeroParte, avisos, controlInsumos: control };
       },
       { timeout: 60000, maxWait: 10000 },
     );
@@ -594,6 +647,8 @@ const procesar = async (id, usuarioId) => {
         const avisos = [];
         const conceptosCreados = [];
         const lineasStock = parte.detalles.filter((d) => d.origen === "STOCK");
+        const controlProceso = controlInsumosSinStock(parte.detalles.map((d) => ({ origen: d.origen, seccion: normalizarSeccion(d.seccion), subtotal: num(d.subtotal) })));
+        if (controlProceso.hay && !controlProceso.cuadra) throw new ValidationError(mensajeControl(controlProceso));
         if (lineasStock.length === 0) throw new ValidationError("El parte no tiene lotes de stock que consumir: agregue la materia prima y los insumos del kardex.");
 
         // 1) Salida por consumo DESDE EL ALMACÉN DE CADA LOTE, al costo escrito en el parte: la materia prima sale del almacén de materia prima y cada insumo del almacén de
