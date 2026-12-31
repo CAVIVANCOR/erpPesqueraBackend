@@ -48,15 +48,29 @@ async function validarForaneas(data) {
  * @param {Object} data - Datos del concepto con los IDs
  * @returns {Promise<string>} - Descripción armada
  */
+/**
+ * Las descripciones de los conceptos van SIEMPRE en mayúsculas, sin tildes ni caracteres especiales (la base de producción es SQL_ASCII: una tilde enviada desde
+ * otro cliente deja bytes inválidos). Solo se conservan letras, números, espacio y . , : ; ( ) / & > + -
+ */
+function normalizarDescripcion(texto) {
+  return String(texto ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9 .,:;()/&>+-]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 async function construirDescripcionArmada(data, db = prisma) {
   // Solo se nombran los almacenes REALES del concepto: los que llevan kardex en el sentido del movimiento. Los extremos virtuales (proveedor, cliente, sin
   // almacén, mar) nunca llevan kardex y no informan nada: una compra siempre viene del proveedor y una venta siempre va al cliente. Tampoco se repiten el tipo
   // de almacén (ya está en el nombre del almacén) ni el tipo de movimiento (lo dicen el concepto y las banderas de kardex).
   const nombreAlmacen = async (id) => (id ? (await db.almacen.findUnique({ where: { id }, select: { nombre: true } }))?.nombre || null : null);
-  const origen = data.llevaKardexOrigen ? await nombreAlmacen(data.almacenOrigenId) : null;
-  const destino = data.llevaKardexDestino ? await nombreAlmacen(data.almacenDestinoId) : null;
+  const origen = data.llevaKardexOrigen ? normalizarDescripcion(await nombreAlmacen(data.almacenOrigenId)) || null : null;
+  const destino = data.llevaKardexDestino ? normalizarDescripcion(await nombreAlmacen(data.almacenDestinoId)) || null : null;
 
-  const base = [data.esCustodia ? 'CUSTODIA' : null, data.descripcion].filter(Boolean).join(' ');
+  const base = [data.esCustodia ? 'CUSTODIA' : null, normalizarDescripcion(data.descripcion)].filter(Boolean).join(' ');
   let texto = base;
   if (origen && destino) texto = `${base}: ${origen} > ${destino}`; // transferencia entre almacenes
   else if (origen || destino) texto = `${base} - ${origen || destino}`;
@@ -126,6 +140,8 @@ const crear = async (data) => {
     if (!data.descripcion || !data.tipoConceptoId || !data.tipoMovimientoId || !data.tipoAlmacenId) {
       throw new ValidationError('Los campos descripcion, tipoConceptoId, tipoMovimientoId y tipoAlmacenId son obligatorios.');
     }
+    data = { ...data, descripcion: normalizarDescripcion(data.descripcion) };
+    if (!data.descripcion) throw new ValidationError('La descripción solo tiene caracteres no permitidos: use letras y números (se guarda en mayúsculas y sin tildes).');
     await validarForaneas(data);
     
     // Construir descripcionArmada automáticamente
@@ -153,6 +169,10 @@ const actualizar = async (id, data) => {
     const existente = await prisma.conceptoMovAlmacen.findUnique({ where: { id } });
     if (!existente) throw new NotFoundError('ConceptoMovAlmacen no encontrado');
     
+    if (data.descripcion !== undefined) {
+      data = { ...data, descripcion: normalizarDescripcion(data.descripcion) };
+      if (!data.descripcion) throw new ValidationError('La descripción solo tiene caracteres no permitidos: use letras y números (se guarda en mayúsculas y sin tildes).');
+    }
     // Combinar datos existentes con los nuevos para validación
     const datosCompletos = { ...existente, ...data };
     
@@ -195,7 +215,7 @@ const eliminar = async (id) => {
   }
 };
 
-export { construirDescripcionArmada };
+export { construirDescripcionArmada, normalizarDescripcion };
 
 export default {
   listar,

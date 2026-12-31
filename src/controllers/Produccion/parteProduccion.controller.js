@@ -20,6 +20,7 @@ export const obtener = responder((req) => parteProduccionService.obtener(req.par
 export const crear = responder((req) => parteProduccionService.guardar({ ...req.body, id: null }, usuarioDe(req)), 201);
 export const actualizar = responder((req) => parteProduccionService.guardar({ ...req.body, id: req.params.id }, usuarioDe(req)));
 export const eliminar = responder((req) => parteProduccionService.eliminar(req.params.id));
+export const vistaPreviaProceso = responder((req) => parteProduccionService.vistaPreviaProceso(req.params.id));
 export const procesar = responder((req) => parteProduccionService.procesar(req.params.id, usuarioDe(req)));
 export const revertir = responder((req) => parteProduccionService.revertir(req.params.id));
 export const transferir = responder((req) => transferirStock(req.body || {}, usuarioDe(req)), 201);

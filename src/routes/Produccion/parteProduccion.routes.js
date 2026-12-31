@@ -20,6 +20,7 @@ router.post("/", autenticarJWT, checkPermission("parte-produccion", "crear"), co
 router.get("/:id", autenticarJWT, checkPermission("parte-produccion", "ver"), controller.obtener);
 router.put("/:id", autenticarJWT, checkPermission("parte-produccion", "editar"), controller.actualizar);
 router.delete("/:id", autenticarJWT, checkPermission("parte-produccion", "eliminar"), controller.eliminar);
+router.get("/:id/vista-previa-proceso", autenticarJWT, checkPermission("parte-produccion", "ver"), controller.vistaPreviaProceso);
 router.post("/:id/procesar", autenticarJWT, checkPermission("parte-produccion", "crear"), controller.procesar);
 router.post("/:id/revertir", autenticarJWT, checkPermission("parte-produccion", "eliminar"), controller.revertir);
 

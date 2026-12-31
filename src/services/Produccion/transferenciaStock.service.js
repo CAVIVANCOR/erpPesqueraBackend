@@ -7,7 +7,7 @@
 import prisma from "../../config/prismaClient.js";
 import { ValidationError, NotFoundError, DatabaseError } from "../../utils/errors.js";
 import crearMovimientoAlmacenService from "../Almacen/crearMovimientoAlmacen.service.js";
-import { construirDescripcionArmada } from "../Almacen/conceptoMovAlmacen.service.js";
+import { construirDescripcionArmada, normalizarDescripcion } from "../Almacen/conceptoMovAlmacen.service.js";
 
 export const TIPO_MOVIMIENTO = { INGRESO: 2, SALIDA: 3, TRANSFERENCIA: 4 };
 export const TIPO_CONCEPTO = { PRODUCCION: 3, ALMACEN: 4 };
@@ -58,7 +58,7 @@ export const obtenerOCrearConcepto = async (tx, { tipoMovimientoId, tipoConcepto
   if (existente) return { concepto: existente, creado: false };
   const referencia = await tx.almacen.findUnique({ where: { id: BigInt(almacenOrigenId || almacenDestinoId) }, select: { tipoAlmacenId: true } });
   const datos = {
-    descripcion,
+    descripcion: normalizarDescripcion(descripcion),
     almacenOrigenId: almacenOrigenId ? BigInt(almacenOrigenId) : null,
     almacenDestinoId: almacenDestinoId ? BigInt(almacenDestinoId) : null,
     llevaKardexOrigen,
