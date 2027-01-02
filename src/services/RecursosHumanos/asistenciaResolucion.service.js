@@ -106,9 +106,9 @@ export async function validarCompensacionesAlCierre(db, planilla, personalIds) {
  * Faltas por resolver de los trabajadores hábiles de un periodo (los mismos de "Días laborados por trabajador"): días laborables sin
  * asistencia, vacación ni licencia, junto con las resoluciones ya registradas.
  */
-const faltasPorResolver = async ({ empresaId, fechaInicio, fechaFin, periodicidadDias }) => {
+const faltasPorResolver = async ({ empresaId, fechaInicio, fechaFin, periodicidadDias, tipoPlanilla }) => {
   try {
-    const base = await diasLaboradosService.listar({ empresaId, fechaInicio, fechaFin, periodicidadDias });
+    const base = await diasLaboradosService.listar({ empresaId, fechaInicio, fechaFin, periodicidadDias, tipoPlanilla });
     const controlados = base.trabajadores.filter((t) => t.marcaAsistencia);
     const ids = controlados.map((t) => t.personalId);
     if (ids.length === 0) return { desde: base.desde, hasta: base.hasta, trabajadores: [] };

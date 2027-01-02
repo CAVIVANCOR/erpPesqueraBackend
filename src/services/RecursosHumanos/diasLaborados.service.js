@@ -41,9 +41,11 @@ const ventana = (desde, hasta) => ({
 
 /**
  * Trabajadores hábiles del periodo (mismos contratos que usa el cálculo de la planilla, sin locaciones) con sus días laborados.
- * @param {{empresaId, fechaInicio, fechaFin, periodicidadDias}} params
+ * @param {{empresaId, fechaInicio, fechaFin, periodicidadDias, tipoPlanilla}} params
+ * tipoPlanilla: GERENCIAL = solo los trabajadores sin contrato formal (tipo de contrato gerencial); cualquier otro valor = planilla ordinaria, que los excluye. Es el mismo criterio
+ * de calcularPlanilla (planilla/planillaCalculo.js): la lista debe mostrar exactamente a quienes la planilla va a pagar.
  */
-const listar = async ({ empresaId, fechaInicio, fechaFin, periodicidadDias }) => {
+const listar = async ({ empresaId, fechaInicio, fechaFin, periodicidadDias, tipoPlanilla }) => {
   try {
     if (!empresaId) throw new ValidationError('Seleccione la empresa de la planilla.');
     const { desde, hasta, dias } = periodoDe(fechaInicio, fechaFin);
@@ -56,6 +58,7 @@ const listar = async ({ empresaId, fechaInicio, fechaFin, periodicidadDias }) =>
         empresaId: Number(empresaId),
         activo: true,
         esLocacionServicios: false,
+        personal: tipoPlanilla === 'GERENCIAL' ? { tipoContrato: { esGerencial: true } } : { OR: [{ tipoContratoId: null }, { tipoContrato: { esGerencial: false } }] },
         fechaInicio: { lte: fin },
         OR: [{ fechaFin: null }, { fechaFin: { gte: inicio } }],
         ...(periodicidad ? { periodicidadDias: periodicidad, pagaPorTemporada: false } : { pagaPorTemporada: true }),

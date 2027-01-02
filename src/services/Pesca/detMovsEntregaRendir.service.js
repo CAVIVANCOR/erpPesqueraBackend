@@ -963,6 +963,52 @@ const calcularSaldoFinalAsignacion = async (asignacionId) => {
 
 
 /**
+ * Persistencia de saldos acumulados (saldoInicialAsignacion / saldoFinalAsignacion).
+ * Antes se hacía un UPDATE por cada movimiento del responsable (más de 1,000 viajes a la base en un responsable con historial largo),
+ * aun cuando el saldo no cambiaba, y eso hacía lentísimo guardar un solo movimiento. Ahora el recálculo se hace en memoria (misma fórmula),
+ * se descartan los movimientos cuyo saldo ya está correcto y el resto se graba en lotes con un solo UPDATE ... FROM (VALUES ...) por lote,
+ * dentro de una transacción (o todo o nada, a diferencia de antes que un fallo dejaba la cadena de saldos a medias).
+ */
+const SALDO_DECIMALES = 1e6;
+const redondearSaldo = (valor) => Math.round(valor * SALDO_DECIMALES) / SALDO_DECIMALES;
+
+const registrarCambioSaldo = (cambios, mov, saldoInicial, saldoFinal) => {
+  const ini = redondearSaldo(saldoInicial);
+  const fin = redondearSaldo(saldoFinal);
+  // Null en la base = nunca calculado: siempre se graba. Si ya coincide (tolerancia de 1e-6) no se toca la fila.
+  const igual =
+    mov.saldoInicialAsignacion !== null && mov.saldoInicialAsignacion !== undefined &&
+    mov.saldoFinalAsignacion !== null && mov.saldoFinalAsignacion !== undefined &&
+    Math.abs(Number(mov.saldoInicialAsignacion) - ini) < 1e-6 &&
+    Math.abs(Number(mov.saldoFinalAsignacion) - fin) < 1e-6;
+  if (!igual) cambios.push({ id: Number(mov.id), ini, fin });
+};
+
+const guardarCambiosSaldos = async (cambios) => {
+  if (cambios.length === 0) return;
+  const TAMANO_LOTE = 500;
+  await prisma.$transaction(
+    async (tx) => {
+      for (let i = 0; i < cambios.length; i += TAMANO_LOTE) {
+        const lote = cambios.slice(i, i + TAMANO_LOTE);
+        const params = [];
+        const filas = lote.map((c, k) => {
+          params.push(c.id, String(c.ini), String(c.fin));
+          const b = k * 3;
+          return `($${b + 1}::bigint, $${b + 2}::numeric, $${b + 3}::numeric)`;
+        });
+        await tx.$executeRawUnsafe(
+          `UPDATE "DetMovsEntregaRendir" AS d SET "saldoInicialAsignacion" = v.ini, "saldoFinalAsignacion" = v.fin
+           FROM (VALUES ${filas.join(', ')}) AS v(id, ini, fin) WHERE d.id = v.id`,
+          ...params,
+        );
+      }
+    },
+    { timeout: 60000 },
+  );
+};
+
+/**
  * Recalcular saldos de todos los movimientos de un responsable
  * Usa la misma lógica que el frontend: Asignación → Gastos/Devoluciones (jerarquía)
  * CRÍTICO: Esta función debe mantener exactamente la misma lógica que calcularSaldosDetallados del frontend
@@ -1006,6 +1052,7 @@ const recalcularSaldosResponsable = async (responsableId) => {
     // ========================================
     let SaldoInicial = 0;
     let SaldoFinal = 0;
+    const cambios = [];
 
     for (const asignacion of asignaciones) {
       const asignacionId = Number(asignacion.id);
@@ -1015,14 +1062,8 @@ const recalcularSaldosResponsable = async (responsableId) => {
       // ========================================
       SaldoFinal = SaldoInicial + Number(asignacion.monto || 0);
 
-      // Actualizar asignación en BD
-      await prisma.detMovsEntregaRendir.update({
-        where: { id: Number(asignacionId) },
-        data: {
-          saldoInicialAsignacion: SaldoInicial,
-          saldoFinalAsignacion: SaldoFinal,
-        },
-      });
+      // Se acumula el cambio; se graba en lote al final (ver guardarCambiosSaldos)
+      registrarCambioSaldo(cambios, asignacion, SaldoInicial, SaldoFinal);
 
       // Actualizar SaldoInicial para los movimientos de esta asignación
       SaldoInicial = SaldoFinal;
@@ -1060,19 +1101,14 @@ const recalcularSaldosResponsable = async (responsableId) => {
           SaldoFinal = SaldoInicial - Number(movimiento.monto || 0);
         }
 
-        // Actualizar movimiento en BD
-        await prisma.detMovsEntregaRendir.update({
-          where: { id: Number(movimientoId) },
-          data: {
-            saldoInicialAsignacion: SaldoInicial,
-            saldoFinalAsignacion: SaldoFinal,
-          },
-        });
+        registrarCambioSaldo(cambios, movimiento, SaldoInicial, SaldoFinal);
 
         // Actualizar SaldoInicial para el siguiente
         SaldoInicial = SaldoFinal;
       }
     }
+
+    await guardarCambiosSaldos(cambios);
 
     return true;
   } catch (err) {
@@ -1112,6 +1148,7 @@ const recalcularSaldosAutomatico = async (responsableId) => {
 
     let SaldoInicial = 0;
     let SaldoFinal = 0;
+    const cambios = [];
 
     // Procesar cada asignación con sus gastos
     for (const asignacion of asignaciones) {
@@ -1120,13 +1157,7 @@ const recalcularSaldosAutomatico = async (responsableId) => {
       // Calcular saldos de la asignación
       SaldoFinal = SaldoInicial + Number(asignacion.monto || 0);
 
-      await prisma.detMovsEntregaRendir.update({
-        where: { id: Number(asignacionId) },
-        data: {
-          saldoInicialAsignacion: SaldoInicial,
-          saldoFinalAsignacion: SaldoFinal,
-        },
-      });
+      registrarCambioSaldo(cambios, asignacion, SaldoInicial, SaldoFinal);
 
       SaldoInicial = SaldoFinal;
 
@@ -1145,17 +1176,14 @@ const recalcularSaldosAutomatico = async (responsableId) => {
           SaldoFinal = SaldoInicial - Number(gasto.monto || 0);
         }
 
-        await prisma.detMovsEntregaRendir.update({
-          where: { id: Number(gasto.id) },
-          data: {
-            saldoInicialAsignacion: SaldoInicial,
-            saldoFinalAsignacion: SaldoFinal,
-          },
-        });
+        registrarCambioSaldo(cambios, gasto, SaldoInicial, SaldoFinal);
 
         SaldoInicial = SaldoFinal;
       }
     }
+
+    // Solo se graban los saldos que cambiaron, en lotes y en una transacción
+    await guardarCambiosSaldos(cambios);
   } catch (error) {
     // console.error('Error en recalcularSaldosAutomatico:', error);
     // No lanzar error para no bloquear la operación principal
